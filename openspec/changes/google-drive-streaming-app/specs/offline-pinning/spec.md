@@ -52,31 +52,35 @@ The system SHALL automatically download newly created, updated, or moved-in file
 - **THEN** the file loses its inherited pin and becomes eligible for normal streaming cache eviction without deleting it from Google Drive
 
 ### Requirement: Full offline access and editing for pinned items
-The system SHALL serve pinned files completely from local disk when offline, including after a system reboot, and SHALL queue offline edits to pinned files for upload when connectivity returns.
+The system SHALL serve fully hydrated pinned files ("downloaded and pinned") completely from local disk when offline, including after a system reboot, SHALL fail promptly without returning partial content if opened offline before hydration completes, and SHALL queue offline edits to pinned files for upload when connectivity returns.
 
-#### Scenario: Opening a pinned file offline after reboot
-- **WHEN** the system boots with no network connection and the user opens a pinned file in `~/GoogleDrive`
+#### Scenario: Opening a hydrated pinned file offline after reboot
+- **WHEN** the system boots with no network connection and the user opens a pinned file that previously completed hydration ("downloaded and pinned")
 - **THEN** the file opens and reads completely from local disk with zero network access
+
+#### Scenario: Opening a pinned file before hydration completes
+- **WHEN** the user opens a newly pinned file while hydration is still in progress
+- **THEN** if online, reads fetch needed chunks on demand with normal read timeouts; if offline, reads fail promptly with an I/O error rather than returning partial or silent zero-filled content
 
 #### Scenario: Editing a pinned file offline and reconnecting
 - **WHEN** the user edits and saves a pinned file while offline and network connectivity later returns
 - **THEN** the edited content remains readable offline immediately and uploads to Google Drive automatically after reconnecting
 
 ### Requirement: Removing local copy to free disk space
-The system SHALL allow users to invoke "Remove Local Copy" on any pinned or merely cached file or folder to free its clean local disk space while preserving unsynced local edits and never deleting items from Google Drive.
+The system SHALL allow users to invoke "Remove Local Copy" on any pinned or merely cached file or folder (when not blocked by a pinned ancestor) to free its clean local disk space while preserving unsynced local edits, preserving any child item's own direct pin, and never deleting items from Google Drive.
 
-#### Scenario: Removing local copy of a clean pinned or cached file
-- **WHEN** the user invokes "Remove Local Copy" on a synced pinned file or a merely cached unpinned file
-- **THEN** the system removes its local copy from disk, clears any direct pin, and keeps the file visible as online-only in `~/GoogleDrive`
+#### Scenario: Removing local copy of a clean pinned or cached file with no pinned ancestor
+- **WHEN** the user invokes "Remove Local Copy" on a synced directly pinned file or a merely cached unpinned file that has no pinned ancestor folder
+- **THEN** the system removes its local copy from disk, clears any direct pin on that file, and keeps the file visible as online-only in `~/GoogleDrive`
 
 #### Scenario: Refusing to discard unsynced edits on a single file
 - **WHEN** the user invokes "Remove Local Copy" on a single file with pending local edits that have not uploaded yet
 - **THEN** the system refuses to delete the unsynced local copy and returns a clear error stating that unsynced changes exist
 
-#### Scenario: Unpinning a folder with some dirty children
-- **WHEN** the user invokes "Remove Local Copy" on a pinned folder where some child files are clean and others have unsynced edits
-- **THEN** the system unpins the folder, deletes local blobs for all clean children, keeps dirty children locally until uploaded, and reports the count of files kept pending upload
+#### Scenario: Unpinning a folder with dirty or directly pinned children
+- **WHEN** the user invokes "Remove Local Copy" on a pinned folder that contains clean inherited children, dirty children, or children with their own direct pin
+- **THEN** the system clears only the folder's own direct pin, deletes local blobs for clean inherited children, keeps dirty children locally until uploaded, preserves each directly pinned child's pin and local blob, and reports counts of any kept items
 
-#### Scenario: Unpinning a file inside a pinned ancestor folder
+#### Scenario: Refusing removal of a file inside a pinned ancestor folder
 - **WHEN** the user invokes "Remove Local Copy" on an item whose ancestor folder is pinned
-- **THEN** the system informs the user that the item inherits its pin from the pinned ancestor folder and leaves the ancestor pin intact unless that ancestor folder itself is unpinned
+- **THEN** the system refuses removal, informs the user that the item inherits its pin from the pinned ancestor folder, and keeps its local copy intact unless that ancestor folder itself is unpinned

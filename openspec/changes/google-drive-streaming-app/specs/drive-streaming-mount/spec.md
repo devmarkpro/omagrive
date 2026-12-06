@@ -57,8 +57,12 @@ The system SHALL download only the requested byte ranges or file contents when a
 
 #### Scenario: Evicting unpinned streaming cache entries when cap is reached
 - **WHEN** total allocated disk space for unpinned cached files exceeds the configured cache limit
-- **THEN** the system evicts least-recently-used clean unpinned cached files until usage is within the limit
-- **AND** files currently open or with unsynced local edits are not evicted
+- **THEN** the system evicts least-recently-used clean unpinned closed files until usage is within the limit
+- **AND** open file handles, pinned files, and unsynced local edits are never evicted
+
+#### Scenario: Streaming an open unpinned file larger than the cache cap
+- **WHEN** an application sequentially or randomly reads an open, clean, unpinned file whose size exceeds the configured streaming cache limit
+- **THEN** reads continue to succeed by reclaiming previously read clean chunks of that open file via a sliding window (keeping the open handle intact and never evicting unsynced edits or pinned files), and remaining chunks are evicted once the handle closes
 
 #### Scenario: Reading an uncached file while offline
 - **WHEN** an application attempts to read an uncached online-only file while offline
@@ -87,9 +91,10 @@ The system SHALL synchronize local creates, edits, renames, moves, and metadata 
 - **WHEN** a Drive file is not editable by the user
 - **THEN** the mount exposes it with read-only permissions and rejects write attempts immediately with a permission error
 
-#### Scenario: Resolving an edit conflict without silent overwrite
-- **WHEN** a locally modified file is uploaded after the same file was modified remotely on Google Drive since the local base revision
-- **THEN** the system preserves both versions by saving the conflicting local copy alongside the original with a conflict timestamp suffix rather than silently overwriting either version
+#### Scenario: Resolving an edit conflict detected before upload commit
+- **WHEN** a locally modified file is about to commit its upload and the pre-commit revision check shows the remote file changed since the local base revision
+- **THEN** the system preserves both versions by uploading the conflicting local copy alongside the original with a conflict timestamp suffix and refreshing the original from remote
+- **AND** because Google Drive API v3 provides no conditional `If-Match` upload header, a concurrent remote edit landing strictly between the pre-commit check and upload commit cannot be atomically rejected (relying on Google Drive's native revision history on `drive.google.com` to preserve the superseded content)
 
 #### Scenario: Reflecting remote Drive changes locally
 - **WHEN** a file is added, renamed, modified, or trashed on Google Drive from another device

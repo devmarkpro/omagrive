@@ -19,7 +19,7 @@ The Folio plugin SHALL ensure `~/GoogleDrive` appears in Folio's sidebar with a 
 
 #### Scenario: Daemon stopped or mount folder absent
 - **WHEN** `~/GoogleDrive` does not exist or `omagdrive-daemon` is unreachable
-- **THEN** the Folio plugin exits 0, emits `"actions": []`, and reports the stopped state cleanly without crashing or stalling Folio
+- **THEN** `folio poll` exits 0, emits `"actions": []`, and includes the stopped state via whichever `places` or `section` field Spike `0.3` selects when `~/GoogleDrive` exists (omitting the sidebar entry if `~/GoogleDrive` is absent) without crashing or stalling Folio
 
 ### Requirement: Right-click Keep Downloaded, Remove Local Copy, and Copy Drive Link actions
 The Folio plugin SHALL invoke the installed CLI binary directly by configured absolute path to expose **Keep Downloaded** and **Remove Local Copy** in the main right-click menu and **Copy Drive Link** under Share for items inside `~/GoogleDrive/`, returning immediately once pin/unpin operations are queued.
@@ -30,7 +30,7 @@ The Folio plugin SHALL invoke the installed CLI binary directly by configured ab
 
 #### Scenario: Right-clicking a file or folder to Remove Local Copy
 - **WHEN** the user selects one or more files or folders under `~/GoogleDrive/` in Folio and clicks **Remove Local Copy**
-- **THEN** the plugin runs unpin via the CLI and returns a translated notice confirming removal, or an error/warning notice when unsynced edits remain
+- **THEN** the CLI synchronously checks local metadata and returns an inherited-pin notice (if blocked by a pinned ancestor) or an unsynced-edits warning immediately, or otherwise queues local removal, returns promptly with a translated notice that removal is queued, and surfaces any post-queue removal failure via the daemon error state in Folio's sidebar/Columns details and OmaGDrive
 
 #### Scenario: Copying a Google Drive web link
 - **WHEN** the user selects a single item under `~/GoogleDrive/` in Folio and clicks **Share > Copy Drive Link**

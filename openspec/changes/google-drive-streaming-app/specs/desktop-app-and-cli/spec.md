@@ -65,4 +65,4 @@ The system SHALL provide headless CLI subcommands (`status`, `pin`, `unpin`, `li
 
 #### Scenario: Degraded Folio plugin commands and standalone stub opening
 - **WHEN** `omagdrive-daemon` is not running and Folio runs `folio poll` or `folio details`, or a user runs `open-doc` on a local stub file
-- **THEN** `folio poll` and `folio details` exit 0 with valid degraded JSON (`{"actions": []}` and `[]`) so Folio does not discard plugin output, and `open-doc` launches the browser standalone without requiring the daemon
+- **THEN** `folio poll` exits 0 with `"actions": []` plus the stopped state via whichever `places` or `section` field Spike `0.3` selects (omitting the sidebar entry only if `~/GoogleDrive` does not exist), `folio details` exits 0 with `[]`, and `open-doc` launches the browser standalone without requiring the daemon

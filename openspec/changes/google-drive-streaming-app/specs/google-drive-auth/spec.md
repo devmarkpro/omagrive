@@ -30,18 +30,22 @@ The system SHALL persist OAuth client secrets and tokens under the user's local 
 
 #### Scenario: Handling revoked or expired refresh tokens
 - **WHEN** Google rejects the stored refresh token (for example, access revoked or the OAuth consent screen was left in Testing mode past 7 days)
-- **THEN** the service pauses remote sync, keeps already-pinned local files readable, and reports an authentication-required state in the desktop app and Folio status
+- **THEN** the service pauses remote sync, keeps pending local operations queued and already-pinned local files readable, and reports an authentication-required state in the desktop app and Folio status
+
+#### Scenario: Recovering by signing in again to the same account
+- **WHEN** the user starts a new sign-in from the authentication-required state and completes authorization for the same Google account
+- **THEN** the system stores the refreshed tokens, preserves all queued pending operations across the transition, and automatically resumes remote sync and queued operations
 
 ### Requirement: Per-account isolation and safe sign-out
-The system SHALL namespace local metadata indexes and cached blobs per Google account, and SHALL let users sign out by revoking tokens with Google (best effort when online), clearing local tokens, unmounting `~/GoogleDrive`, and choosing whether to keep or delete local cached data.
+The system SHALL namespace local metadata indexes and cached blobs per Google account, and SHALL let users sign out by revoking tokens with Google (best effort when online), clearing local tokens, unmounting `~/GoogleDrive`, warning before discarding any pending remote operations, and letting the user choose whether to keep or delete local account data.
 
-#### Scenario: Signing out with no unsynced edits
-- **WHEN** the user disconnects their Google Drive account with no pending uploads and chooses to keep or remove local data
+#### Scenario: Signing out with no pending remote operations
+- **WHEN** the user disconnects their Google Drive account with no pending queued operations and chooses to keep or remove local data
 - **THEN** the system attempts remote token revocation when online, clears stored OAuth tokens, unmounts `~/GoogleDrive`, applies the chosen local data cleanup, and returns the app to the setup state
 
-#### Scenario: Warning on sign-out with pending uploads
-- **WHEN** the user attempts to disconnect while local edits have not finished uploading
-- **THEN** the system warns the user about the pending uploads and requires explicit confirmation before proceeding
+#### Scenario: Warning on sign-out with pending remote operations
+- **WHEN** the user attempts to disconnect while any durable remote operations remain queued (file uploads, renames, moves, trash operations, or timestamp updates)
+- **THEN** the system warns the user about all pending operations, explains that deleting local account data discards those unsynced operations permanently (while keeping local data retains them for a future sign-in), and requires explicit confirmation before proceeding
 
 #### Scenario: Switching to a different Google account
 - **WHEN** the user signs out of Account A and later signs in to Account B
