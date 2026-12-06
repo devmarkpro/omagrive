@@ -28,9 +28,9 @@ The Folio plugin SHALL invoke the installed CLI binary directly by configured ab
 - **WHEN** the user selects one or more files or folders under `~/GoogleDrive/` in Folio and clicks **Keep Downloaded**
 - **THEN** the plugin queues the pin via the CLI, returns promptly without blocking Folio during download, and displays a translated notice confirming the action
 
-#### Scenario: Right-clicking a file or folder to Remove Local Copy
+#### Scenario: Right-clicking files or folders to Remove Local Copy
 - **WHEN** the user selects one or more files or folders under `~/GoogleDrive/` in Folio and clicks **Remove Local Copy**
-- **THEN** the CLI synchronously checks local metadata and returns an inherited-pin notice (if blocked by a pinned ancestor) or an unsynced-edits error (for a dirty single file) immediately, queues partial cleanup for a pinned folder containing dirty or directly pinned descendants (clearing only the folder's own direct pin and removing clean no-longer-pinned copies while retaining dirty and still-pinned copies), otherwise queues full local removal, returns promptly with a translated notice that removal is queued, and surfaces any post-queue failure via the daemon error state in Folio's sidebar/Columns details and OmaGDrive
+- **THEN** the CLI evaluates each selected item individually: dirty single files and ancestor-pinned items are never queued (returning an unsynced-edits error or inherited-pin notice if nothing in the selection is eligible), any folder (pinned or unpinned cached) with dirty or directly pinned descendants queues partial cleanup (clearing its own direct pin if set and removing only clean no-longer-pinned copies while keeping dirty and still-pinned copies), eligible clean items queue removal, and the CLI returns promptly with a translated notice summarizing queued removals and any skipped items while surfacing post-queue failures via the daemon error state in Folio and OmaGDrive
 
 #### Scenario: Copying a Google Drive web link
 - **WHEN** the user selects a single item under `~/GoogleDrive/` in Folio and clicks **Share > Copy Drive Link**

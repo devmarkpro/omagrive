@@ -60,9 +60,9 @@ The system SHALL download only the requested byte ranges or file contents when a
 - **THEN** the system evicts least-recently-used clean unpinned closed files until clean cache usage is within the limit
 - **AND** open file handles, pinned files, and unsynced local edits are never evicted (unsynced local edits are permitted to temporarily exceed the configured cache limit until uploaded and clean)
 
-#### Scenario: Streaming an open unpinned file larger than the cache cap
-- **WHEN** an application sequentially or randomly reads an open, clean, unpinned file whose size exceeds the configured streaming cache limit
-- **THEN** reads continue to succeed by reclaiming previously read clean chunks of that open file via a sliding window (keeping the open handle intact and never evicting unsynced edits or pinned files), and remaining chunks are evicted once the handle closes
+#### Scenario: Streaming open unpinned files exceeding the cache cap in aggregate
+- **WHEN** one or more open, clean, unpinned files are being read and aggregate clean unpinned cache usage exceeds the configured streaming cache limit after closed clean blobs are evicted
+- **THEN** reads continue to succeed by reclaiming previously read clean chunks across those open files in LRU order via a sliding window (keeping open handles intact and never evicting unsynced edits or pinned files), and remaining chunks are evicted once handles close
 
 #### Scenario: Reading an uncached file while offline
 - **WHEN** an application attempts to read an uncached online-only file while offline
