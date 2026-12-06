@@ -1,0 +1,51 @@
+# Spec Delta
+
+## Purpose
+
+Integrates `~/GoogleDrive` directly into Omarchy's Folio file manager with a guaranteed sidebar entry and live sync status, right-click "Keep Downloaded", "Remove Local Copy", and "Copy Drive Link" actions, translated Columns-view status rows, and browser opening for Google Workspace web stubs.
+
+## ADDED Requirements
+
+### Requirement: Guaranteed Folio sidebar entry and live sync status
+The Folio plugin SHALL ensure `~/GoogleDrive` appears in Folio's sidebar with a monochrome icon, surface non-normal states (`syncing`, `paused`, `offline`, `low disk`, `sign in needed`, `error`) using `places` status/tone or a `section` subtitle per the Folio spike while leaving up-to-date clean, emit a changing state generation to refresh Columns details, and hide actions when the daemon is unreachable.
+
+#### Scenario: Normal synced state in Folio sidebar
+- **WHEN** `~/GoogleDrive` is mounted and up to date
+- **THEN** Folio's sidebar shows `~/GoogleDrive` with the Google Drive icon, no cluttering status label, and all applicable actions enabled
+
+#### Scenario: Active sync, low disk, or auth error in Folio sidebar
+- **WHEN** the daemon is syncing, paused, offline, low on disk space, or requires re-authentication
+- **THEN** the Folio plugin poll reports the corresponding status (with `warning`/`error` tone when decorating a `places` row, or status subtitle in a `section` row) and updates its state token so file details refresh
+
+#### Scenario: Daemon stopped or mount folder absent
+- **WHEN** `~/GoogleDrive` does not exist or `omagdrive-daemon` is unreachable
+- **THEN** the Folio plugin exits 0, emits `"actions": []`, and reports the stopped state cleanly without crashing or stalling Folio
+
+### Requirement: Right-click Keep Downloaded, Remove Local Copy, and Copy Drive Link actions
+The Folio plugin SHALL invoke the installed CLI binary directly by configured absolute path to expose **Keep Downloaded** and **Remove Local Copy** in the main right-click menu and **Copy Drive Link** under Share for items inside `~/GoogleDrive/`, returning immediately once pin/unpin operations are queued.
+
+#### Scenario: Right-clicking a file or folder to Keep Downloaded
+- **WHEN** the user selects one or more files or folders under `~/GoogleDrive/` in Folio and clicks **Keep Downloaded**
+- **THEN** the plugin queues the pin via the CLI, returns promptly without blocking Folio during download, and displays a translated notice confirming the action
+
+#### Scenario: Right-clicking a file or folder to Remove Local Copy
+- **WHEN** the user selects one or more files or folders under `~/GoogleDrive/` in Folio and clicks **Remove Local Copy**
+- **THEN** the plugin runs unpin via the CLI and returns a translated notice confirming removal, or an error/warning notice when unsynced edits remain
+
+#### Scenario: Copying a Google Drive web link
+- **WHEN** the user selects a single item under `~/GoogleDrive/` in Folio and clicks **Share > Copy Drive Link**
+- **THEN** the plugin returns Folio's `copy` and `notice` fields for a synced item, or returns a clear error notice if the file has not been uploaded to Google Drive yet
+
+### Requirement: Translated per-file sync state in Folio Columns details view
+The Folio plugin SHALL provide a fast details command (completing well within Folio's 2-second timeout) showing a `Google Drive` row in Folio's Columns details pane with status values translated according to `FOLIO_LANGUAGE`.
+
+#### Scenario: Inspecting an item's sync state in Columns view
+- **WHEN** the user selects an item under `~/GoogleDrive/` in Folio's Columns layout
+- **THEN** the details column displays a `Google Drive` row with its current state translated for `FOLIO_LANGUAGE` (`Online only`, `Downloaded (pinned)`, `Cached`, `Downloading`, `Waiting to upload`, `Uploading`, `Conflict`, `Read-only`, or `Error`)
+
+### Requirement: Opening Google Workspace stubs in the default web browser
+The installation SHALL register custom MIME types for `.gdoc`, `.gsheet`, `.gslides`, and `.glink` files (without declaring them as subclasses of JSON or plain text) bound to a desktop handler (`omagdrive-ctl open-doc %f`) that opens the stub's Google Drive URL in the user's default web browser.
+
+#### Scenario: Double-clicking a Google Workspace stub in Folio
+- **WHEN** the user double-clicks a `.gdoc`, `.gsheet`, `.gslides`, or `.glink` file inside `~/GoogleDrive/` in Folio
+- **THEN** Folio launches the registered stub handler and opens the corresponding Google Drive URL in the default browser instead of opening raw JSON in LibreOffice Writer or a text editor
