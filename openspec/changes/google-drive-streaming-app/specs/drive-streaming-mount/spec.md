@@ -57,8 +57,8 @@ The system SHALL download only the requested byte ranges or file contents when a
 
 #### Scenario: Evicting unpinned streaming cache entries when cap is reached
 - **WHEN** total allocated disk space for unpinned cached files exceeds the configured cache limit
-- **THEN** the system evicts least-recently-used clean unpinned closed files until usage is within the limit
-- **AND** open file handles, pinned files, and unsynced local edits are never evicted
+- **THEN** the system evicts least-recently-used clean unpinned closed files until clean cache usage is within the limit
+- **AND** open file handles, pinned files, and unsynced local edits are never evicted (unsynced local edits are permitted to temporarily exceed the configured cache limit until uploaded and clean)
 
 #### Scenario: Streaming an open unpinned file larger than the cache cap
 - **WHEN** an application sequentially or randomly reads an open, clean, unpinned file whose size exceeds the configured streaming cache limit

@@ -30,7 +30,7 @@ The Folio plugin SHALL invoke the installed CLI binary directly by configured ab
 
 #### Scenario: Right-clicking a file or folder to Remove Local Copy
 - **WHEN** the user selects one or more files or folders under `~/GoogleDrive/` in Folio and clicks **Remove Local Copy**
-- **THEN** the CLI synchronously checks local metadata and returns an inherited-pin notice (if blocked by a pinned ancestor) or an unsynced-edits warning immediately, or otherwise queues local removal, returns promptly with a translated notice that removal is queued, and surfaces any post-queue removal failure via the daemon error state in Folio's sidebar/Columns details and OmaGDrive
+- **THEN** the CLI synchronously checks local metadata and returns an inherited-pin notice (if blocked by a pinned ancestor) or an unsynced-edits error (for a dirty single file) immediately, queues partial cleanup for a pinned folder containing dirty or directly pinned descendants (clearing only the folder's own direct pin and removing clean no-longer-pinned copies while retaining dirty and still-pinned copies), otherwise queues full local removal, returns promptly with a translated notice that removal is queued, and surfaces any post-queue failure via the daemon error state in Folio's sidebar/Columns details and OmaGDrive
 
 #### Scenario: Copying a Google Drive web link
 - **WHEN** the user selects a single item under `~/GoogleDrive/` in Folio and clicks **Share > Copy Drive Link**

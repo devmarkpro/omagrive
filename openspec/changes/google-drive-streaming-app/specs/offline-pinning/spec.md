@@ -77,9 +77,9 @@ The system SHALL allow users to invoke "Remove Local Copy" on any pinned or mere
 - **WHEN** the user invokes "Remove Local Copy" on a single file with pending local edits that have not uploaded yet
 - **THEN** the system refuses to delete the unsynced local copy and returns a clear error stating that unsynced changes exist
 
-#### Scenario: Unpinning a folder with dirty or directly pinned children
-- **WHEN** the user invokes "Remove Local Copy" on a pinned folder that contains clean inherited children, dirty children, or children with their own direct pin
-- **THEN** the system clears only the folder's own direct pin, deletes local blobs for clean inherited children, keeps dirty children locally until uploaded, preserves each directly pinned child's pin and local blob, and reports counts of any kept items
+#### Scenario: Unpinning a folder with dirty or directly pinned descendants
+- **WHEN** the user invokes "Remove Local Copy" on a pinned folder that contains clean descendants, dirty descendants, or directly pinned child files or folders (including clean files inside a directly pinned child folder)
+- **THEN** the system clears only the folder's own direct pin, deletes local blobs strictly for clean descendants that are no longer effectively pinned after clearing that pin, keeps dirty descendants locally until uploaded, preserves every directly pinned child and all descendants beneath directly pinned child folders, and reports counts of any kept items
 
 #### Scenario: Refusing removal of a file inside a pinned ancestor folder
 - **WHEN** the user invokes "Remove Local Copy" on an item whose ancestor folder is pinned
