@@ -1,32 +1,40 @@
 schema: spec-driven
 
-# Project context (optional)
-# Add only constraints that should guide OpenSpec artifacts and workflows.
-# Include constraints an agent cannot infer by reading the code.
-# Keep general project documentation and discoverable codebase facts out.
-# Example:
-#   context: |
-#     Designs and tasks must cover Windows, macOS, and Linux
-#     Write all artifacts in Spanish
+context: |
+  OmaGDrive is a Linux desktop app for Omarchy (Arch Linux only, not macOS or Windows).
+  One CMake repository builds three compiled binaries: omagdrive-daemon (Go FUSE3 + SQLite WAL + Google Drive API v3 + OAuth2 PKCE + UNIX socket IPC), omagdrive-ctl (Go CLI + Folio backend + open-doc + unmount-stale), and omagdrive (thin C++/Qt Quick GUI shell following omarchy-make-app).
+  All non-negotiable invariants have stable IDs in docs/invariants.md (INV-FUSE-*, INV-DATA-*, INV-STORE-*, INV-SEC-*, INV-IPC-*, INV-GUI-*). Reference IDs instead of restating prose.
+  Never call Google Drive files.delete (INV-DATA-01); deletions only queue trashed=true.
+  Automated tests never touch the user's real ~/GoogleDrive, live Google Drive account, ~/.local/state/omagdrive credentials/tokens, or active systemd --user unit.
+  During M0 through M5 (issues #2 to #7), openspec/changes/google-drive-streaming-app/ remains the single active umbrella change on main and archives only after M5 merges. After M5, switch to one atomic change per capability.
 
-# Per-artifact rules (optional)
-# Add custom rules for specific artifacts.
-# Example:
-#   rules:
-#     proposal:
-#       - Keep proposals under 500 words
-#       - Always state what is out of scope
-#     tasks:
-#       - Break tasks into chunks of max 2 hours
+rules:
+  proposal:
+    - "Reference the linked GitHub issue (for example `Issue #N`) and add `x-issue: <N>` to `.openspec.yaml` (for post-M5 changes)."
+    - State explicit non-goals and what is out of scope.
+    - Keep post-M5 proposals to one logical capability change; split large work at capability boundaries.
+  specs:
+    - Describe observable behavior (POSIX/FUSE behavior, IPC payloads, CLI stdout/stderr/exit codes, Folio JSON, GUI state), never internal implementation details.
+    - Use RFC 2119 keywords (SHALL, MUST, SHOULD, MAY) and include failure, offline, permission, and edge-case scenarios.
+    - For any scenario involving filesystem or editor behavior, name the concrete syscall sequence (open, write, fsync, rename, unlink, close) and expected errno on failure.
+  design:
+    - State crash ordering (blob -> fsync -> SQLite tx, INV-STORE-01) and FUSE callback safety (INV-FUSE-01, INV-FUSE-02) for any new write or invalidation path.
+    - Document security and permission boundaries (file modes, socket dir mode, URL validation, secret redaction) with INV-SEC-* references.
+    - Keep C++ strictly to the thin GUI shell (INV-GUI-01); justify any logic that crosses the Go/C++ boundary.
+    - Record observed M0 spike findings under spikes/S0N-<topic>.md and update design.md or specs in the same PR when assumptions change.
+  tasks:
+    - Tag each task with its test tier (`unit`, `fuse`, `gui`, `drive`, or `visual`).
+    - Include running local checks (`openspec validate --all --strict`, `bin/test`), `pr-reviewer`, conditional `security-reviewer`, and local `coderabbit` CLI review before opening a PR.
 
-# Per-operation guidance (optional)
-# Add advisory guidance for how apply and archive work should be conducted.
-# This is separate from artifact rules above.
-# Example:
-#   operations:
-#     apply:
-#       guidance:
-#         - Keep test summaries concise
-#     archive:
-#       guidance:
-#         - Summarize the archive outcome before finishing
+operations:
+  apply:
+    guidance:
+      - Read `AGENTS.md`, `CONTRIBUTING.md`, `AI_POLICY.md`, and `docs/invariants.md` before starting implementation.
+      - Never silently narrow, defer, or drop specified behavior; update `design.md` or specs in the same PR when real-world findings or scope changes require an adjustment.
+      - Tick off completed items in `tasks.md` in each milestone PR (`Part of #N`, final PR `Closes #N`).
+      - Run applicable local test tiers, `pr-reviewer`, conditional `security-reviewer`, and local `coderabbit` CLI review before opening or updating a PR.
+  archive:
+    guidance:
+      - During M0 through M5, do not archive `google-drive-streaming-app` or sync partial capabilities into `openspec/specs/` until M5 (#7) is merged to `main`.
+      - For post-M5 atomic changes, archive only after the PR is merged to `main`, so `openspec/specs/` always reflects shipped behavior.
+      - Confirm `openspec validate --all --strict` and `openspec validate --archived --strict` pass after archiving.

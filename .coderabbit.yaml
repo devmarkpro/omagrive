@@ -1,0 +1,86 @@
+# yaml-language-server: $schema=https://www.coderabbit.ai/integrations/schema.v2.json
+reviews:
+  profile: assertive
+  poem: false
+  high_level_summary: true
+  high_level_summary_in_walkthrough: true
+  collapse_walkthrough: false
+  path_instructions:
+    - path: "daemon/internal/fs/**"
+      instructions: >-
+        Enforce INV-FUSE-01..04 and INV-DATA-01 from docs/invariants.md: flag any
+        NotifyContent/NotifyEntry/NotifyDelete called inside a FUSE callback,
+        instantiating forgotten inodes, unguarded synchronous Drive sync in a
+        handler, violations of the src_node_id-surviving Rename rule, missing
+        renameat2 flag handling, or any remote permanent delete.
+    - path: "daemon/internal/store/**"
+      instructions: >-
+        Enforce INV-STORE-01..03 and INV-DATA-02 from docs/invariants.md: verify
+        blob -> fsync -> SQLite tx crash ordering, DSN PRAGMAs on every pooled
+        connection (including query_only on readers), sparse st_blocks*512
+        accounting, and eviction immunity for pinned and dirty nodes.
+    - path: "daemon/internal/drive/**"
+      instructions: >-
+        Enforce INV-DATA-01, INV-DATA-03, and INV-DATA-04 from docs/invariants.md:
+        flag any call to Drive Files.Delete (trashed=true only), verify dirty
+        nodes are never overwritten by remote updates, verify base_revision_id/md5
+        conflict checks before dirty upload commit, and verify 403 error reason
+        distinction (retry rate limits, fail terminal permissions/quota).
+    - path: "daemon/internal/sync/**"
+      instructions: >-
+        Enforce INV-DATA-01..04 and INV-FUSE-01..02 from docs/invariants.md:
+        verify topological crawl ordering, trashed-folder descendant filtering,
+        live-inode checks before async Notify*, and free-disk reserve guards.
+    - path: "daemon/internal/auth/**"
+      instructions: >-
+        Enforce INV-SEC-01..03 from docs/invariants.md: verify 0600 atomic writes
+        under ~/.local/state/omagdrive/, zero secret logging, strict 127.0.0.1:0
+        loopback bind, PKCE S256, constant-time state validation, single in-flight
+        flow, and 5-minute timeout.
+    - path: "daemon/internal/config/**"
+      instructions: >-
+        Enforce INV-SEC-01 and INV-SEC-02 from docs/invariants.md: verify
+        non-secret config stays in ~/.config/omagdrive/ while secrets stay in
+        ~/.local/state/omagdrive/ with 0600 atomic writes and zero secret logging.
+    - path: "daemon/internal/ipc/**"
+      instructions: >-
+        Enforce INV-IPC-01 and INV-SEC-04 from docs/invariants.md: verify 0700
+        socket directory permissions, bounded JSON-RPC payload reading,
+        protocol_version + machine-readable enum fields, and subscribe overflow
+        recovery via dirty-signal coalesced full snapshot without polling.
+    - path: "daemon/cmd/omagdrive-ctl/**"
+      instructions: >-
+        Enforce INV-IPC-02, INV-SEC-04, and INV-SEC-05 from docs/invariants.md:
+        verify open-doc strictly validates https:// URLs without shell
+        interpolation, unmount-stale checks /proc/self/mountinfo for
+        fuse.omagdrive only, and folio poll/details exit 0 degraded when daemon
+        is down with FOLIO_LANGUAGE translation.
+    - path: "src/**"
+      instructions: >-
+        Enforce INV-IPC-03, INV-GUI-01, and INV-GUI-02 from docs/invariants.md:
+        keep C++ strictly to the thin Omarchy GUI shell, leave shared
+        Theme/Translator files untouched, avoid polling timers, and verify
+        main.cpp execv dispatch does not intercept open or Qt runtime flags.
+    - path: "folio-plugin/**"
+      instructions: >-
+        Enforce INV-IPC-02 and INV-GUI-02 from docs/invariants.md: verify
+        configured absolute omagdrive-ctl paths without shell wrappers, <2s
+        details latency assumptions, and en/da translation key parity.
+    - path: "openspec/**"
+      instructions: >-
+        Check completeness, correctness, and coherence against docs/invariants.md
+        and openspec/config.yaml. Verify syscall sequences, errnos, test tiers,
+        and that google-drive-streaming-app is not archived prematurely before M5.
+    - path: ".github/workflows/**"
+      instructions: >-
+        Verify top-level permissions: {}, least-privilege job permissions,
+        40-char SHA-pinned third-party actions, persist-credentials: false on
+        checkout, explicit timeout-minutes, and no PR-head checkout in
+        pull_request_target.
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "AGENTS.md"
+      - "**/AGENTS.md"
+      - "docs/invariants.md"

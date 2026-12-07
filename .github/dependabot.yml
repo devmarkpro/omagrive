@@ -1,0 +1,29 @@
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: "chore(ci)"
+    open-pull-requests-limit: 5
+
+  # Enable once M0 (#2) initializes daemon/go.mod:
+  # - package-ecosystem: "gomod"
+  #   directory: "/daemon"
+  #   schedule:
+  #     interval: "monthly"
+  #   ignore:
+  #     - dependency-name: "github.com/hanwen/go-fuse/v2"
+  #       update-types: ["version-update:semver-major"]
+  #   groups:
+  #     go-dependencies:
+  #       patterns:
+  #         - "*"
+  #   commit-message:
+  #     prefix: "chore(deps)"
+  #   open-pull-requests-limit: 5
