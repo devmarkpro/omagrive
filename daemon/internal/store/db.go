@@ -63,6 +63,121 @@ type SyncState struct {
 	StateGen       int64
 }
 
+// rwGate is a writer-preferring shared/exclusive gate that honors context
+// cancellation while waiting to acquire access.
+type rwGate struct {
+	mu              sync.Mutex
+	activeReaders   int
+	activeWriter    bool
+	waitingWriters  int
+	notify          chan struct{}
+	onExclusiveWait func()
+}
+
+func newRWGate() *rwGate {
+	return &rwGate{
+		notify: make(chan struct{}),
+	}
+}
+
+func (g *rwGate) broadcastLocked() {
+	close(g.notify)
+	g.notify = make(chan struct{})
+}
+
+func (g *rwGate) acquireShared(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for {
+		g.mu.Lock()
+		if !g.activeWriter && g.waitingWriters == 0 {
+			if err := ctx.Err(); err != nil {
+				g.mu.Unlock()
+				return err
+			}
+			g.activeReaders++
+			g.mu.Unlock()
+			return nil
+		}
+		waitCh := g.notify
+		g.mu.Unlock()
+
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (g *rwGate) releaseShared() {
+	g.mu.Lock()
+	g.activeReaders--
+	if g.activeReaders < 0 {
+		g.mu.Unlock()
+		panic("rwGate: negative activeReaders")
+	}
+	if g.activeReaders == 0 {
+		g.broadcastLocked()
+	}
+	g.mu.Unlock()
+}
+
+func (g *rwGate) acquireExclusive(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	g.mu.Lock()
+	g.waitingWriters++
+	for {
+		if !g.activeWriter && g.activeReaders == 0 {
+			if err := ctx.Err(); err != nil {
+				g.waitingWriters--
+				if g.waitingWriters == 0 {
+					g.broadcastLocked()
+				}
+				g.mu.Unlock()
+				return err
+			}
+			g.waitingWriters--
+			g.activeWriter = true
+			g.mu.Unlock()
+			return nil
+		}
+		waitCh := g.notify
+		hook := g.onExclusiveWait
+		g.mu.Unlock()
+
+		if hook != nil {
+			hook()
+		}
+		select {
+		case <-waitCh:
+			g.mu.Lock()
+		case <-ctx.Done():
+			g.mu.Lock()
+			g.waitingWriters--
+			if g.waitingWriters == 0 && !g.activeWriter {
+				g.broadcastLocked()
+			}
+			g.mu.Unlock()
+			return ctx.Err()
+		}
+	}
+}
+
+func (g *rwGate) releaseExclusive() {
+	g.mu.Lock()
+	if !g.activeWriter {
+		g.mu.Unlock()
+		panic("rwGate: releaseExclusive without activeWriter")
+	}
+	g.activeWriter = false
+	g.broadcastLocked()
+	g.mu.Unlock()
+}
+
 // Store owns the single-writer SQLite WAL connection and concurrent reader pool
 // (INV-STORE-02), plus coalesced access-time batching.
 type Store struct {
@@ -73,9 +188,10 @@ type Store struct {
 	accessMu      sync.Mutex
 	pendingAccess map[int64]int64
 	nodeMu        [64]sync.Mutex
-	pinEvictMu    sync.RWMutex
+	pinGate       *rwGate
 
 	flushBeforeWriteHook func(ctx context.Context) error
+	closeBeforeWaitHook  func()
 
 	closeOnce sync.Once
 	closeErr  error
@@ -145,6 +261,7 @@ func Open(dbPath string) (*Store, error) {
 		reader:        reader,
 		flushGate:     flushGate,
 		pendingAccess: make(map[int64]int64),
+		pinGate:       newRWGate(),
 	}, nil
 }
 
@@ -278,23 +395,20 @@ func (s *Store) Reader() *sql.DB {
 	return s.reader
 }
 
-// Close flushes pending coalesced access times and closes both reader and writer pools.
+// Close waits for any in-flight access flush, flushes remaining coalesced access
+// times, and closes both reader and writer pools.
 func (s *Store) Close() error {
 	s.closeOnce.Do(func() {
+		if s.closeBeforeWaitHook != nil {
+			s.closeBeforeWaitHook()
+		}
+		if s.flushGate != nil {
+			<-s.flushGate
+			defer func() { s.flushGate <- struct{}{} }()
+		}
+
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-
-		if s.flushGate != nil {
-			select {
-			case <-s.flushGate:
-				defer func() { s.flushGate <- struct{}{} }()
-			case <-ctx.Done():
-				readerErr := s.reader.Close()
-				writerErr := s.writer.Close()
-				s.closeErr = errors.Join(fmt.Errorf("wait for flush gate on close: %w", ctx.Err()), readerErr, writerErr)
-				return
-			}
-		}
 
 		flushErr := s.flushAccessTimesLocked(ctx)
 		readerErr := s.reader.Close()
@@ -571,6 +685,11 @@ func (s *Store) UpsertNode(ctx context.Context, n Node) (Node, error) {
 	} else if !IsValidPOSIXName(desiredBase) {
 		desiredBase = EscapePOSIXName(desiredBase, "")
 	}
+
+	if err := s.pinGate.acquireExclusive(ctx); err != nil {
+		return Node{}, err
+	}
+	defer s.pinGate.releaseExclusive()
 
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {

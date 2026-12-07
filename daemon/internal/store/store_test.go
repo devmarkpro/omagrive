@@ -595,10 +595,18 @@ func TestINV_STORE_02_CloseWaitsForInFlightFlush(t *testing.T) {
 
 		detached := make(chan struct{})
 		release := make(chan struct{})
+		var releaseOnce sync.Once
+		defer releaseOnce.Do(func() { close(release) })
+
 		st.flushBeforeWriteHook = func(context.Context) error {
 			close(detached)
 			<-release
 			return nil
+		}
+
+		closeEntered := make(chan struct{})
+		st.closeBeforeWaitHook = func() {
+			close(closeEntered)
 		}
 
 		flushErrCh := make(chan error, 1)
@@ -612,13 +620,14 @@ func TestINV_STORE_02_CloseWaitsForInFlightFlush(t *testing.T) {
 			closeErrCh <- st.Close()
 		}()
 
+		<-closeEntered
 		select {
 		case err := <-closeErrCh:
 			t.Fatalf("Close returned prematurely while flush held gate: %v", err)
-		case <-time.After(25 * time.Millisecond):
+		case <-time.After(15 * time.Millisecond):
 		}
 
-		close(release)
+		releaseOnce.Do(func() { close(release) })
 		if err := <-flushErrCh; err != nil {
 			t.Fatalf("FlushAccessTimes: %v", err)
 		}
@@ -662,6 +671,9 @@ func TestINV_STORE_02_CloseWaitsForInFlightFlush(t *testing.T) {
 
 		detached := make(chan struct{})
 		release := make(chan struct{})
+		var releaseOnce sync.Once
+		defer releaseOnce.Do(func() { close(release) })
+
 		var once sync.Once
 		simulatedErr := errors.New("simulated writer error")
 		st.flushBeforeWriteHook = func(context.Context) error {
@@ -677,6 +689,11 @@ func TestINV_STORE_02_CloseWaitsForInFlightFlush(t *testing.T) {
 			return nil
 		}
 
+		closeEntered := make(chan struct{})
+		st.closeBeforeWaitHook = func() {
+			close(closeEntered)
+		}
+
 		flushErrCh := make(chan error, 1)
 		go func() {
 			flushErrCh <- st.FlushAccessTimes(ctx)
@@ -688,13 +705,14 @@ func TestINV_STORE_02_CloseWaitsForInFlightFlush(t *testing.T) {
 			closeErrCh <- st.Close()
 		}()
 
+		<-closeEntered
 		select {
 		case err := <-closeErrCh:
 			t.Fatalf("Close returned prematurely while failing flush held gate: %v", err)
-		case <-time.After(25 * time.Millisecond):
+		case <-time.After(15 * time.Millisecond):
 		}
 
-		close(release)
+		releaseOnce.Do(func() { close(release) })
 		if err := <-flushErrCh; !errors.Is(err, simulatedErr) {
 			t.Fatalf("FlushAccessTimes err = %v, want %v", err, simulatedErr)
 		}
@@ -736,6 +754,9 @@ func TestINV_STORE_02_CloseWaitsForInFlightFlush(t *testing.T) {
 		st.TouchAccess(node.NodeID, 1001)
 		detached := make(chan struct{})
 		release := make(chan struct{})
+		var releaseOnce sync.Once
+		defer releaseOnce.Do(func() { close(release) })
+
 		var once sync.Once
 		st.flushBeforeWriteHook = func(context.Context) error {
 			once.Do(func() {
@@ -755,15 +776,24 @@ func TestINV_STORE_02_CloseWaitsForInFlightFlush(t *testing.T) {
 		const newerTS int64 = 9009
 		st.TouchAccess(node.NodeID, newerTS)
 
-		waitCtx, cancel := context.WithTimeout(ctx, 15*time.Millisecond)
+		waitCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
 		defer cancel()
-		if err := st.FlushAccessTimes(waitCtx); !errors.Is(err, context.DeadlineExceeded) {
-			close(release)
-			t.Fatalf("waiting FlushAccessTimes err = %v, want context.DeadlineExceeded", err)
+		waitErrCh := make(chan error, 1)
+		go func() {
+			waitErrCh <- st.FlushAccessTimes(waitCtx)
+		}()
+
+		select {
+		case err := <-waitErrCh:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("waiting FlushAccessTimes err = %v, want context.DeadlineExceeded", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("waiting FlushAccessTimes did not return promptly on expired context")
 		}
 
 		// Releasing flush 1 and closing must flush untouched newerTS.
-		close(release)
+		releaseOnce.Do(func() { close(release) })
 		if err := <-flush1ErrCh; err != nil {
 			t.Fatalf("flush 1: %v", err)
 		}

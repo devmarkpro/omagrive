@@ -36,6 +36,9 @@ func (s *Store) FlushAccessTimes(ctx context.Context) error {
 			return ctx.Err()
 		}
 		defer func() { s.flushGate <- struct{}{} }()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	return s.flushAccessTimesLocked(ctx)
 }

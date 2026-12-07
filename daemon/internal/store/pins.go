@@ -14,8 +14,10 @@ func (s *Store) SetDirectPin(ctx context.Context, nodeID int64, pinned bool) err
 		return fmt.Errorf("invalid node_id %d", nodeID)
 	}
 
-	s.pinEvictMu.Lock()
-	defer s.pinEvictMu.Unlock()
+	if err := s.pinGate.acquireExclusive(ctx); err != nil {
+		return err
+	}
+	defer s.pinGate.releaseExclusive()
 
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {

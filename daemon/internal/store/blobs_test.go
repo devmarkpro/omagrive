@@ -63,14 +63,17 @@ func TestINV_STORE_01_CrashBetweenFsyncAndCommit(t *testing.T) {
 	if err := bs.WriteChunk(ctx, cleanNode.NodeID, 0, payload); !errors.Is(err, errSimulatedCrash) {
 		t.Fatalf("clean WriteChunk err = %v, want %v", err, errSimulatedCrash)
 	}
-	if err := bs.WriteChunk(ctx, dirtyNode.NodeID, 0, payload); !errors.Is(err, errSimulatedCrash) {
-		t.Fatalf("dirty WriteChunk err = %v, want %v", err, errSimulatedCrash)
-	}
 	bs.faultBeforeCommit = nil
 
-	// Both blobs exist with 0600 permissions, neither has a chunks row in SQLite.
+	// Local dirty files written directly into blobsDir also have no chunks row yet.
 	cleanBlobPath := filepath.Join(blobsDir, "2")
-	dirtyBlobPath := filepath.Join(blobsDir, "3")
+	dirtyBlobPath, err := bs.blobPath(dirtyNode.NodeID)
+	if err != nil {
+		t.Fatalf("blobPath dirtyNode: %v", err)
+	}
+	if err := os.WriteFile(dirtyBlobPath, payload, 0o600); err != nil {
+		t.Fatalf("seed dirty blob: %v", err)
+	}
 	for _, p := range []string{cleanBlobPath, dirtyBlobPath} {
 		info, statErr := os.Lstat(p)
 		if statErr != nil {
@@ -331,13 +334,15 @@ func TestINV_DATA_02_ReclaimTrashedOrRemoved(t *testing.T) {
 		CanDownload: true,
 		CanTrash:    true,
 		DirectPin:   true,
-		Dirty:       true,
 	})
 	if err != nil {
 		t.Fatalf("upsert dirtyPinned: %v", err)
 	}
 	if err := bs.WriteChunk(ctx, dirtyPinned.NodeID, 0, []byte("dirty-unsynced-data")); err != nil {
 		t.Fatalf("WriteChunk dirtyPinned: %v", err)
+	}
+	if err := st.SetDirty(ctx, dirtyPinned.NodeID, true); err != nil {
+		t.Fatalf("SetDirty dirtyPinned: %v", err)
 	}
 
 	// 3. Clean node with pending non-trash upload_queue op -> direct_pin cleared, blob preserved.
@@ -653,13 +658,15 @@ func TestINV_STORE_01_PunchHoleCrashSafety(t *testing.T) {
 		LocalName: "dirty-nopunch.bin",
 		Size:      1024,
 		CanEdit:   true,
-		Dirty:     true,
 	})
 	if err != nil {
 		t.Fatalf("insert dirtyNode: %v", err)
 	}
 	if err := bs.WriteChunk(ctx, dirtyNode.NodeID, 0, []byte("keep-dirty")); err != nil {
 		t.Fatalf("WriteChunk dirtyNode: %v", err)
+	}
+	if err := st.SetDirty(ctx, dirtyNode.NodeID, true); err != nil {
+		t.Fatalf("SetDirty dirtyNode: %v", err)
 	}
 	if err := bs.PunchHole(ctx, dirtyNode.NodeID, 0); err == nil {
 		t.Fatal("PunchHole unexpectedly succeeded on dirty node")
@@ -705,13 +712,15 @@ func TestINV_DATA_02_ReclaimHardDeletedAndDirtyMD5(t *testing.T) {
 		LocalName: "dirty-md5.bin",
 		Size:      11,
 		CanEdit:   true,
-		Dirty:     true,
 	})
 	if err != nil {
 		t.Fatalf("insert dirtyNode: %v", err)
 	}
 	if err := bs.WriteChunk(ctx, dirtyNode.NodeID, 0, []byte("unsynced-ok")); err != nil {
 		t.Fatalf("WriteChunk dirtyNode: %v", err)
+	}
+	if err := st.SetDirty(ctx, dirtyNode.NodeID, true); err != nil {
+		t.Fatalf("SetDirty dirtyNode: %v", err)
 	}
 	if err := bs.VerifyFullHydrationMD5(ctx, dirtyNode.NodeID, "00000000000000000000000000000000"); !errors.Is(err, ErrChecksumMismatch) {
 		t.Fatalf("dirty VerifyFullHydrationMD5 err = %v, want ErrChecksumMismatch", err)
@@ -1311,73 +1320,72 @@ func TestINV_STORE_01_CleanSlotOverwriteAfterUpsertInvalidation(t *testing.T) {
 	}
 }
 
-func TestINV_DATA_02_DirtyChunkReplacementFailurePreservesOriginal(t *testing.T) {
+func TestINV_DATA_03_WriteChunkRejectsDirtyNode(t *testing.T) {
 	ctx := context.Background()
 	st, bs, blobsDir := openTestBlobStore(t)
 
-	dirtyNode, err := st.InsertLocalNode(ctx, Node{
+	// 1. Existing cached clean file transitioned to dirty: WriteChunk MUST fail with
+	// ErrDirtyNode and leave existing local dirty bytes and chunk rows untouched.
+	node, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(RootNodeID),
+		DriveID:     strPtr("dirty-reject"),
+		DriveName:   "dirty-reject.bin",
+		Size:        ChunkSize + 32,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+
+	origChunk0 := bytes.Repeat([]byte("D"), 4096)
+	origChunk1 := []byte("chunk1-stays-intact")
+	if err := bs.WriteChunk(ctx, node.NodeID, 0, origChunk0); err != nil {
+		t.Fatalf("WriteChunk 0: %v", err)
+	}
+	if err := bs.WriteChunk(ctx, node.NodeID, 1, origChunk1); err != nil {
+		t.Fatalf("WriteChunk 1: %v", err)
+	}
+	if err := st.SetDirty(ctx, node.NodeID, true); err != nil {
+		t.Fatalf("SetDirty: %v", err)
+	}
+
+	if err := bs.WriteChunk(ctx, node.NodeID, 0, []byte("remote-overwrite")); !errors.Is(err, ErrDirtyNode) {
+		t.Fatalf("WriteChunk on dirty node err = %v, want ErrDirtyNode", err)
+	}
+	if has, err := bs.HasChunk(ctx, node.NodeID, 0); err != nil || !has {
+		t.Fatalf("dirty chunk 0 lost after rejected WriteChunk: (%v, %v)", has, err)
+	}
+	got0, err := bs.ReadChunk(ctx, node.NodeID, 0, ChunkSize)
+	if err != nil || !bytes.Equal(got0, origChunk0) {
+		t.Fatalf("dirty chunk 0 altered after rejected WriteChunk: len=%d err=%v", len(got0), err)
+	}
+	got1, err := bs.ReadChunk(ctx, node.NodeID, 1, ChunkSize)
+	if err != nil || !bytes.Equal(got1, origChunk1) {
+		t.Fatalf("dirty chunk 1 altered after rejected WriteChunk: (%q, %v)", got1, err)
+	}
+
+	// 2. Newly created dirty local file without blob: WriteChunk MUST refuse with
+	// ErrDirtyNode without creating blobs/<id> or chunks rows.
+	localDirty, err := st.InsertLocalNode(ctx, Node{
 		ParentID:  intPtr(RootNodeID),
-		LocalName: "dirty-stage.bin",
-		Size:      ChunkSize + 32,
+		LocalName: "new-local-dirty.bin",
+		Size:      64,
 		CanEdit:   true,
 		Dirty:     true,
 	})
 	if err != nil {
 		t.Fatalf("InsertLocalNode: %v", err)
 	}
-
-	origChunk0 := bytes.Repeat([]byte("D"), 4096)
-	origChunk1 := []byte("chunk1-stays-intact")
-	if err := bs.WriteChunk(ctx, dirtyNode.NodeID, 0, origChunk0); err != nil {
-		t.Fatalf("WriteChunk 0: %v", err)
+	if err := bs.WriteChunk(ctx, localDirty.NodeID, 0, []byte("should-reject")); !errors.Is(err, ErrDirtyNode) {
+		t.Fatalf("WriteChunk on new dirty node err = %v, want ErrDirtyNode", err)
 	}
-	if err := bs.WriteChunk(ctx, dirtyNode.NodeID, 1, origChunk1); err != nil {
-		t.Fatalf("WriteChunk 1: %v", err)
+	if _, statErr := os.Lstat(filepath.Join(blobsDir, "3")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("rejected dirty WriteChunk created blob 3 (err=%v)", statErr)
 	}
-
-	errStageFail := errors.New("simulated staging failure before rename")
-	bs.faultBeforeStageRename = func(nodeID, chunkIndex int64) error {
-		return errStageFail
-	}
-	if err := bs.WriteChunk(ctx, dirtyNode.NodeID, 0, []byte("short-failed-edit")); !errors.Is(err, errStageFail) {
-		t.Fatalf("failed dirty replacement err = %v, want %v", err, errStageFail)
-	}
-	bs.faultBeforeStageRename = nil
-
-	// Original chunk 0 and chunk 1 rows + bytes MUST stay 100% intact and readable,
-	// with zero leftover staging files in blobsDir.
-	if has, err := bs.HasChunk(ctx, dirtyNode.NodeID, 0); err != nil || !has {
-		t.Fatalf("dirty chunk 0 lost after failed replacement: (%v, %v)", has, err)
-	}
-	got0, err := bs.ReadChunk(ctx, dirtyNode.NodeID, 0, ChunkSize)
-	if err != nil || !bytes.Equal(got0, origChunk0) {
-		t.Fatalf("dirty chunk 0 altered after failed replacement: len=%d err=%v", len(got0), err)
-	}
-	got1, err := bs.ReadChunk(ctx, dirtyNode.NodeID, 1, ChunkSize)
-	if err != nil || !bytes.Equal(got1, origChunk1) {
-		t.Fatalf("dirty chunk 1 altered after failed replacement: (%q, %v)", got1, err)
-	}
-
-	entries, err := os.ReadDir(blobsDir)
-	if err != nil {
-		t.Fatalf("ReadDir blobsDir: %v", err)
-	}
-	if len(entries) != 1 || entries[0].Name() != "2" {
-		t.Fatalf("unexpected leftover files in blobsDir after failed stage: %+v", entries)
-	}
-
-	// Succeeding replacement atomically updates chunk 0 while preserving chunk 1.
-	updated0 := []byte("dirty-chunk0-updated-v2")
-	if err := bs.WriteChunk(ctx, dirtyNode.NodeID, 0, updated0); err != nil {
-		t.Fatalf("successful dirty replacement: %v", err)
-	}
-	got0, err = bs.ReadChunk(ctx, dirtyNode.NodeID, 0, ChunkSize)
-	if err != nil || !bytes.Equal(got0, updated0) {
-		t.Fatalf("ReadChunk 0 after replacement = (%q, %v), want %q", got0, err, updated0)
-	}
-	got1, err = bs.ReadChunk(ctx, dirtyNode.NodeID, 1, ChunkSize)
-	if err != nil || !bytes.Equal(got1, origChunk1) {
-		t.Fatalf("ReadChunk 1 after replacement = (%q, %v), want %q", got1, err, origChunk1)
+	if has, err := bs.HasChunk(ctx, localDirty.NodeID, 0); err != nil || has {
+		t.Fatalf("rejected dirty WriteChunk created chunk row: (%v, %v)", has, err)
 	}
 }
 
@@ -1397,6 +1405,19 @@ func TestINV_DATA_02_PunchHoleSerializesWithSetDirectPin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("upsert folder: %v", err)
 	}
+	pinnedFolder, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(RootNodeID),
+		DriveID:     strPtr("pin-race-pinned-folder"),
+		DriveName:   "pinned-folder",
+		IsDir:       true,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+		DirectPin:   true,
+	})
+	if err != nil {
+		t.Fatalf("upsert pinnedFolder: %v", err)
+	}
 	file, err := st.UpsertNode(ctx, Node{
 		ParentID:    intPtr(folder.NodeID),
 		DriveID:     strPtr("pin-race-file"),
@@ -1411,18 +1432,25 @@ func TestINV_DATA_02_PunchHoleSerializesWithSetDirectPin(t *testing.T) {
 	}
 
 	payload := bytes.Repeat([]byte("S"), int(ChunkSize))
+
+	// 1. Deterministic handshake proving SetDirectPin waits on pinGate while PunchHole holds it.
 	if err := bs.WriteChunk(ctx, file.NodeID, 0, payload); err != nil {
 		t.Fatalf("WriteChunk: %v", err)
 	}
-
-	// Deterministic barrier proving SetDirectPin(folder, true) cannot commit while
-	// PunchHole is between SQLite pin-check commit and Fallocate+Sync.
 	inPunch := make(chan struct{})
 	releasePunch := make(chan struct{})
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(releasePunch) })
+
 	bs.faultBeforePunchFallocate = func(nodeID, chunkIndex int64) error {
 		close(inPunch)
 		<-releasePunch
 		return nil
+	}
+	waitEntered := make(chan struct{})
+	var waitOnce sync.Once
+	st.pinGate.onExclusiveWait = func() {
+		waitOnce.Do(func() { close(waitEntered) })
 	}
 
 	punchDone := make(chan error, 1)
@@ -1436,14 +1464,14 @@ func TestINV_DATA_02_PunchHoleSerializesWithSetDirectPin(t *testing.T) {
 		pinDone <- st.SetDirectPin(ctx, folder.NodeID, true)
 	}()
 
+	<-waitEntered
 	select {
 	case err := <-pinDone:
-		close(releasePunch)
-		t.Fatalf("SetDirectPin committed while PunchHole held pinEvictMu (err=%v)", err)
-	case <-time.After(25 * time.Millisecond):
+		t.Fatalf("SetDirectPin committed while PunchHole held pinGate (err=%v)", err)
+	case <-time.After(15 * time.Millisecond):
 	}
 
-	close(releasePunch)
+	releaseOnce.Do(func() { close(releasePunch) })
 	if err := <-punchDone; err != nil {
 		t.Fatalf("PunchHole: %v", err)
 	}
@@ -1451,50 +1479,139 @@ func TestINV_DATA_02_PunchHoleSerializesWithSetDirectPin(t *testing.T) {
 		t.Fatalf("SetDirectPin: %v", err)
 	}
 	bs.faultBeforePunchFallocate = nil
+	st.pinGate.onExclusiveWait = nil
 
-	// Concurrent race loop: once SetDirectPin(folder, true) wins, PunchHole MUST
-	// refuse and keep cached blocks + bytes intact.
-	for iter := 0; iter < 8; iter++ {
-		if err := st.SetDirectPin(ctx, folder.NodeID, false); err != nil {
-			t.Fatalf("iter %d unpin: %v", iter, err)
-		}
-		if err := bs.WriteChunk(ctx, file.NodeID, 0, payload); err != nil {
-			t.Fatalf("iter %d WriteChunk: %v", iter, err)
-		}
+	// 2. SetDirectPin honors expired ctx immediately while PunchHole holds pinGate.
+	if err := st.SetDirectPin(ctx, folder.NodeID, false); err != nil {
+		t.Fatalf("unpin folder: %v", err)
+	}
+	if err := bs.WriteChunk(ctx, file.NodeID, 0, payload); err != nil {
+		t.Fatalf("rewrite chunk before cancel test: %v", err)
+	}
 
-		var wg sync.WaitGroup
-		var punchErr, pinErr error
-		start := make(chan struct{})
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			<-start
-			punchErr = bs.PunchHole(ctx, file.NodeID, 0)
-		}()
-		go func() {
-			defer wg.Done()
-			<-start
-			pinErr = st.SetDirectPin(ctx, folder.NodeID, true)
-		}()
-		close(start)
-		wg.Wait()
+	inPunch2 := make(chan struct{})
+	releasePunch2 := make(chan struct{})
+	var releaseOnce2 sync.Once
+	defer releaseOnce2.Do(func() { close(releasePunch2) })
 
-		if pinErr != nil {
-			t.Fatalf("iter %d SetDirectPin: %v", iter, pinErr)
+	bs.faultBeforePunchFallocate = func(nodeID, chunkIndex int64) error {
+		close(inPunch2)
+		<-releasePunch2
+		return nil
+	}
+	waitEntered2 := make(chan struct{})
+	var waitOnce2 sync.Once
+	st.pinGate.onExclusiveWait = func() {
+		waitOnce2.Do(func() { close(waitEntered2) })
+	}
+
+	punchDone2 := make(chan error, 1)
+	go func() {
+		punchDone2 <- bs.PunchHole(ctx, file.NodeID, 0)
+	}()
+	<-inPunch2
+
+	waitCtx, cancelWait := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer cancelWait()
+	cancelDone := make(chan error, 1)
+	go func() {
+		cancelDone <- st.SetDirectPin(waitCtx, folder.NodeID, true)
+	}()
+	<-waitEntered2
+
+	select {
+	case err := <-cancelDone:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("blocked SetDirectPin err = %v, want context.DeadlineExceeded", err)
 		}
-		has, hErr := bs.HasChunk(ctx, file.NodeID, 0)
-		if hErr != nil {
-			t.Fatalf("iter %d HasChunk: %v", iter, hErr)
-		}
-		if punchErr != nil {
-			if !has {
-				t.Fatalf("iter %d PunchHole failed (%v) yet chunk row missing", iter, punchErr)
-			}
-			alloc, aErr := bs.AllocatedBytes(file.NodeID)
-			if aErr != nil || alloc == 0 {
-				t.Fatalf("iter %d pinned chunk lost physical blocks after refused PunchHole: alloc=%d err=%v", iter, alloc, aErr)
-			}
-		}
+	case <-time.After(time.Second):
+		t.Fatal("SetDirectPin did not honor expired context while blocked on pinGate")
+	}
+
+	releaseOnce2.Do(func() { close(releasePunch2) })
+	if err := <-punchDone2; err != nil {
+		t.Fatalf("PunchHole 2: %v", err)
+	}
+	bs.faultBeforePunchFallocate = nil
+	st.pinGate.onExclusiveWait = nil
+
+	gotFolder, err := st.GetNode(ctx, folder.NodeID)
+	if err != nil {
+		t.Fatalf("GetNode(folder): %v", err)
+	}
+	if gotFolder.DirectPin {
+		t.Fatal("cancelled SetDirectPin still set direct_pin=true")
+	}
+
+	// 3. UpsertNode moving file into pinnedFolder serializes via pinGate and subsequent PunchHole refuses.
+	if err := bs.WriteChunk(ctx, file.NodeID, 0, payload); err != nil {
+		t.Fatalf("rewrite chunk before UpsertNode serialization test: %v", err)
+	}
+	inPunch3 := make(chan struct{})
+	releasePunch3 := make(chan struct{})
+	var releaseOnce3 sync.Once
+	defer releaseOnce3.Do(func() { close(releasePunch3) })
+
+	bs.faultBeforePunchFallocate = func(nodeID, chunkIndex int64) error {
+		close(inPunch3)
+		<-releasePunch3
+		return nil
+	}
+	moveWaitEntered := make(chan struct{})
+	var moveWaitOnce sync.Once
+	st.pinGate.onExclusiveWait = func() {
+		moveWaitOnce.Do(func() { close(moveWaitEntered) })
+	}
+
+	punchDone3 := make(chan error, 1)
+	go func() {
+		punchDone3 <- bs.PunchHole(ctx, file.NodeID, 0)
+	}()
+	<-inPunch3
+
+	moveDone := make(chan error, 1)
+	go func() {
+		_, uErr := st.UpsertNode(ctx, Node{
+			ParentID:    intPtr(pinnedFolder.NodeID),
+			DriveID:     strPtr("pin-race-file"),
+			DriveName:   "race-file.bin",
+			Size:        ChunkSize,
+			CanEdit:     true,
+			CanDownload: true,
+			CanTrash:    true,
+		})
+		moveDone <- uErr
+	}()
+	<-moveWaitEntered
+
+	select {
+	case err := <-moveDone:
+		t.Fatalf("UpsertNode moved file while PunchHole held pinGate (err=%v)", err)
+	case <-time.After(15 * time.Millisecond):
+	}
+
+	releaseOnce3.Do(func() { close(releasePunch3) })
+	if err := <-punchDone3; err != nil {
+		t.Fatalf("PunchHole 3: %v", err)
+	}
+	if err := <-moveDone; err != nil {
+		t.Fatalf("UpsertNode move: %v", err)
+	}
+	bs.faultBeforePunchFallocate = nil
+	st.pinGate.onExclusiveWait = nil
+
+	// Once moved under pinnedFolder, rewriting chunk and calling PunchHole must refuse (INV-DATA-02).
+	if err := bs.WriteChunk(ctx, file.NodeID, 0, payload); err != nil {
+		t.Fatalf("rewrite chunk after move into pinnedFolder: %v", err)
+	}
+	if err := bs.PunchHole(ctx, file.NodeID, 0); err == nil {
+		t.Fatal("PunchHole succeeded on file moved under pinned folder")
+	}
+	if has, hErr := bs.HasChunk(ctx, file.NodeID, 0); hErr != nil || !has {
+		t.Fatalf("chunk lost after refused PunchHole on inherited pin: (%v, %v)", has, hErr)
+	}
+	if alloc, aErr := bs.AllocatedBytes(file.NodeID); aErr != nil || alloc == 0 {
+		t.Fatalf("allocated bytes lost after refused PunchHole: alloc=%d err=%v", alloc, aErr)
 	}
 }
 
