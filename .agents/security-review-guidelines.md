@@ -20,7 +20,7 @@ Run a full security audit if the diff adds, modifies, or deletes files in any of
 | `SEC-TRIG-FUSE` | `daemon/internal/fs/`, `daemon/internal/drive/`, `daemon/internal/sync/`, `.Trash-$UID`, unmount logic, path escaping | Accidental remote deletion (`INV-DATA-01`), path traversal, `can_edit`/`can_trash` bypass, unsafe `fusermount3` (`INV-SEC-04`) |
 | `SEC-TRIG-EXEC` | `daemon/cmd/omagdrive-ctl/` (`open-doc`, `unmount-stale`, `folio`), `src/main.cpp` (`execv`), `folio-plugin/`, `share/mime/`, `share/applications/` | Command/flag injection into `xdg-open` or `fusermount3`, malicious URL schemes in `.gdoc`/`.glink` stubs (`INV-SEC-05`), `PATH` hijacking |
 | `SEC-TRIG-SYS` | `share/systemd/`, `CMakeLists.txt` install rules, packaging scripts | Insecure file permissions, `systemd --user` execution safety, unquoted/relative binary paths |
-| `SEC-TRIG-CI` | `.github/workflows/`, `.github/dependabot.yml`, `daemon/go.mod`, `daemon/go.sum`, `skills-lock.json`, `.agents/`, `.claude/`, `.coderabbit.yaml` | Supply-chain poisoning, unpinned GitHub Actions, overly broad `permissions`, `pull_request_target` code execution, guardrail tampering |
+| `SEC-TRIG-CI` | `.github/workflows/`, `.github/dependabot.yml`, `daemon/go.mod`, `daemon/go.sum`, `skills-lock.json`, `.agents/`, `.claude/`, `.codex/`, `.cursor/`, `.opencode/`, `.coderabbit.yaml`, `AGENTS.md`, `CLAUDE.md`, `AI_POLICY.md`, `docs/invariants.md` | Supply-chain poisoning, unpinned GitHub Actions, overly broad `permissions`, `pull_request_target` code execution, guardrail tampering |
 
 ## Security Audit Checklist (Apply Matching Sections)
 

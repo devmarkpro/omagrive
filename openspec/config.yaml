@@ -10,31 +10,56 @@ context: |
 
 rules:
   proposal:
-    - "Reference the linked GitHub issue (for example `Issue #N`) and add `x-issue: <N>` to `.openspec.yaml` (for post-M5 changes)."
+    - "Reference the linked GitHub issue (for example `Issue #N`) and add
+      `x-issue: <N>` to `.openspec.yaml` (for post-M5 changes)."
     - State explicit non-goals and what is out of scope.
-    - Keep post-M5 proposals to one logical capability change; split large work at capability boundaries.
+    - Keep post-M5 proposals to one logical capability change; split large work
+      at capability boundaries.
   specs:
-    - Describe observable behavior (POSIX/FUSE behavior, IPC payloads, CLI stdout/stderr/exit codes, Folio JSON, GUI state), never internal implementation details.
-    - Use RFC 2119 keywords (SHALL, MUST, SHOULD, MAY) and include failure, offline, permission, and edge-case scenarios.
-    - For any scenario involving filesystem or editor behavior, name the concrete syscall sequence (open, write, fsync, rename, unlink, close) and expected errno on failure.
+    - Describe observable behavior (POSIX/FUSE behavior, IPC payloads, CLI
+      stdout/stderr/exit codes, Folio JSON, GUI state), never internal
+      implementation details.
+    - Use RFC 2119 keywords (SHALL, MUST, SHOULD, MAY) and include failure,
+      offline, permission, and edge-case scenarios.
+    - For any scenario involving filesystem or editor behavior, name the
+      concrete syscall sequence (open, write, fsync, rename, unlink, close) and
+      expected errno on failure.
   design:
-    - State crash ordering (blob -> fsync -> SQLite tx, INV-STORE-01) and FUSE callback safety (INV-FUSE-01, INV-FUSE-02) for any new write or invalidation path.
-    - Document security and permission boundaries (file modes, socket dir mode, URL validation, secret redaction) with INV-SEC-* references.
-    - Keep C++ strictly to the thin GUI shell (INV-GUI-01); justify any logic that crosses the Go/C++ boundary.
-    - Record observed M0 spike findings under spikes/S0N-<topic>.md and update design.md or specs in the same PR when assumptions change.
+    - State crash ordering (blob -> fsync -> SQLite tx, INV-STORE-01) and FUSE
+      callback safety (INV-FUSE-01, INV-FUSE-02) for any new write or
+      invalidation path.
+    - Document security and permission boundaries (file modes, socket dir mode,
+      URL validation, secret redaction) with INV-SEC-* references.
+    - Keep C++ strictly to the thin GUI shell (INV-GUI-01); justify any logic
+      that crosses the Go/C++ boundary.
+    - Record observed M0 spike findings under spikes/S0N-<topic>.md and update
+      design.md or specs in the same PR when assumptions change.
   tasks:
-    - Tag each task with its test tier (`unit`, `fuse`, `gui`, `drive`, or `visual`).
-    - Include running local checks (`openspec validate --all --strict`, `bin/test`), `pr-reviewer`, conditional `security-reviewer`, and local `coderabbit` CLI review before opening a PR.
+    - Tag each task with its test tier (`unit`, `fuse`, `gui`, `drive`, or
+      `visual`).
+    - Include running local checks (`openspec validate --all --strict`,
+      `bin/test`), `pr-reviewer`, conditional `security-reviewer`, and local
+      `coderabbit` CLI review before opening a PR.
 
 operations:
   apply:
     guidance:
-      - Read `AGENTS.md`, `CONTRIBUTING.md`, `AI_POLICY.md`, and `docs/invariants.md` before starting implementation.
-      - Never silently narrow, defer, or drop specified behavior; update `design.md` or specs in the same PR when real-world findings or scope changes require an adjustment.
+      - Read `AGENTS.md`, `CONTRIBUTING.md`, `AI_POLICY.md`, and
+        `docs/invariants.md` before starting implementation.
+      - Never silently narrow, defer, or drop specified behavior; update
+        `design.md` or specs in the same PR when real-world findings or scope
+        changes require an adjustment.
       - Tick off completed items in `tasks.md` in each milestone PR (`Part of #N`, final PR `Closes #N`).
-      - Run applicable local test tiers, `pr-reviewer`, conditional `security-reviewer`, and local `coderabbit` CLI review before opening or updating a PR.
+      - Run applicable local test tiers, `pr-reviewer`, conditional
+        `security-reviewer`, and local `coderabbit` CLI review before opening or
+        updating a PR.
   archive:
     guidance:
-      - During M0 through M5, do not archive `google-drive-streaming-app` or sync partial capabilities into `openspec/specs/` until M5 (#7) is merged to `main`.
-      - For post-M5 atomic changes, archive only after the PR is merged to `main`, so `openspec/specs/` always reflects shipped behavior.
-      - Confirm `openspec validate --all --strict` and `openspec validate --archived --strict` pass after archiving.
+      - During M0 through M5, do not archive `google-drive-streaming-app` or
+        sync partial capabilities into `openspec/specs/` until M5 (#7) is merged
+        to `main`.
+      - For post-M5 atomic changes, archive only after the PR is merged to
+        `main`, so `openspec/specs/` always reflects shipped behavior.
+      - Confirm `openspec validate --all --strict` and `openspec validate
+        --archived --strict` pass after archiving.
+skillsScope: project

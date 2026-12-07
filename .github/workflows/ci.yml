@@ -10,7 +10,7 @@ permissions: {}
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   openspec:
@@ -31,6 +31,8 @@ jobs:
           node-version: "24"
 
       - name: Validate OpenSpec artifacts
+        env:
+          NPM_CONFIG_IGNORE_SCRIPTS: "true"
         run: |
           npx --yes @fission-ai/openspec@2.3.0 validate --all --strict
           npx --yes @fission-ai/openspec@2.3.0 validate --archived --strict
@@ -87,18 +89,18 @@ jobs:
           fi
           for dir in .agents/skills/*/; do
             name="$(basename "$dir")"
-            if [ ! -e ".claude/skills/$name" ]; then
+            if [ ! -L ".claude/skills/$name" ]; then
               echo "Missing .claude/skills/$name symlink for .agents/skills/$name"
               exit 1
             fi
           done
 
-      - name: Guard INV-DATA-01 (ban Drive Files.Delete)
+      - name: Guard INV-DATA-01 (ban Drive Files.Delete / EmptyTrash)
         run: |
           set -euo pipefail
           if [ -d daemon ]; then
-            if grep -rnE '\.Files\.Delete\(' daemon/; then
-              echo "INV-DATA-01 violation: Google Drive Files.Delete is forbidden (use trashed=true)."
+            if grep -rnE '\.Files\.(Delete|EmptyTrash)\(|NewFilesService\(' daemon/; then
+              echo "INV-DATA-01 violation: Google Drive permanent deletion APIs are forbidden (use trashed=true)."
               exit 1
             fi
           fi

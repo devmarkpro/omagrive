@@ -9,41 +9,68 @@ permissions:
   - action: subagent
     resource: "*"
     effect: deny
+  - action: webfetch
+    resource: "*"
+    effect: deny
+  - action: read
+    resource: "~/.local/state/omagdrive/*"
+    effect: deny
   - action: shell
     resource: "*"
     effect: deny
   - action: shell
-    resource: "git status*"
+    resource: "git status"
     effect: allow
   - action: shell
-    resource: "git diff*"
+    resource: "git status -sb"
     effect: allow
   - action: shell
-    resource: "git log*"
+    resource: "git branch --show-current"
     effect: allow
   - action: shell
-    resource: "git branch*"
+    resource: "git diff HEAD"
     effect: allow
   - action: shell
-    resource: "gh issue view*"
+    resource: "git diff origin/main...HEAD"
     effect: allow
   - action: shell
-    resource: "gh pr view*"
+    resource: "git diff main...HEAD"
     effect: allow
   - action: shell
-    resource: "gh pr diff*"
+    resource: "git diff --stat origin/main...HEAD"
     effect: allow
   - action: shell
-    resource: "gh pr checks*"
+    resource: "git diff --stat main...HEAD"
     effect: allow
   - action: shell
-    resource: "openspec validate*"
+    resource: "git diff --name-only origin/main...HEAD"
     effect: allow
   - action: shell
-    resource: "openspec status*"
+    resource: "git diff --name-only main...HEAD"
     effect: allow
   - action: shell
-    resource: "openspec list*"
+    resource: "git log -n 10 --oneline"
+    effect: allow
+  - action: shell
+    resource: "gh issue view *"
+    effect: allow
+  - action: shell
+    resource: "gh pr view *"
+    effect: allow
+  - action: shell
+    resource: "gh pr diff *"
+    effect: allow
+  - action: shell
+    resource: "gh pr checks *"
+    effect: allow
+  - action: shell
+    resource: "openspec validate --all --strict"
+    effect: allow
+  - action: shell
+    resource: "openspec status"
+    effect: allow
+  - action: shell
+    resource: "openspec list"
     effect: allow
 ---
 

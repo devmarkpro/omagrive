@@ -5,6 +5,10 @@ reviews:
   high_level_summary: true
   high_level_summary_in_walkthrough: true
   collapse_walkthrough: false
+  path_filters:
+    - "!.agents/skills/coderabbit-*/**"
+    - "!.agents/skills/openspec/**"
+    - "!.agents/skills/openspec-*/**"
   path_instructions:
     - path: "daemon/internal/fs/**"
       instructions: >-
@@ -66,6 +70,17 @@ reviews:
         Enforce INV-IPC-02 and INV-GUI-02 from docs/invariants.md: verify
         configured absolute omagdrive-ctl paths without shell wrappers, <2s
         details latency assumptions, and en/da translation key parity.
+    - path: "share/**"
+      instructions: >-
+        Enforce INV-SEC-05 and install/systemd safety from docs/invariants.md:
+        verify custom MIME XML does not subclass JSON/text, .desktop Exec and
+        systemd ExecStart/ExecStartPre/ExecStopPost use configured absolute paths,
+        and installed permissions follow 0755/0644.
+    - path: "CMakeLists.txt"
+      instructions: >-
+        Verify configured absolute paths for Folio manifest, .desktop, and
+        systemd units, 0755/0644 install modes, -mod=vendor/-mod=readonly Go
+        build wiring, and CTest tier registration.
     - path: "openspec/**"
       instructions: >-
         Check completeness, correctness, and coherence against docs/invariants.md
@@ -77,6 +92,11 @@ reviews:
         40-char SHA-pinned third-party actions, persist-credentials: false on
         checkout, explicit timeout-minutes, and no PR-head checkout in
         pull_request_target.
+    - path: ".{agents,claude,codex,cursor,opencode}/**"
+      instructions: >-
+        Check for guardrail weakening, overly broad shell allowlists in read-only
+        reviewer agents (such as wildcard git diff/branch flags), or missing
+        trigger coverage in .agents/security-review-guidelines.md.
 knowledge_base:
   code_guidelines:
     enabled: true
