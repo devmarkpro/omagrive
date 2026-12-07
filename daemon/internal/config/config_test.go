@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"golang.org/x/oauth2"
+	"golang.org/x/sys/unix"
 )
 
 func testPaths(t *testing.T) Paths {
@@ -111,6 +113,64 @@ func TestINV_SEC_01_AtomicSecretPermissionsAndSeparation(t *testing.T) {
 		if _, err := os.Stat(wrongPath); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("unexpected secret file in ConfigDir: %s", wrongPath)
 		}
+	}
+
+	// Verify atomic rename replacement: an open fd to old token.json continues to
+	// read the old payload while reopening the path reads the replacement.
+	oldFile, err := os.Open(paths.TokenFilePath())
+	if err != nil {
+		t.Fatalf("open old token.json: %v", err)
+	}
+	defer func() { _ = oldFile.Close() }()
+
+	updatedTok := tok
+	updatedTok.AccessToken = "ya29.synthetic-replaced-access"
+	updatedTok.RefreshToken = "1//synthetic-replaced-refresh"
+	if err := mgr.SaveToken(updatedTok); err != nil {
+		t.Fatalf("SaveToken replacement: %v", err)
+	}
+
+	oldBytes, err := io.ReadAll(oldFile)
+	if err != nil {
+		t.Fatalf("read old fd after replace: %v", err)
+	}
+	if !strings.Contains(string(oldBytes), tok.AccessToken) || strings.Contains(string(oldBytes), updatedTok.AccessToken) {
+		t.Fatalf("old fd did not retain old inode contents: %q", string(oldBytes))
+	}
+	gotReplaced, err := mgr.LoadToken()
+	if err != nil {
+		t.Fatalf("LoadToken after replace: %v", err)
+	}
+	if gotReplaced.AccessToken != updatedTok.AccessToken || gotReplaced.RefreshToken != updatedTok.RefreshToken {
+		t.Fatalf("reopened token = %+v, want replaced token", gotReplaced)
+	}
+
+	// Reject overlapping ConfigDir and StateDir (including via symlinked ConfigDir).
+	sameDirPaths := testPaths(t)
+	sameDirPaths.StateDir = sameDirPaths.ConfigDir
+	sameMgr := NewManager(sameDirPaths)
+	if err := sameMgr.SaveCredentials(creds); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("SaveCredentials with StateDir == ConfigDir err = %v, want ErrInvalidConfig", err)
+	}
+	if err := sameMgr.SaveToken(tok); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("SaveToken with StateDir == ConfigDir err = %v, want ErrInvalidConfig", err)
+	}
+	nestedPaths := testPaths(t)
+	nestedPaths.StateDir = filepath.Join(nestedPaths.ConfigDir, "state")
+	if err := NewManager(nestedPaths).SaveToken(tok); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("SaveToken with StateDir inside ConfigDir err = %v, want ErrInvalidConfig", err)
+	}
+	symOverlap := testPaths(t)
+	if err := os.MkdirAll(symOverlap.StateDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll symOverlap.StateDir: %v", err)
+	}
+	symCfg := filepath.Join(t.TempDir(), "sym-cfg-to-state")
+	if err := os.Symlink(symOverlap.StateDir, symCfg); err != nil {
+		t.Fatalf("Symlink symCfg: %v", err)
+	}
+	symOverlap.ConfigDir = symCfg
+	if err := NewManager(symOverlap).SaveCredentials(creds); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("SaveCredentials with symlinked ConfigDir -> StateDir err = %v, want ErrInvalidConfig", err)
 	}
 }
 
@@ -223,6 +283,28 @@ func TestINV_SEC_01_RejectSymlinkStateDirAndFiles(t *testing.T) {
 	if _, err := mgr4.LoadConfig(); err != nil {
 		t.Fatalf("LoadConfig on symlinked ConfigDir: %v", err)
 	}
+
+	// Non-regular FIFO secret file must be rejected promptly without blocking.
+	paths5 := testPaths(t)
+	if err := os.MkdirAll(paths5.StateDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll paths5.StateDir: %v", err)
+	}
+	if err := unix.Mkfifo(paths5.TokenFilePath(), 0o600); err != nil {
+		t.Fatalf("Mkfifo token.json: %v", err)
+	}
+	fifoDone := make(chan error, 1)
+	go func() {
+		_, loadErr := NewManager(paths5).LoadToken()
+		fifoDone <- loadErr
+	}()
+	select {
+	case loadErr := <-fifoDone:
+		if loadErr == nil {
+			t.Fatal("LoadToken on FIFO unexpectedly succeeded")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("LoadToken blocked on FIFO instead of failing via O_NONBLOCK")
+	}
 }
 
 func TestINV_SEC_01_ConfigDefaultsAndRoundTrip(t *testing.T) {
@@ -314,7 +396,12 @@ func TestINV_SEC_01_ConfigDefaultsAndRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadToken: %v", err)
 	}
-	if gotTok.AccessToken != wantTok.AccessToken || gotTok.RefreshToken != wantTok.RefreshToken || !gotTok.Expiry.Equal(wantTok.Expiry) {
+	if gotTok.AccessToken != wantTok.AccessToken ||
+		gotTok.TokenType != wantTok.TokenType ||
+		gotTok.RefreshToken != wantTok.RefreshToken ||
+		gotTok.AccountID != wantTok.AccountID ||
+		gotTok.AccountEmail != wantTok.AccountEmail ||
+		!gotTok.Expiry.Equal(wantTok.Expiry) {
 		t.Fatalf("LoadToken mismatch: got %+v, want %+v", gotTok, wantTok)
 	}
 	if err := mgr.ClearToken(); err != nil {
@@ -502,6 +589,17 @@ func TestINV_SEC_02_SecretRedaction(t *testing.T) {
 		},
 	}
 
+	type deepLeaf struct {
+		ClientSecret string
+	}
+	type deepWrap struct {
+		Next any
+	}
+	deepObj := any(deepLeaf{ClientSecret: "synthetic-deep-struct-secret"})
+	for i := 0; i < 10; i++ {
+		deepObj = deepWrap{Next: deepObj}
+	}
+
 	logSecrets := []string{
 		"synthetic-raw-token",
 		"synthetic-access-val",
@@ -517,16 +615,20 @@ func TestINV_SEC_02_SecretRedaction(t *testing.T) {
 		"1//synthetic-google-refresh",
 		"GOCSPX-synthetic-google-secret",
 		"synthetic-group-secret",
+		"synthetic-opaque-msg-secret",
 		"4/0A-synthetic-bare-code",
 		"synthetic-bare-kv-token",
 		"synthetic-json-access",
 		"synthetic-json-refresh",
+		"synthetic-escaped-secret",
+		"tail-after-quote",
 		"synthetic-oauth2-struct-access",
 		"synthetic-oauth2-struct-refresh",
 		"synthetic-plain-struct-access",
 		"synthetic-plain-struct-secret",
 		"synthetic-map-access",
 		"synthetic-nested-map-secret",
+		"synthetic-deep-struct-secret",
 	}
 
 	emit := func(logger *slog.Logger) {
@@ -554,14 +656,15 @@ func TestINV_SEC_02_SecretRedaction(t *testing.T) {
 			"oauth_tok", oauthTok,
 			"plain_struct", plainStruct,
 			"secret_map", secretMap,
-			"err", fmt.Errorf(`upstream {"access_token":"synthetic-json-access","refresh_token":"synthetic-json-refresh","error_code":"ERR_KEEP"}`),
+			"deep_struct", deepObj,
+			"err", fmt.Errorf(`upstream {"access_token":"synthetic-json-access","refresh_token":"synthetic-json-refresh","client_secret":"synthetic-escaped-secret\"tail-after-quote\\end","error_code":"ERR_KEEP"}`),
 			slog.Group("nested",
 				slog.String("refresh_token", "synthetic-refresh-val"),
 				slog.String("error_code", "AUTH_REQUIRED"),
 				slog.String("start_page_token", "page-token-42"),
 			),
 		)
-		logger.WithGroup("token").Info("group-level secret test", "value", "synthetic-group-secret")
+		logger.WithGroup("token").Info("group-level secret test", "value", "synthetic-group-secret", "msg", "synthetic-opaque-msg-secret")
 	}
 
 	var jsonBuf bytes.Buffer
@@ -581,8 +684,9 @@ func TestINV_SEC_02_SecretRedaction(t *testing.T) {
 		if strings.Contains(out, creds.ClientSecret) || strings.Contains(out, tok.AccessToken) || strings.Contains(out, tok.RefreshToken) {
 			t.Fatalf("slog output leaked struct secret:\n%s", out)
 		}
-		// Non-secret operational fields must remain intact for diagnostics.
+		// Non-secret operational fields and top-level record message must remain intact.
 		for _, keep := range []string{
+			"group-level secret test",
 			"AUTH_REQUIRED",
 			"page-token-42",
 			"public-client-id",

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -165,6 +166,19 @@ func allocateUniqueLocalNameWith(ctx context.Context, q queryRunner, parentID in
 	}
 	if !IsValidPOSIXName(baseName) {
 		baseName = EscapePOSIXName(baseName, "")
+	}
+
+	var collision int
+	probeErr := q.QueryRowContext(
+		ctx,
+		`SELECT 1 FROM nodes WHERE parent_id = ? AND local_name = ? AND trashed = 0 AND node_id != ? LIMIT 1`,
+		parentID, baseName, excludeNodeID,
+	).Scan(&collision)
+	if errors.Is(probeErr, sql.ErrNoRows) {
+		return baseName, nil
+	}
+	if probeErr != nil {
+		return "", fmt.Errorf("probe sibling name %q: %w", baseName, probeErr)
 	}
 
 	rows, err := q.QueryContext(

@@ -235,6 +235,10 @@ func (m *Manager) SaveCredentials(creds Credentials) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if err := m.ensureStateIsolatedFromConfig(); err != nil {
+		return err
+	}
+
 	// #nosec G117 -- INV-SEC-01: persisted atomically to 0600 file in StateDir, never logged or returned in IPC.
 	data, err := json.MarshalIndent(creds, "", "  ")
 	if err != nil {
@@ -289,6 +293,10 @@ func (m *Manager) SaveToken(tok Token) error {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if err := m.ensureStateIsolatedFromConfig(); err != nil {
+		return err
+	}
 
 	// #nosec G117 -- INV-SEC-01: persisted atomically to 0600 file in StateDir, never logged or returned in IPC.
 	data, err := json.MarshalIndent(tok, "", "  ")
@@ -404,10 +412,68 @@ func ensureSecureDir(dir string, mode os.FileMode, rejectSymlink bool) error {
 	return nil
 }
 
+func (m *Manager) ensureStateIsolatedFromConfig() error {
+	if strings.TrimSpace(m.paths.StateDir) == "" {
+		return errors.New("state directory is empty")
+	}
+	if strings.TrimSpace(m.paths.ConfigDir) == "" {
+		return nil
+	}
+	stateCanon, err := canonicalDirPath(m.paths.StateDir)
+	if err != nil {
+		return fmt.Errorf("resolve state directory %q: %w", m.paths.StateDir, err)
+	}
+	cfgCanon, err := canonicalDirPath(m.paths.ConfigDir)
+	if err != nil {
+		return fmt.Errorf("resolve config directory %q: %w", m.paths.ConfigDir, err)
+	}
+	if pathsOverlap(cfgCanon, stateCanon) {
+		return fmt.Errorf("%w: state_dir %q must not overlap config_dir %q", ErrInvalidConfig, stateCanon, cfgCanon)
+	}
+	return nil
+}
+
+func canonicalDirPath(dir string) (string, error) {
+	abs, err := filepath.Abs(strings.TrimSpace(dir))
+	if err != nil {
+		return "", err
+	}
+	var tail []string
+	cur := abs
+	for {
+		resolved, evalErr := filepath.EvalSymlinks(cur)
+		if evalErr == nil {
+			parts := append([]string{resolved}, tail...)
+			return filepath.Join(parts...), nil
+		}
+		if !errors.Is(evalErr, os.ErrNotExist) {
+			return "", evalErr
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, nil
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+	}
+}
+
+func pathsOverlap(a, b string) bool {
+	return isSameOrSubpath(a, b) || isSameOrSubpath(b, a)
+}
+
+func isSameOrSubpath(base, target string) bool {
+	rel, err := filepath.Rel(base, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
 func readRegularFile(path string, rejectSymlink bool) ([]byte, error) {
 	if rejectSymlink {
 		cleanPath := filepath.Clean(path)
-		fd, err := unix.Open(cleanPath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		fd, err := unix.Open(cleanPath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 		if err != nil {
 			if errors.Is(err, unix.ELOOP) {
 				return nil, fmt.Errorf("%w: %s", ErrSymlinkPath, path)

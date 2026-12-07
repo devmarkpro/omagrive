@@ -6,9 +6,11 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 )
@@ -362,6 +364,25 @@ func TestINV_DATA_02_ReclaimTrashedOrRemoved(t *testing.T) {
 		t.Fatalf("enqueue update op: %v", err)
 	}
 
+	// Active (non-trashed) nodes MUST NOT be touched by ReclaimTrashedOrRemoved.
+	if err := bs.ReclaimTrashedOrRemoved(ctx, cleanPinned.NodeID); err != nil {
+		t.Fatalf("ReclaimTrashedOrRemoved(active cleanPinned): %v", err)
+	}
+	if activeNode, getErr := st.GetNode(ctx, cleanPinned.NodeID); getErr != nil || !activeNode.DirectPin {
+		t.Fatalf("active node pin wrongly modified: node=%+v err=%v", activeNode, getErr)
+	}
+	if has, err := bs.HasChunk(ctx, cleanPinned.NodeID, 0); err != nil || !has {
+		t.Fatalf("active node chunk wrongly reclaimed: (%v, %v)", has, err)
+	}
+
+	if _, err := st.Writer().ExecContext(
+		ctx,
+		`UPDATE nodes SET trashed = 1 WHERE node_id IN (?, ?, ?)`,
+		cleanPinned.NodeID, dirtyPinned.NodeID, queuedNode.NodeID,
+	); err != nil {
+		t.Fatalf("mark nodes trashed: %v", err)
+	}
+
 	for _, id := range []int64{cleanPinned.NodeID, dirtyPinned.NodeID, queuedNode.NodeID} {
 		if err := bs.ReclaimTrashedOrRemoved(ctx, id); err != nil {
 			t.Fatalf("ReclaimTrashedOrRemoved(%d): %v", id, err)
@@ -699,5 +720,435 @@ func TestINV_DATA_02_ReclaimHardDeletedAndDirtyMD5(t *testing.T) {
 	}
 	if has, err := bs.HasChunk(ctx, dirtyNode.NodeID, 0); err != nil || !has {
 		t.Fatalf("dirty chunk row was wrongly purged on MD5 mismatch: (%v, %v)", has, err)
+	}
+}
+
+func TestINV_STORE_01_OverwriteCachedChunkFaultSafety(t *testing.T) {
+	ctx := context.Background()
+	st, bs, _ := openTestBlobStore(t)
+
+	node, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(RootNodeID),
+		DriveID:     strPtr("overwrite-slot"),
+		DriveName:   "slot.bin",
+		Size:        16,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+
+	if err := bs.WriteChunk(ctx, node.NodeID, 0, []byte("AAAA")); err != nil {
+		t.Fatalf("initial WriteChunk: %v", err)
+	}
+	got, err := bs.ReadChunk(ctx, node.NodeID, 0, 16)
+	if err != nil || string(got) != "AAAA" {
+		t.Fatalf("initial ReadChunk = (%q, %v), want AAAA", got, err)
+	}
+
+	errFault := errors.New("crash mid-replacement before commit")
+	bs.faultBeforeCommit = func(nodeID, chunkIndex int64) error {
+		return errFault
+	}
+	if err := bs.WriteChunk(ctx, node.NodeID, 0, []byte("BBBBBBBB")); !errors.Is(err, errFault) {
+		t.Fatalf("replacement WriteChunk err = %v, want %v", err, errFault)
+	}
+	bs.faultBeforeCommit = nil
+
+	// Old slot must have been invalidated before in-place overwrite, so HasChunk
+	// is false and ReadChunk never returns mixed/stale bytes.
+	if has, err := bs.HasChunk(ctx, node.NodeID, 0); err != nil || has {
+		t.Fatalf("HasChunk after failed replacement = (%v, %v), want (false, nil)", has, err)
+	}
+	if _, err := bs.ReadChunk(ctx, node.NodeID, 0, 16); !errors.Is(err, ErrChunkNotCached) {
+		t.Fatalf("ReadChunk after failed replacement err = %v, want ErrChunkNotCached", err)
+	}
+}
+
+func TestINV_STORE_01_PreExistingBlobTriggersDirSync(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	// Nested non-existent blobs directory verifies ensurePrivateDir creates and syncs parent chain.
+	blobsDir := filepath.Join(t.TempDir(), "nested", "blobs")
+	bs, err := NewBlobStore(blobsDir, st)
+	if err != nil {
+		t.Fatalf("NewBlobStore nested: %v", err)
+	}
+
+	node, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(RootNodeID),
+		DriveID:     strPtr("dirsync-node"),
+		DriveName:   "dirsync.bin",
+		Size:        ChunkSize + 100,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+
+	// Simulate an existing blob left on disk from an earlier interrupted creation.
+	blobPath := filepath.Join(blobsDir, "2")
+	if err := os.WriteFile(blobPath, []byte("pre"), 0o600); err != nil {
+		t.Fatalf("seed pre-existing blob: %v", err)
+	}
+
+	var synced []string
+	bs.onSyncDir = func(dir string) {
+		synced = append(synced, dir)
+	}
+
+	if err := bs.WriteChunk(ctx, node.NodeID, 0, []byte("chunk0")); err != nil {
+		t.Fatalf("WriteChunk 0: %v", err)
+	}
+	if len(synced) != 1 || synced[0] != blobsDir {
+		t.Fatalf("synced dirs after first write on pre-existing blob = %v, want [%s]", synced, blobsDir)
+	}
+
+	// Subsequent chunk write on same BlobStore instance skips redundant dir fsync.
+	if err := bs.WriteChunk(ctx, node.NodeID, 1, []byte("chunk1")); err != nil {
+		t.Fatalf("WriteChunk 1: %v", err)
+	}
+	if len(synced) != 1 {
+		t.Fatalf("synced dirs after second write = %v, want count 1", synced)
+	}
+}
+
+func TestINV_DATA_02_PunchHoleRefusesPinnedNodes(t *testing.T) {
+	ctx := context.Background()
+	st, bs, _ := openTestBlobStore(t)
+
+	folder, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(RootNodeID),
+		DriveID:     strPtr("pin-folder"),
+		DriveName:   "pinned-dir",
+		IsDir:       true,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+		DirectPin:   true,
+	})
+	if err != nil {
+		t.Fatalf("upsert pinned folder: %v", err)
+	}
+
+	directFile, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(RootNodeID),
+		DriveID:     strPtr("direct-pin-file"),
+		DriveName:   "direct.bin",
+		Size:        ChunkSize,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+		DirectPin:   true,
+	})
+	if err != nil {
+		t.Fatalf("upsert directFile: %v", err)
+	}
+
+	inheritedFile, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(folder.NodeID),
+		DriveID:     strPtr("inherited-pin-file"),
+		DriveName:   "inherited.bin",
+		Size:        ChunkSize,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+	})
+	if err != nil {
+		t.Fatalf("upsert inheritedFile: %v", err)
+	}
+
+	block := bytes.Repeat([]byte("P"), int(ChunkSize))
+	for _, id := range []int64{directFile.NodeID, inheritedFile.NodeID} {
+		if err := bs.WriteChunk(ctx, id, 0, block); err != nil {
+			t.Fatalf("WriteChunk(%d): %v", id, err)
+		}
+		if err := bs.PunchHole(ctx, id, 0); err == nil {
+			t.Fatalf("PunchHole(%d) succeeded on pinned file, want refusal", id)
+		}
+		if has, err := bs.HasChunk(ctx, id, 0); err != nil || !has {
+			t.Fatalf("chunk on pinned node %d lost after refused PunchHole: (%v, %v)", id, has, err)
+		}
+	}
+
+	// Unpinning restores evictability via PunchHole.
+	if err := st.SetDirectPin(ctx, directFile.NodeID, false); err != nil {
+		t.Fatalf("unpin directFile: %v", err)
+	}
+	if err := bs.PunchHole(ctx, directFile.NodeID, 0); err != nil {
+		t.Fatalf("PunchHole after unpin failed: %v", err)
+	}
+	if has, err := bs.HasChunk(ctx, directFile.NodeID, 0); err != nil || has {
+		t.Fatalf("expected directFile chunk punched after unpin, got (%v, %v)", has, err)
+	}
+}
+
+func TestINV_DATA_02_PunchHoleSerializesWithSetDirty(t *testing.T) {
+	ctx := context.Background()
+	st, bs, _ := openTestBlobStore(t)
+
+	node, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(RootNodeID),
+		DriveID:     strPtr("race-dirty-punch"),
+		DriveName:   "race.bin",
+		Size:        ChunkSize,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+
+	payload := bytes.Repeat([]byte("R"), int(ChunkSize))
+	for iter := 0; iter < 10; iter++ {
+		if err := st.SetDirty(ctx, node.NodeID, false); err != nil {
+			t.Fatalf("iter %d SetDirty(false): %v", iter, err)
+		}
+		if err := bs.WriteChunk(ctx, node.NodeID, 0, payload); err != nil {
+			t.Fatalf("iter %d WriteChunk: %v", iter, err)
+		}
+
+		var wg sync.WaitGroup
+		var punchErr, dirtyErr error
+		start := make(chan struct{})
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			punchErr = bs.PunchHole(ctx, node.NodeID, 0)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			dirtyErr = st.SetDirty(ctx, node.NodeID, true)
+		}()
+		close(start)
+		wg.Wait()
+
+		if dirtyErr != nil {
+			t.Fatalf("iter %d SetDirty(true): %v", iter, dirtyErr)
+		}
+		has, err := bs.HasChunk(ctx, node.NodeID, 0)
+		if err != nil {
+			t.Fatalf("iter %d HasChunk: %v", iter, err)
+		}
+		if punchErr == nil && has {
+			t.Fatalf("iter %d PunchHole succeeded yet chunk still cached", iter)
+		}
+		if punchErr != nil && !has {
+			t.Fatalf("iter %d PunchHole failed (%v) yet chunk missing", iter, punchErr)
+		}
+		if has {
+			got, rErr := bs.ReadChunk(ctx, node.NodeID, 0, ChunkSize)
+			if rErr != nil || !bytes.Equal(got, payload) {
+				t.Fatalf("iter %d cached chunk corrupted across race: err=%v len=%d", iter, rErr, len(got))
+			}
+		}
+	}
+}
+
+func TestINV_DATA_02_ReconcilePreservesPendingNonTrashTrashedBlob(t *testing.T) {
+	ctx := context.Background()
+	st, bs, blobsDir := openTestBlobStore(t)
+
+	// Clean trashed node with a pending non-trash upload op ('update') MUST survive Reconcile.
+	pendingUpdate, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(RootNodeID),
+		DriveID:     strPtr("reconcile-pending-update"),
+		DriveName:   "keep-pending.bin",
+		Size:        64,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+		Trashed:     true,
+	})
+	if err != nil {
+		t.Fatalf("upsert pendingUpdate: %v", err)
+	}
+	if err := bs.WriteChunk(ctx, pendingUpdate.NodeID, 0, []byte("keep-trashed-pending-update")); err != nil {
+		t.Fatalf("WriteChunk pendingUpdate: %v", err)
+	}
+	if _, err := st.Writer().ExecContext(
+		ctx,
+		`INSERT INTO upload_queue (op_type, node_id, created_at) VALUES ('update', ?, 1)`,
+		pendingUpdate.NodeID,
+	); err != nil {
+		t.Fatalf("enqueue update op: %v", err)
+	}
+
+	// Clean trashed node with only a 'trash' op in upload_queue CAN be reclaimed.
+	pendingTrashOnly, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(RootNodeID),
+		DriveID:     strPtr("reconcile-pending-trash"),
+		DriveName:   "drop-trash.bin",
+		Size:        64,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+		Trashed:     true,
+	})
+	if err != nil {
+		t.Fatalf("upsert pendingTrashOnly: %v", err)
+	}
+	if err := bs.WriteChunk(ctx, pendingTrashOnly.NodeID, 0, []byte("reclaimable-trash-only")); err != nil {
+		t.Fatalf("WriteChunk pendingTrashOnly: %v", err)
+	}
+	if _, err := st.Writer().ExecContext(
+		ctx,
+		`INSERT INTO upload_queue (op_type, node_id, created_at) VALUES ('trash', ?, 1)`,
+		pendingTrashOnly.NodeID,
+	); err != nil {
+		t.Fatalf("enqueue trash op: %v", err)
+	}
+
+	if err := bs.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+
+	if has, err := bs.HasChunk(ctx, pendingUpdate.NodeID, 0); err != nil || !has {
+		t.Fatalf("pendingUpdate chunk pruned by Reconcile: (%v, %v)", has, err)
+	}
+	if _, err := os.Lstat(filepath.Join(blobsDir, "2")); err != nil {
+		t.Fatalf("pendingUpdate blob removed by Reconcile: %v", err)
+	}
+	if has, err := bs.HasChunk(ctx, pendingTrashOnly.NodeID, 0); err != nil || has {
+		t.Fatalf("pendingTrashOnly chunk survived Reconcile: (%v, %v)", has, err)
+	}
+	if _, err := os.Lstat(filepath.Join(blobsDir, "3")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("pendingTrashOnly blob survived Reconcile (err=%v)", err)
+	}
+}
+
+func TestINV_STORE_01_WithinSlotChunkTruncation(t *testing.T) {
+	ctx := context.Background()
+	st, bs, blobsDir := openTestBlobStore(t)
+
+	node, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(RootNodeID),
+		DriveID:     strPtr("within-slot-trunc"),
+		DriveName:   "trunc.bin",
+		Size:        ChunkSize + 100,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+
+	c0 := bytes.Repeat([]byte("0"), int(ChunkSize))
+	c1 := bytes.Repeat([]byte("1"), 100)
+	if err := bs.WriteChunk(ctx, node.NodeID, 0, c0); err != nil {
+		t.Fatalf("WriteChunk 0: %v", err)
+	}
+	if err := bs.WriteChunk(ctx, node.NodeID, 1, c1); err != nil {
+		t.Fatalf("WriteChunk 1: %v", err)
+	}
+
+	// Extend blob beyond byte_len=100 on slot 1; ReadChunk must cap to recorded byte_len (100).
+	blobPath := filepath.Join(blobsDir, "2")
+	if err := os.Truncate(blobPath, ChunkSize+4096); err != nil {
+		t.Fatalf("extend blob: %v", err)
+	}
+	got1, err := bs.ReadChunk(ctx, node.NodeID, 1, ChunkSize)
+	if err != nil {
+		t.Fatalf("ReadChunk 1: %v", err)
+	}
+	if len(got1) != 100 || !bytes.Equal(got1, c1) {
+		t.Fatalf("ReadChunk 1 returned len %d, want 100", len(got1))
+	}
+
+	// Truncate mid-slot inside chunk 1 (to ChunkSize + 50, below byte_len=100 while > ChunkSize).
+	if err := os.Truncate(blobPath, ChunkSize+50); err != nil {
+		t.Fatalf("truncate mid-slot: %v", err)
+	}
+	if _, err := bs.ReadChunk(ctx, node.NodeID, 1, ChunkSize); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("ReadChunk 1 after mid-slot truncation err = %v, want io.ErrUnexpectedEOF", err)
+	}
+
+	// Reconcile must prune chunk 1 (truncated mid-slot) while preserving intact chunk 0.
+	if err := bs.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if has0, err := bs.HasChunk(ctx, node.NodeID, 0); err != nil || !has0 {
+		t.Fatalf("chunk 0 wrongly pruned: (%v, %v)", has0, err)
+	}
+	if has1, err := bs.HasChunk(ctx, node.NodeID, 1); err != nil || has1 {
+		t.Fatalf("truncated chunk 1 still marked cached: (%v, %v)", has1, err)
+	}
+}
+
+func TestINV_STORE_01_IOErrorsDoNotPurgeCache(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission EACCES test requires non-root user")
+	}
+
+	ctx := context.Background()
+	st, bs, blobsDir := openTestBlobStore(t)
+
+	payload := []byte("preserve-on-eio")
+	sum := md5.Sum(payload)
+	wantMD5 := hex.EncodeToString(sum[:])
+
+	node, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(RootNodeID),
+		DriveID:     strPtr("ioerr-md5"),
+		DriveName:   "ioerr.bin",
+		Size:        int64(len(payload)),
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+	if err := bs.WriteChunk(ctx, node.NodeID, 0, payload); err != nil {
+		t.Fatalf("WriteChunk: %v", err)
+	}
+
+	blobPath := filepath.Join(blobsDir, "2")
+	// #nosec G302 -- test verifies non-ENOENT open failure does not purge cache.
+	if err := os.Chmod(blobPath, 0o000); err != nil {
+		t.Fatalf("chmod 0000: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(blobPath, 0o600)
+	})
+
+	err = bs.VerifyFullHydrationMD5(ctx, node.NodeID, wantMD5)
+	if err == nil || errors.Is(err, ErrChecksumMismatch) {
+		t.Fatalf("VerifyFullHydrationMD5 err = %v, want non-mismatch I/O error", err)
+	}
+	if has, hErr := bs.HasChunk(ctx, node.NodeID, 0); hErr != nil || !has {
+		t.Fatalf("chunk row purged on non-ENOENT error: (%v, %v)", has, hErr)
+	}
+	if _, lErr := os.Lstat(blobPath); lErr != nil {
+		t.Fatalf("blob removed on non-ENOENT error: %v", lErr)
+	}
+
+	// regularBlobSize must also return EACCES rather than exists=false on unsearchable parent.
+	noSearchDir := filepath.Join(t.TempDir(), "nosearch")
+	if err := os.MkdirAll(noSearchDir, 0o700); err != nil {
+		t.Fatalf("mkdir nosearch: %v", err)
+	}
+	hiddenFile := filepath.Join(noSearchDir, "2")
+	if err := os.WriteFile(hiddenFile, payload, 0o600); err != nil {
+		t.Fatalf("write hidden file: %v", err)
+	}
+	if err := os.Chmod(noSearchDir, 0o000); err != nil {
+		t.Fatalf("chmod nosearch 0000: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(noSearchDir, 0o700)
+	})
+
+	if _, _, statErr := regularBlobSize(hiddenFile); statErr == nil || !errors.Is(statErr, os.ErrPermission) {
+		t.Fatalf("regularBlobSize on unsearchable dir err = %v, want permission error", statErr)
 	}
 }

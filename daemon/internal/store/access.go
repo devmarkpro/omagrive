@@ -24,8 +24,14 @@ func (s *Store) TouchAccess(nodeID int64, at int64) {
 }
 
 // FlushAccessTimes atomically drains coalesced access timestamps and commits
-// them to SQLite in a single writer transaction.
+// them to SQLite in a single writer transaction serialized with Store.Close.
 func (s *Store) FlushAccessTimes(ctx context.Context) error {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+	return s.flushAccessTimesLocked(ctx)
+}
+
+func (s *Store) flushAccessTimesLocked(ctx context.Context) error {
 	s.accessMu.Lock()
 	if len(s.pendingAccess) == 0 {
 		s.accessMu.Unlock()

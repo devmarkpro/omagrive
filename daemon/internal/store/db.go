@@ -69,8 +69,10 @@ type Store struct {
 	writer *sql.DB
 	reader *sql.DB
 
+	flushMu       sync.Mutex
 	accessMu      sync.Mutex
 	pendingAccess map[int64]int64
+	nodeMu        [64]sync.Mutex
 
 	closeOnce sync.Once
 	closeErr  error
@@ -215,6 +217,7 @@ func migrate(ctx context.Context, writer *sql.DB) error {
 		`CREATE TABLE chunks (
 			node_id INTEGER NOT NULL REFERENCES nodes(node_id) ON DELETE CASCADE,
 			chunk_index INTEGER NOT NULL,
+			byte_len INTEGER NOT NULL DEFAULT 0 CHECK (byte_len > 0 AND byte_len <= 4194304),
 			last_accessed INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (node_id, chunk_index)
 		)`,
@@ -274,12 +277,68 @@ func (s *Store) Close() error {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		flushErr := s.FlushAccessTimes(ctx)
+		s.flushMu.Lock()
+		defer s.flushMu.Unlock()
+
+		flushErr := s.flushAccessTimesLocked(ctx)
 		readerErr := s.reader.Close()
 		writerErr := s.writer.Close()
 		s.closeErr = errors.Join(flushErr, readerErr, writerErr)
 	})
 	return s.closeErr
+}
+
+// LockNode acquires the per-node mutex for nodeID and returns an idempotent
+// unlock function. Callers MUST acquire LockNode before opening a SQLite
+// write transaction (lock order: reconcileMu -> LockNode -> writer).
+func (s *Store) LockNode(nodeID int64) func() {
+	idx := nodeID % int64(len(s.nodeMu))
+	if idx < 0 {
+		idx += int64(len(s.nodeMu))
+	}
+	mu := &s.nodeMu[idx]
+	mu.Lock()
+	var once sync.Once
+	return func() {
+		once.Do(mu.Unlock)
+	}
+}
+
+// SetDirty updates nodeID's dirty flag under LockNode so state transitions
+// serialize cleanly against concurrent hole-punching (INV-DATA-02).
+func (s *Store) SetDirty(ctx context.Context, nodeID int64, dirty bool) error {
+	unlock := s.LockNode(nodeID)
+	defer unlock()
+
+	res, err := s.writer.ExecContext(ctx, `UPDATE nodes SET dirty = ? WHERE node_id = ?`, boolToInt(dirty), nodeID)
+	if err != nil {
+		return fmt.Errorf("set dirty for node %d: %w", nodeID, err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("set dirty rows affected for node %d: %w", nodeID, err)
+	}
+	if rows == 0 {
+		return fmt.Errorf("%w: node_id %d", ErrNotFound, nodeID)
+	}
+	return nil
+}
+
+// checkpointWALFull checkpoints committed WAL frames into the main SQLite
+// database file so irreversible on-disk mutations (hole-punching or in-place
+// chunk replacement) cannot be undone by WAL loss on crash.
+func checkpointWALFull(ctx context.Context, writer *sql.DB) error {
+	if writer == nil {
+		return errors.New("checkpoint WAL: nil writer")
+	}
+	var busy, logFrames, checkpointed int
+	if err := writer.QueryRowContext(ctx, `PRAGMA wal_checkpoint(FULL)`).Scan(&busy, &logFrames, &checkpointed); err != nil {
+		return fmt.Errorf("wal_checkpoint(FULL): %w", err)
+	}
+	if busy != 0 {
+		return fmt.Errorf("wal_checkpoint(FULL): busy=%d log=%d checkpointed=%d", busy, logFrames, checkpointed)
+	}
+	return nil
 }
 
 const nodeSelectColumns = `
@@ -443,6 +502,10 @@ func (s *Store) InsertLocalNode(ctx context.Context, n Node) (Node, error) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if err := ensureDirParentTx(ctx, tx, *n.ParentID); err != nil {
+		return Node{}, err
+	}
+
 	res, err := tx.ExecContext(
 		ctx,
 		`INSERT INTO nodes (
@@ -505,6 +568,9 @@ func (s *Store) UpsertNode(ctx context.Context, n Node) (Node, error) {
 	}
 
 	if errors.Is(err, sql.ErrNoRows) {
+		if pErr := ensureDirParentTx(ctx, tx, *n.ParentID); pErr != nil {
+			return Node{}, pErr
+		}
 		localName, allocErr := AllocateUniqueLocalNameTx(ctx, tx, *n.ParentID, desiredBase, 0)
 		if allocErr != nil {
 			return Node{}, allocErr
@@ -574,6 +640,49 @@ func (s *Store) UpsertNode(ctx context.Context, n Node) (Node, error) {
 		return out, nil
 	}
 
+	if pErr := ensureDirParentTx(ctx, tx, *n.ParentID); pErr != nil {
+		return Node{}, pErr
+	}
+	if existing.IsDir {
+		if *n.ParentID == existing.NodeID {
+			return Node{}, fmt.Errorf("cannot move directory node_id %d under itself", existing.NodeID)
+		}
+		var cycle int
+		cycleErr := tx.QueryRowContext(
+			ctx,
+			`WITH RECURSIVE ancestors(node_id, parent_id) AS (
+				SELECT node_id, parent_id FROM nodes WHERE node_id = ?
+				UNION
+				SELECT n.node_id, n.parent_id
+				FROM nodes n
+				JOIN ancestors a ON n.node_id = a.parent_id
+			)
+			SELECT CASE WHEN EXISTS(SELECT 1 FROM ancestors WHERE node_id = ?) THEN 1 ELSE 0 END`,
+			*n.ParentID,
+			existing.NodeID,
+		).Scan(&cycle)
+		if cycleErr != nil {
+			return Node{}, fmt.Errorf("check directory cycle for node_id %d: %w", existing.NodeID, cycleErr)
+		}
+		if cycle != 0 {
+			return Node{}, fmt.Errorf("cannot move directory node_id %d under descendant %d", existing.NodeID, *n.ParentID)
+		}
+		if !n.IsDir {
+			var hasChildren int
+			childErr := tx.QueryRowContext(
+				ctx,
+				`SELECT CASE WHEN EXISTS(SELECT 1 FROM nodes WHERE parent_id = ?) THEN 1 ELSE 0 END`,
+				existing.NodeID,
+			).Scan(&hasChildren)
+			if childErr != nil {
+				return Node{}, fmt.Errorf("check children for node_id %d: %w", existing.NodeID, childErr)
+			}
+			if hasChildren != 0 {
+				return Node{}, fmt.Errorf("cannot convert directory node_id %d with children to non-directory", existing.NodeID)
+			}
+		}
+	}
+
 	sameParent := existing.ParentID != nil && *existing.ParentID == *n.ParentID
 	sameSource := existing.DriveName == n.DriveName &&
 		existing.IsWorkspaceStub == n.IsWorkspaceStub &&
@@ -601,6 +710,17 @@ func (s *Store) UpsertNode(ctx context.Context, n Node) (Node, error) {
 	baseMD5 := existing.BaseMD5
 	if n.BaseMD5 != "" {
 		baseMD5 = n.BaseMD5
+	}
+
+	contentChanged := existing.RemoteRevisionID != n.RemoteRevisionID ||
+		existing.RemoteMD5 != n.RemoteMD5 ||
+		(!n.IsDir && !n.IsWorkspaceStub && existing.Size != n.Size) ||
+		existing.IsDir != n.IsDir ||
+		existing.IsWorkspaceStub != n.IsWorkspaceStub
+	if contentChanged {
+		if _, delErr := tx.ExecContext(ctx, `DELETE FROM chunks WHERE node_id = ?`, existing.NodeID); delErr != nil {
+			return Node{}, fmt.Errorf("invalidate chunks for node_id %d: %w", existing.NodeID, delErr)
+		}
 	}
 
 	_, updErr := tx.ExecContext(
@@ -632,6 +752,21 @@ func (s *Store) UpsertNode(ctx context.Context, n Node) (Node, error) {
 	return out, nil
 }
 
+func ensureDirParentTx(ctx context.Context, tx *sql.Tx, parentID int64) error {
+	var isDir int
+	err := tx.QueryRowContext(ctx, `SELECT is_dir FROM nodes WHERE node_id = ?`, parentID).Scan(&isDir)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: parent node_id %d: %w", ErrNotFound, parentID, sql.ErrNoRows)
+		}
+		return fmt.Errorf("lookup parent node_id %d: %w", parentID, err)
+	}
+	if isDir == 0 {
+		return fmt.Errorf("parent node_id %d is not a directory", parentID)
+	}
+	return nil
+}
+
 // GetSyncState returns the singleton sync_state row.
 func (s *Store) GetSyncState(ctx context.Context) (SyncState, error) {
 	return scanSyncState(ctx, s.reader)
@@ -654,10 +789,11 @@ func (s *Store) UpdateSyncState(ctx context.Context, fn func(*SyncState) error) 
 	if err != nil {
 		return SyncState{}, err
 	}
+	prevGen := st.StateGen
 	if err := fn(&st); err != nil {
 		return SyncState{}, err
 	}
-	st.StateGen++
+	st.StateGen = prevGen + 1
 
 	if _, err := tx.ExecContext(
 		ctx,

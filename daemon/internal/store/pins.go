@@ -41,65 +41,93 @@ func (s *Store) SetDirectPin(ctx context.Context, nodeID int64, pinned bool) err
 }
 
 // HasPinnedAncestor reports whether any active ancestor folder of nodeID has
-// direct_pin = 1, using a deduplicating UNION recursive CTE cycle guard.
+// direct_pin = 1, evaluated atomically with the node's active status in a
+// single SQLite read snapshot.
 func (s *Store) HasPinnedAncestor(ctx context.Context, nodeID int64) (bool, error) {
 	if nodeID < RootNodeID {
 		return false, fmt.Errorf("invalid node_id %d", nodeID)
 	}
 
-	var trashed int
-	if err := s.reader.QueryRowContext(ctx, `SELECT trashed FROM nodes WHERE node_id = ?`, nodeID).Scan(&trashed); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return false, fmt.Errorf("%w: node_id %d: %w", ErrNotFound, nodeID, sql.ErrNoRows)
-		}
-		return false, fmt.Errorf("lookup node %d: %w", nodeID, err)
-	}
-	if trashed != 0 {
-		return false, nil
-	}
-
-	var has bool
+	var (
+		trashed int
+		has     bool
+	)
 	err := s.reader.QueryRowContext(
 		ctx,
 		`WITH RECURSIVE ancestors(node_id, parent_id, direct_pin) AS (
 			SELECT p.node_id, p.parent_id, p.direct_pin
 			FROM nodes n
 			JOIN nodes p ON p.node_id = n.parent_id
-			WHERE n.node_id = ? AND p.trashed = 0
+			WHERE n.node_id = ? AND n.trashed = 0 AND p.trashed = 0
 			UNION
 			SELECT p.node_id, p.parent_id, p.direct_pin
 			FROM ancestors a
 			JOIN nodes p ON p.node_id = a.parent_id
 			WHERE p.trashed = 0
 		)
-		SELECT EXISTS(SELECT 1 FROM ancestors WHERE direct_pin = 1)`,
-		nodeID,
-	).Scan(&has)
+		SELECT
+			n.trashed,
+			EXISTS(SELECT 1 FROM ancestors WHERE direct_pin = 1)
+		FROM nodes n
+		WHERE n.node_id = ?`,
+		nodeID, nodeID,
+	).Scan(&trashed, &has)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, fmt.Errorf("%w: node_id %d: %w", ErrNotFound, nodeID, sql.ErrNoRows)
+		}
 		return false, fmt.Errorf("query pinned ancestors for %d: %w", nodeID, err)
+	}
+	if trashed != 0 {
+		return false, nil
 	}
 	return has, nil
 }
 
 // IsEffectivelyPinned returns whether nodeID is directly pinned and/or inherits
-// a pin from an active ancestor folder.
+// a pin from an active ancestor folder, read atomically from a single SQLite
+// snapshot (INV-DATA-02).
 func (s *Store) IsEffectivelyPinned(ctx context.Context, nodeID int64) (direct bool, inherited bool, err error) {
-	n, err := s.GetNode(ctx, nodeID)
-	if err != nil {
-		return false, false, err
+	if nodeID < RootNodeID {
+		return false, false, fmt.Errorf("invalid node_id %d", nodeID)
 	}
-	if n.Trashed {
+
+	var (
+		trashed   int
+		directPin int
+		hasAnc    bool
+	)
+	err = s.reader.QueryRowContext(
+		ctx,
+		`WITH RECURSIVE ancestors(node_id, parent_id, direct_pin) AS (
+			SELECT p.node_id, p.parent_id, p.direct_pin
+			FROM nodes n
+			JOIN nodes p ON p.node_id = n.parent_id
+			WHERE n.node_id = ? AND n.trashed = 0 AND p.trashed = 0
+			UNION
+			SELECT p.node_id, p.parent_id, p.direct_pin
+			FROM ancestors a
+			JOIN nodes p ON p.node_id = a.parent_id
+			WHERE p.trashed = 0
+		)
+		SELECT
+			n.trashed,
+			n.direct_pin,
+			EXISTS(SELECT 1 FROM ancestors WHERE direct_pin = 1)
+		FROM nodes n
+		WHERE n.node_id = ?`,
+		nodeID, nodeID,
+	).Scan(&trashed, &directPin, &hasAnc)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, false, fmt.Errorf("%w: node_id %d: %w", ErrNotFound, nodeID, sql.ErrNoRows)
+		}
+		return false, false, fmt.Errorf("query effective pin state for %d: %w", nodeID, err)
+	}
+	if trashed != 0 {
 		return false, false, nil
 	}
-	direct = n.DirectPin
-	if n.ParentID == nil {
-		return direct, false, nil
-	}
-	inherited, err = s.HasPinnedAncestor(ctx, nodeID)
-	if err != nil {
-		return false, false, err
-	}
-	return direct, inherited, nil
+	return directPin != 0, hasAnc, nil
 }
 
 // ListDirectPins returns all non-trashed nodes with direct_pin = 1.

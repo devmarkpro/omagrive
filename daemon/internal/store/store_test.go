@@ -571,3 +571,354 @@ func TestINV_DATA_03_UpsertDirtyNodePreservesLocalState(t *testing.T) {
 		t.Fatalf("capabilities/link not updated on dirty node: %+v", updated)
 	}
 }
+
+func TestINV_STORE_02_ConcurrentFlushAccessAndClose(t *testing.T) {
+	ctx := context.Background()
+	st, dbPath := openTestStore(t)
+
+	node, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(RootNodeID),
+		DriveID:     strPtr("race-close-flush"),
+		DriveName:   "access-race.bin",
+		Size:        100,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			for i := 0; i < 20; i++ {
+				st.TouchAccess(node.NodeID, int64(id*100+i+10))
+				_ = st.FlushAccessTimes(ctx)
+			}
+		}(g)
+	}
+	wg.Add(1)
+	var closeErr error
+	go func() {
+		defer wg.Done()
+		<-start
+		time.Sleep(time.Millisecond)
+		closeErr = st.Close()
+	}()
+	close(start)
+	wg.Wait()
+
+	if closeErr != nil {
+		t.Fatalf("concurrent Close failed: %v", closeErr)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("second Close failed: %v", err)
+	}
+
+	reopened, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen after concurrent Close: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	got, err := reopened.GetNode(ctx, node.NodeID)
+	if err != nil {
+		t.Fatalf("GetNode after reopen: %v", err)
+	}
+	if got.LastAccessed <= 0 {
+		t.Fatalf("expected persisted LastAccessed > 0, got %d", got.LastAccessed)
+	}
+}
+
+func TestINV_STORE_02_UpsertRemoteContentInvalidatesChunks(t *testing.T) {
+	ctx := context.Background()
+	st, bs, _ := openTestBlobStore(t)
+
+	fileNode, err := st.UpsertNode(ctx, Node{
+		ParentID:         intPtr(RootNodeID),
+		DriveID:          strPtr("chunk-inv-file"),
+		DriveName:        "video.bin",
+		MimeType:         "application/octet-stream",
+		Size:             ChunkSize + 10,
+		CanEdit:          true,
+		CanDownload:      true,
+		CanTrash:         true,
+		BaseRevisionID:   "rev-1",
+		BaseMD5:          "md5-1",
+		RemoteRevisionID: "rev-1",
+		RemoteMD5:        "md5-1",
+	})
+	if err != nil {
+		t.Fatalf("initial UpsertNode: %v", err)
+	}
+
+	writePair := func() {
+		t.Helper()
+		if err := bs.WriteChunk(ctx, fileNode.NodeID, 0, []byte("slot0")); err != nil {
+			t.Fatalf("WriteChunk 0: %v", err)
+		}
+		if err := bs.WriteChunk(ctx, fileNode.NodeID, 1, []byte("slot1")); err != nil {
+			t.Fatalf("WriteChunk 1: %v", err)
+		}
+	}
+	writePair()
+
+	// Metadata-only update preserves cached chunks.
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID:         intPtr(RootNodeID),
+		DriveID:          strPtr("chunk-inv-file"),
+		DriveName:        "video-renamed.bin",
+		MimeType:         "application/octet-stream",
+		Size:             ChunkSize + 10,
+		MTime:            12345,
+		CanEdit:          false,
+		CanDownload:      true,
+		CanTrash:         true,
+		BaseRevisionID:   "rev-1",
+		BaseMD5:          "md5-1",
+		RemoteRevisionID: "rev-1",
+		RemoteMD5:        "md5-1",
+		WebViewLink:      "https://example.com/v",
+	}); err != nil {
+		t.Fatalf("metadata-only UpsertNode: %v", err)
+	}
+	for _, idx := range []int64{0, 1} {
+		if has, err := bs.HasChunk(ctx, fileNode.NodeID, idx); err != nil || !has {
+			t.Fatalf("metadata-only update invalidated chunk %d: (%v, %v)", idx, has, err)
+		}
+	}
+
+	// Changing RemoteRevisionID invalidates chunks.
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID:         intPtr(RootNodeID),
+		DriveID:          strPtr("chunk-inv-file"),
+		DriveName:        "video-renamed.bin",
+		MimeType:         "application/octet-stream",
+		Size:             ChunkSize + 10,
+		CanEdit:          true,
+		CanDownload:      true,
+		CanTrash:         true,
+		RemoteRevisionID: "rev-2",
+		RemoteMD5:        "md5-1",
+	}); err != nil {
+		t.Fatalf("rev change UpsertNode: %v", err)
+	}
+	for _, idx := range []int64{0, 1} {
+		if has, err := bs.HasChunk(ctx, fileNode.NodeID, idx); err != nil || has {
+			t.Fatalf("chunk %d survived RemoteRevisionID change: (%v, %v)", idx, has, err)
+		}
+	}
+
+	// Changing RemoteMD5 invalidates chunks.
+	writePair()
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID:         intPtr(RootNodeID),
+		DriveID:          strPtr("chunk-inv-file"),
+		DriveName:        "video-renamed.bin",
+		MimeType:         "application/octet-stream",
+		Size:             ChunkSize + 10,
+		CanEdit:          true,
+		CanDownload:      true,
+		CanTrash:         true,
+		RemoteRevisionID: "rev-2",
+		RemoteMD5:        "md5-2",
+	}); err != nil {
+		t.Fatalf("md5 change UpsertNode: %v", err)
+	}
+	if has, err := bs.HasChunk(ctx, fileNode.NodeID, 0); err != nil || has {
+		t.Fatalf("chunk 0 survived RemoteMD5 change: (%v, %v)", has, err)
+	}
+
+	// Changing regular file Size invalidates chunks.
+	writePair()
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID:         intPtr(RootNodeID),
+		DriveID:          strPtr("chunk-inv-file"),
+		DriveName:        "video-renamed.bin",
+		MimeType:         "application/octet-stream",
+		Size:             ChunkSize + 25,
+		CanEdit:          true,
+		CanDownload:      true,
+		CanTrash:         true,
+		RemoteRevisionID: "rev-2",
+		RemoteMD5:        "md5-2",
+	}); err != nil {
+		t.Fatalf("size change UpsertNode: %v", err)
+	}
+	if has, err := bs.HasChunk(ctx, fileNode.NodeID, 0); err != nil || has {
+		t.Fatalf("chunk 0 survived Size change: (%v, %v)", has, err)
+	}
+}
+
+func TestINV_STORE_02_UpsertRejectsDirectoryCycle(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	dirA, err := st.UpsertNode(ctx, Node{
+		ParentID:  intPtr(RootNodeID),
+		DriveID:   strPtr("cycle-a"),
+		DriveName: "dirA",
+		IsDir:     true,
+	})
+	if err != nil {
+		t.Fatalf("upsert dirA: %v", err)
+	}
+	dirB, err := st.UpsertNode(ctx, Node{
+		ParentID:  intPtr(dirA.NodeID),
+		DriveID:   strPtr("cycle-b"),
+		DriveName: "dirB",
+		IsDir:     true,
+	})
+	if err != nil {
+		t.Fatalf("upsert dirB: %v", err)
+	}
+	dirC, err := st.UpsertNode(ctx, Node{
+		ParentID:  intPtr(dirB.NodeID),
+		DriveID:   strPtr("cycle-c"),
+		DriveName: "dirC",
+		IsDir:     true,
+	})
+	if err != nil {
+		t.Fatalf("upsert dirC: %v", err)
+	}
+
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID:  intPtr(dirA.NodeID),
+		DriveID:   strPtr("cycle-a"),
+		DriveName: "dirA",
+		IsDir:     true,
+	}); err == nil {
+		t.Fatal("UpsertNode allowed moving dirA under itself")
+	}
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID:  intPtr(dirC.NodeID),
+		DriveID:   strPtr("cycle-a"),
+		DriveName: "dirA",
+		IsDir:     true,
+	}); err == nil {
+		t.Fatal("UpsertNode allowed moving dirA under descendant dirC")
+	}
+
+	gotA, err := st.GetNode(ctx, dirA.NodeID)
+	if err != nil {
+		t.Fatalf("GetNode(dirA): %v", err)
+	}
+	if gotA.ParentID == nil || *gotA.ParentID != RootNodeID {
+		t.Fatalf("dirA ParentID = %v, want %d", gotA.ParentID, RootNodeID)
+	}
+}
+
+func TestINV_STORE_02_DirectoryParentAndNonDirGuards(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	regFile, err := st.UpsertNode(ctx, Node{
+		ParentID:  intPtr(RootNodeID),
+		DriveID:   strPtr("regular-parent"),
+		DriveName: "file.txt",
+		Size:      10,
+	})
+	if err != nil {
+		t.Fatalf("upsert regFile: %v", err)
+	}
+	folder, err := st.UpsertNode(ctx, Node{
+		ParentID:  intPtr(RootNodeID),
+		DriveID:   strPtr("nonempty-dir"),
+		DriveName: "folder",
+		IsDir:     true,
+	})
+	if err != nil {
+		t.Fatalf("upsert folder: %v", err)
+	}
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID:  intPtr(folder.NodeID),
+		DriveID:   strPtr("folder-child"),
+		DriveName: "child.txt",
+		Size:      5,
+	}); err != nil {
+		t.Fatalf("upsert folder child: %v", err)
+	}
+
+	// Missing parent must fail in both InsertLocalNode and UpsertNode.
+	if _, err := st.InsertLocalNode(ctx, Node{
+		ParentID:  intPtr(99999),
+		LocalName: "orphan.txt",
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("InsertLocalNode missing parent err = %v, want ErrNotFound", err)
+	}
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID:  intPtr(99999),
+		DriveID:   strPtr("missing-parent-drv"),
+		DriveName: "orphan.txt",
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("UpsertNode missing parent err = %v, want ErrNotFound", err)
+	}
+
+	// Non-directory parent must fail in both InsertLocalNode and UpsertNode.
+	if _, err := st.InsertLocalNode(ctx, Node{
+		ParentID:  intPtr(regFile.NodeID),
+		LocalName: "under-file.txt",
+	}); err == nil {
+		t.Fatal("InsertLocalNode allowed non-directory parent")
+	}
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID:  intPtr(regFile.NodeID),
+		DriveID:   strPtr("under-file-drv"),
+		DriveName: "under-file.txt",
+	}); err == nil {
+		t.Fatal("UpsertNode allowed non-directory parent")
+	}
+
+	// Converting a populated directory into a non-directory must fail.
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID:  intPtr(RootNodeID),
+		DriveID:   strPtr("nonempty-dir"),
+		DriveName: "folder",
+		IsDir:     false,
+	}); err == nil {
+		t.Fatal("UpsertNode allowed converting directory with children to non-directory")
+	}
+	gotFolder, err := st.GetNode(ctx, folder.NodeID)
+	if err != nil {
+		t.Fatalf("GetNode(folder): %v", err)
+	}
+	if !gotFolder.IsDir {
+		t.Fatal("folder IsDir became false after rejected conversion")
+	}
+}
+
+func TestINV_STORE_02_UpdateSyncStateMonotonicOverwrite(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	initial, err := st.GetSyncState(ctx)
+	if err != nil {
+		t.Fatalf("GetSyncState: %v", err)
+	}
+
+	updated1, err := st.UpdateSyncState(ctx, func(ss *SyncState) error {
+		*ss = SyncState{RootDriveID: "root-new", StateGen: 0}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateSyncState zeroing StateGen: %v", err)
+	}
+	if updated1.StateGen != initial.StateGen+1 {
+		t.Fatalf("StateGen after zeroing = %d, want %d", updated1.StateGen, initial.StateGen+1)
+	}
+
+	updated2, err := st.UpdateSyncState(ctx, func(ss *SyncState) error {
+		ss.StateGen = 999
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateSyncState jumping StateGen: %v", err)
+	}
+	if updated2.StateGen != updated1.StateGen+1 {
+		t.Fatalf("StateGen after jump = %d, want %d", updated2.StateGen, updated1.StateGen+1)
+	}
+}

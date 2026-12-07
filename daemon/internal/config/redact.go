@@ -55,7 +55,7 @@ var (
 	}
 
 	jsonSecretPattern = regexp.MustCompile(
-		`(?i)"(access_token|refresh_token|id_token|client_secret|code_verifier|auth_code|authorization_code|oauth_token|code|token|secret|password)"\s*:\s*"[^"]*"`,
+		`(?i)"(access_token|refresh_token|id_token|client_secret|code_verifier|auth_code|authorization_code|oauth_token|code|token|secret|password)"\s*:\s*"(?:[^"\\]|\\.)*"`,
 	)
 
 	kvSecretPattern = regexp.MustCompile(
@@ -89,11 +89,9 @@ func NewTextLogger(w io.Writer, level slog.Level) *slog.Logger {
 // RedactAttr is a slog ReplaceAttr function that masks sensitive attribute keys,
 // sensitive group names, plain structs/maps, and secret-looking values (INV-SEC-02).
 func RedactAttr(groups []string, a slog.Attr) slog.Attr {
-	if a.Key != slog.TimeKey && a.Key != slog.LevelKey && a.Key != slog.MessageKey && a.Key != slog.SourceKey {
-		for _, g := range groups {
-			if isSecretKey(g) {
-				return slog.String(a.Key, RedactedValue)
-			}
+	for _, g := range groups {
+		if isSecretKey(g) {
+			return slog.String(a.Key, RedactedValue)
 		}
 	}
 	if isSecretKey(a.Key) {
@@ -182,7 +180,7 @@ func redactReflectValue(rv reflect.Value, depth int) slog.Value {
 	}
 
 	if depth > maxRedactDepth {
-		return slog.StringValue(RedactString(fmt.Sprintf("%+v", rv.Interface())))
+		return slog.StringValue(RedactedValue)
 	}
 
 	switch rv.Kind() {
