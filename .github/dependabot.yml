@@ -4,6 +4,8 @@ updates:
     directory: "/"
     schedule:
       interval: "monthly"
+    cooldown:
+      default-days: 7
     groups:
       github-actions:
         patterns:
@@ -17,6 +19,8 @@ updates:
   #   directory: "/daemon"
   #   schedule:
   #     interval: "monthly"
+  #   cooldown:
+  #     default-days: 7
   #   ignore:
   #     - dependency-name: "github.com/hanwen/go-fuse/v2"
   #       update-types: ["version-update:semver-major"]
