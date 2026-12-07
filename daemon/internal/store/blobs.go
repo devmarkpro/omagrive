@@ -259,10 +259,6 @@ func (b *BlobStore) WriteChunk(ctx context.Context, nodeID, chunkIndex int64, da
 	unlock := b.lockNode(nodeID)
 	defer unlock()
 
-	if err := b.ensureDirChainDurable(); err != nil {
-		return err
-	}
-
 	var dirty int
 	if qErr := b.store.Reader().QueryRowContext(ctx, `SELECT dirty FROM nodes WHERE node_id = ?`, nodeID).Scan(&dirty); qErr != nil {
 		if errors.Is(qErr, sql.ErrNoRows) {
@@ -272,6 +268,10 @@ func (b *BlobStore) WriteChunk(ctx context.Context, nodeID, chunkIndex int64, da
 	}
 	if dirty != 0 {
 		return fmt.Errorf("%w: node_id %d", ErrDirtyNode, nodeID)
+	}
+
+	if err := b.ensureDirChainDurable(); err != nil {
+		return err
 	}
 
 	var newlyCreated bool

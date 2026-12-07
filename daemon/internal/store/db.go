@@ -190,11 +190,13 @@ type Store struct {
 	nodeMu        [64]sync.Mutex
 	pinGate       *rwGate
 
-	flushBeforeWriteHook func(ctx context.Context) error
-	closeBeforeWaitHook  func()
+	flushBeforeWriteHook    func(ctx context.Context) error
+	flushBeforeGateWaitHook func()
+	closeBeforeWaitHook     func()
 
-	closeOnce sync.Once
-	closeErr  error
+	closeMu      sync.Mutex
+	closed       bool
+	closeTimeout time.Duration
 }
 
 // Open initializes or opens the SQLite WAL database at dbPath using DSN PRAGMAs
@@ -262,6 +264,7 @@ func Open(dbPath string) (*Store, error) {
 		flushGate:     flushGate,
 		pendingAccess: make(map[int64]int64),
 		pinGate:       newRWGate(),
+		closeTimeout:  5 * time.Second,
 	}, nil
 }
 
@@ -395,27 +398,42 @@ func (s *Store) Reader() *sql.DB {
 	return s.reader
 }
 
-// Close waits for any in-flight access flush, flushes remaining coalesced access
-// times, and closes both reader and writer pools.
+// Close waits up to closeTimeout for any in-flight access flush, flushes remaining
+// coalesced access times, and closes both reader and writer pools. If waiting for
+// an in-flight flush times out, Close returns an error without closing the pools
+// so a subsequent Close call can retry cleanly.
 func (s *Store) Close() error {
-	s.closeOnce.Do(func() {
-		if s.closeBeforeWaitHook != nil {
-			s.closeBeforeWaitHook()
-		}
-		if s.flushGate != nil {
-			<-s.flushGate
-			defer func() { s.flushGate <- struct{}{} }()
-		}
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
 
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
+	if s.closed {
+		return nil
+	}
 
-		flushErr := s.flushAccessTimesLocked(ctx)
-		readerErr := s.reader.Close()
-		writerErr := s.writer.Close()
-		s.closeErr = errors.Join(flushErr, readerErr, writerErr)
-	})
-	return s.closeErr
+	timeout := s.closeTimeout
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	if s.closeBeforeWaitHook != nil {
+		s.closeBeforeWaitHook()
+	}
+	if s.flushGate != nil {
+		select {
+		case <-s.flushGate:
+		case <-ctx.Done():
+			return fmt.Errorf("store: close timed out waiting for in-flight access flush: %w", ctx.Err())
+		}
+		defer func() { s.flushGate <- struct{}{} }()
+	}
+
+	flushErr := s.flushAccessTimesLocked(ctx)
+	readerErr := s.reader.Close()
+	writerErr := s.writer.Close()
+	s.closed = true
+	return errors.Join(flushErr, readerErr, writerErr)
 }
 
 // LockNode acquires the per-node mutex for nodeID and returns an idempotent

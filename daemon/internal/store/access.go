@@ -30,10 +30,21 @@ func (s *Store) FlushAccessTimes(ctx context.Context) error {
 		return err
 	}
 	if s.flushGate != nil {
+		acquired := false
 		select {
 		case <-s.flushGate:
-		case <-ctx.Done():
-			return ctx.Err()
+			acquired = true
+		default:
+		}
+		if !acquired {
+			if s.flushBeforeGateWaitHook != nil {
+				s.flushBeforeGateWaitHook()
+			}
+			select {
+			case <-s.flushGate:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
 		defer func() { s.flushGate <- struct{}{} }()
 		if err := ctx.Err(); err != nil {

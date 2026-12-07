@@ -1387,6 +1387,18 @@ func TestINV_DATA_03_WriteChunkRejectsDirtyNode(t *testing.T) {
 	if has, err := bs.HasChunk(ctx, localDirty.NodeID, 0); err != nil || has {
 		t.Fatalf("rejected dirty WriteChunk created chunk row: (%v, %v)", has, err)
 	}
+
+	// 3. Dirty check runs before directory-chain checks so even an unavailable blobsDir
+	// returns ErrDirtyNode immediately without attempting filesystem creation/sync.
+	if err := os.RemoveAll(blobsDir); err != nil {
+		t.Fatalf("RemoveAll blobsDir: %v", err)
+	}
+	if err := os.WriteFile(blobsDir, []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatalf("replace blobsDir with file: %v", err)
+	}
+	if err := bs.WriteChunk(ctx, localDirty.NodeID, 0, []byte("still-dirty")); !errors.Is(err, ErrDirtyNode) {
+		t.Fatalf("WriteChunk on dirty node with broken blobsDir err = %v, want ErrDirtyNode", err)
+	}
 }
 
 func TestINV_DATA_02_PunchHoleSerializesWithSetDirectPin(t *testing.T) {
@@ -1458,13 +1470,26 @@ func TestINV_DATA_02_PunchHoleSerializesWithSetDirectPin(t *testing.T) {
 		punchDone <- bs.PunchHole(ctx, file.NodeID, 0)
 	}()
 
-	<-inPunch
+	select {
+	case <-inPunch:
+	case err := <-punchDone:
+		t.Fatalf("PunchHole returned before barrier: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for PunchHole barrier")
+	}
+
 	pinDone := make(chan error, 1)
 	go func() {
 		pinDone <- st.SetDirectPin(ctx, folder.NodeID, true)
 	}()
 
-	<-waitEntered
+	select {
+	case <-waitEntered:
+	case err := <-pinDone:
+		t.Fatalf("SetDirectPin returned before entering pinGate wait (err=%v)", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SetDirectPin to enter pinGate wait")
+	}
 	select {
 	case err := <-pinDone:
 		t.Fatalf("SetDirectPin committed while PunchHole held pinGate (err=%v)", err)
@@ -1481,7 +1506,7 @@ func TestINV_DATA_02_PunchHoleSerializesWithSetDirectPin(t *testing.T) {
 	bs.faultBeforePunchFallocate = nil
 	st.pinGate.onExclusiveWait = nil
 
-	// 2. SetDirectPin honors expired ctx immediately while PunchHole holds pinGate.
+	// 2. SetDirectPin honors canceled ctx immediately while PunchHole holds pinGate.
 	if err := st.SetDirectPin(ctx, folder.NodeID, false); err != nil {
 		t.Fatalf("unpin folder: %v", err)
 	}
@@ -1509,23 +1534,38 @@ func TestINV_DATA_02_PunchHoleSerializesWithSetDirectPin(t *testing.T) {
 	go func() {
 		punchDone2 <- bs.PunchHole(ctx, file.NodeID, 0)
 	}()
-	<-inPunch2
 
-	waitCtx, cancelWait := context.WithTimeout(ctx, 25*time.Millisecond)
+	select {
+	case <-inPunch2:
+	case err := <-punchDone2:
+		t.Fatalf("PunchHole 2 returned before barrier: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for PunchHole 2 barrier")
+	}
+
+	waitCtx, cancelWait := context.WithCancel(ctx)
 	defer cancelWait()
 	cancelDone := make(chan error, 1)
 	go func() {
 		cancelDone <- st.SetDirectPin(waitCtx, folder.NodeID, true)
 	}()
-	<-waitEntered2
 
 	select {
+	case <-waitEntered2:
 	case err := <-cancelDone:
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("blocked SetDirectPin err = %v, want context.DeadlineExceeded", err)
+		t.Fatalf("SetDirectPin returned before entering pinGate wait (err=%v)", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SetDirectPin to enter pinGate wait")
+	}
+
+	cancelWait()
+	select {
+	case err := <-cancelDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("blocked SetDirectPin err = %v, want context.Canceled", err)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("SetDirectPin did not honor expired context while blocked on pinGate")
+	case <-time.After(2 * time.Second):
+		t.Fatal("SetDirectPin did not honor canceled context while blocked on pinGate")
 	}
 
 	releaseOnce2.Do(func() { close(releasePunch2) })
@@ -1540,7 +1580,7 @@ func TestINV_DATA_02_PunchHoleSerializesWithSetDirectPin(t *testing.T) {
 		t.Fatalf("GetNode(folder): %v", err)
 	}
 	if gotFolder.DirectPin {
-		t.Fatal("cancelled SetDirectPin still set direct_pin=true")
+		t.Fatal("canceled SetDirectPin still set direct_pin=true")
 	}
 
 	// 3. UpsertNode moving file into pinnedFolder serializes via pinGate and subsequent PunchHole refuses.
@@ -1567,7 +1607,14 @@ func TestINV_DATA_02_PunchHoleSerializesWithSetDirectPin(t *testing.T) {
 	go func() {
 		punchDone3 <- bs.PunchHole(ctx, file.NodeID, 0)
 	}()
-	<-inPunch3
+
+	select {
+	case <-inPunch3:
+	case err := <-punchDone3:
+		t.Fatalf("PunchHole 3 returned before barrier: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for PunchHole 3 barrier")
+	}
 
 	moveDone := make(chan error, 1)
 	go func() {
@@ -1582,7 +1629,14 @@ func TestINV_DATA_02_PunchHoleSerializesWithSetDirectPin(t *testing.T) {
 		})
 		moveDone <- uErr
 	}()
-	<-moveWaitEntered
+
+	select {
+	case <-moveWaitEntered:
+	case err := <-moveDone:
+		t.Fatalf("UpsertNode returned before entering pinGate wait (err=%v)", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for UpsertNode to enter pinGate wait")
+	}
 
 	select {
 	case err := <-moveDone:
