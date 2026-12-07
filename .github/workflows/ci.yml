@@ -99,11 +99,107 @@ jobs:
         run: |
           set -euo pipefail
           if [ -d daemon ]; then
-            if grep -rnE '\.Files\.(Delete|EmptyTrash)\(|NewFilesService\(' daemon/; then
+            if grep -rnE --exclude-dir=vendor '\.Files\.(Delete|EmptyTrash)\(|NewFilesService\(' daemon/; then
               echo "INV-DATA-01 violation: Google Drive permanent deletion APIs are forbidden (use trashed=true)."
               exit 1
             fi
           fi
+
+  go-test-and-fuse:
+    name: Go build, lint, unit, and live FUSE3 tests
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: daemon/go.mod
+          cache-dependency-path: daemon/go.sum
+
+      - name: Install FUSE3 utilities
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fuse3
+
+      - name: Download, verify, and vet Go modules
+        working-directory: daemon
+        run: |
+          go mod download
+          go mod verify
+          go vet -mod=readonly ./...
+          go vet -mod=readonly -tags=fuse ./...
+
+      - name: Build Go binaries
+        working-directory: daemon
+        run: |
+          go build -mod=readonly -o ../build/omagdrive-daemon ./cmd/omagdrive-daemon
+          go build -mod=readonly -o ../build/omagdrive-ctl ./cmd/omagdrive-ctl
+          ../build/omagdrive-daemon --version
+          ../build/omagdrive-ctl --version
+
+      - name: Run Go unit tests
+        working-directory: daemon
+        run: go test -mod=readonly -race -count=1 -v ./...
+
+      - name: Run live FUSE3 tests (require /dev/fuse)
+        working-directory: daemon
+        env:
+          OMAGDRIVE_REQUIRE_FUSE: "1"
+        run: go test -mod=readonly -tags=fuse -count=1 -timeout=60s -v -run TestFUSE ./...
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.15.0
+          working-directory: daemon
+
+  qt-gui-build-and-test:
+    name: Arch CMake, Qt Quick offscreen, and qmllint
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: archlinux:latest@sha256:2c5ac1ad1892a11f26b77c0de62d15556ab4b11e97c166db9706f13e35ab77a7
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install git for checkout
+        run: pacman -Syu --noconfirm --needed git
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build and Qt6 dependencies
+        run: pacman -S --noconfirm --needed base-devel cmake dbus go qt6-base qt6-declarative qt6-svg ttf-dejavu
+
+      - name: Configure unprivileged test user and locale
+        run: |
+          useradd -m tester
+          groupadd other
+          usermod -aG other tester
+          chown -R tester .
+          sed -i 's/^#en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen
+          locale-gen
+
+      - name: Download and verify Go modules
+        run: su tester -c 'cd daemon && go mod download && go mod verify'
+
+      - name: Build all targets via bin/build
+        run: su tester -c './bin/build'
+
+      - name: Run unit and GUI CTest tiers offscreen
+        run: su tester -c 'LANG=en_US.UTF-8 QT_QPA_PLATFORM=offscreen dbus-run-session -- ctest --test-dir build --output-on-failure --no-tests=error -L "unit|gui" -V'
 
   ci-gate:
     name: ci-gate
@@ -114,11 +210,15 @@ jobs:
       - openspec
       - workflow-lint
       - repo-hygiene
+      - go-test-and-fuse
+      - qt-gui-build-and-test
     if: always()
     env:
       OPENSPEC_RESULT: ${{ needs.openspec.result }}
       WORKFLOW_LINT_RESULT: ${{ needs.workflow-lint.result }}
       REPO_HYGIENE_RESULT: ${{ needs.repo-hygiene.result }}
+      GO_TEST_AND_FUSE_RESULT: ${{ needs.go-test-and-fuse.result }}
+      QT_GUI_RESULT: ${{ needs.qt-gui-build-and-test.result }}
     steps:
       - name: Enforce all required CI jobs succeeded
         run: |
@@ -126,7 +226,9 @@ jobs:
           for pair in \
             "openspec:${OPENSPEC_RESULT}" \
             "workflow-lint:${WORKFLOW_LINT_RESULT}" \
-            "repo-hygiene:${REPO_HYGIENE_RESULT}"; do
+            "repo-hygiene:${REPO_HYGIENE_RESULT}" \
+            "go-test-and-fuse:${GO_TEST_AND_FUSE_RESULT}" \
+            "qt-gui-build-and-test:${QT_GUI_RESULT}"; do
             job="${pair%%:*}"
             result="${pair#*:}"
             if [ "$result" != "success" ]; then

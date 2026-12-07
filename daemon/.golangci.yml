@@ -1,0 +1,49 @@
+version: "2"
+
+run:
+  timeout: 5m
+  build-tags:
+    - fuse
+
+linters:
+  default: standard
+  enable:
+    - forbidigo
+    - depguard
+    - gosec
+  settings:
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: '^drive\.(FilesService\.(Delete|EmptyTrash)|NewFilesService)$'
+          pkg: '^google\.golang\.org/api/drive/v3$'
+          msg: "INV-DATA-01: Google Drive permanent delete APIs are forbidden; set trashed=true instead."
+        - pattern: '^sql\.Open(DB)?$'
+          pkg: '^database/sql$'
+          msg: "INV-STORE-02: Open SQLite exclusively through internal/store so DSN PRAGMAs apply to every pooled connection."
+        - pattern: '^fs\.Inode\.Notify(Content|Entry|Delete)$'
+          pkg: '^github\.com/hanwen/go-fuse/v2/fs$'
+          msg: "INV-FUSE-01: Route FUSE kernel invalidations exclusively through the async invalidator package."
+    depguard:
+      rules:
+        fuse-no-direct-drive:
+          files:
+            - "**/internal/fs/**"
+          deny:
+            - pkg: "google.golang.org/api/drive/v3"
+              desc: "INV-FUSE-03: FUSE handlers must not import Drive API directly; route reads through the bounded fetcher."
+            - pkg: "github.com/devmarkpro/omagrive/daemon/internal/drive"
+              desc: "INV-FUSE-03: FUSE handlers must not import internal/drive directly; route reads through the bounded fetcher."
+  exclusions:
+    rules:
+      - path: internal/store/db\.go$
+        linters:
+          - forbidigo
+        text: "INV-STORE-02"
+      - path: internal/fs/notify\.go$
+        linters:
+          - forbidigo
+        text: "INV-FUSE-01"
+      - path: _test\.go$
+        linters:
+          - gosec
