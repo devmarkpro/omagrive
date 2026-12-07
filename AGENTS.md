@@ -18,11 +18,11 @@ One CMake repository builds three compiled binaries plus desktop assets:
 - `omagdrive` (`src/`, C++/Qt Quick/QML): thin Omarchy GUI shell following the `omarchy-make-app` skill (untouched shared `Theme`/`Translator`, zero polling, live theme/rounding/i18n).
 - Desktop assets: `folio-plugin/`, `share/mime/packages/omagdrive.xml`, `share/applications/`, `share/systemd/user/`.
 
-Once M0 (`#2`) scaffolds `daemon/` and `src/`, subsystem-specific rules will also live in `daemon/AGENTS.md` and `src/AGENTS.md`.
+Subsystem-specific rules also live in `daemon/AGENTS.md` and `src/AGENTS.md`.
 
 ## Commands and test tiers
 
-During M0 through M5, all build and test entrypoints unify behind CMake/CTest (once M0 lands):
+During M0 through M5, all build and test entrypoints unify behind CMake/CTest:
 
 ```bash
 openspec validate --all --strict       # Validate OpenSpec artifacts (available now)

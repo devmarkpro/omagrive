@@ -15,8 +15,13 @@ reviews:
         Enforce INV-FUSE-01..04 and INV-DATA-01 from docs/invariants.md: flag any
         NotifyContent/NotifyEntry/NotifyDelete called inside a FUSE callback,
         instantiating forgotten inodes, unguarded synchronous Drive sync in a
-        handler, violations of the src_node_id-surviving Rename rule, missing
-        renameat2 flag handling, or any remote permanent delete.
+        handler, violations of the src_node_id-surviving Rename rule (complete
+        local-content src takes dst metadata, marks dirty, updates dst, and
+        detaches any prior/superseded src Drive ID via immutable target_drive_id
+        trash; clean uncached/partial src keeps its own drive_id via
+        metadata-only rename and detaches dst via immutable target_drive_id
+        trash without uploading incomplete blobs), missing renameat2 flag
+        handling, or any remote permanent delete.
     - path: "daemon/internal/store/**"
       instructions: >-
         Enforce INV-STORE-01..03 and INV-DATA-02 from docs/invariants.md: verify

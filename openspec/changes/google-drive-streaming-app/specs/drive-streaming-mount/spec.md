@@ -99,7 +99,7 @@ The system SHALL synchronize local creates, edits, renames, moves, and metadata 
 
 #### Scenario: Reflecting remote Drive changes locally
 - **WHEN** a file is added, renamed, modified, or trashed on Google Drive from another device
-- **THEN** incremental sync updates the local metadata so the change appears on the next directory read (and live in open watchers where supported by the kernel/FUSE)
+- **THEN** incremental sync updates the local metadata and invalidates affected kernel dentries and page cache so the change appears on the next lookup, directory read, or `F5` refresh (with file-level watchers receiving `DELETE_SELF` on remote deletes; parent-directory `inotify` events are not synthesized by Linux FUSE)
 
 ### Requirement: Zero-download safe Drive Trash handling
 The system SHALL map both file manager trash operations and direct `unlink`/`rm` deletions on `~/GoogleDrive` to Google Drive Trash via the sync queue without downloading uncached file contents and SHALL never issue permanent remote deletes.

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=OmaGDrive
+Comment=One line on what it does
+Exec="@CMAKE_INSTALL_FULL_BINDIR@/omagdrive"
+Icon=omagdrive
+Terminal=false
+Categories=Utility;
+StartupWMClass=omagdrive
