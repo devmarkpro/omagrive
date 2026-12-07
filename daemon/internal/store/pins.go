@@ -14,6 +14,9 @@ func (s *Store) SetDirectPin(ctx context.Context, nodeID int64, pinned bool) err
 		return fmt.Errorf("invalid node_id %d", nodeID)
 	}
 
+	s.pinEvictMu.Lock()
+	defer s.pinEvictMu.Unlock()
+
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin SetDirectPin tx: %w", err)

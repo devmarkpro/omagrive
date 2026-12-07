@@ -69,10 +69,13 @@ type Store struct {
 	writer *sql.DB
 	reader *sql.DB
 
-	flushMu       sync.Mutex
+	flushGate     chan struct{}
 	accessMu      sync.Mutex
 	pendingAccess map[int64]int64
 	nodeMu        [64]sync.Mutex
+	pinEvictMu    sync.RWMutex
+
+	flushBeforeWriteHook func(ctx context.Context) error
 
 	closeOnce sync.Once
 	closeErr  error
@@ -134,9 +137,13 @@ func Open(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("ping reader sqlite: %w", err)
 	}
 
+	flushGate := make(chan struct{}, 1)
+	flushGate <- struct{}{}
+
 	return &Store{
 		writer:        writer,
 		reader:        reader,
+		flushGate:     flushGate,
 		pendingAccess: make(map[int64]int64),
 	}, nil
 }
@@ -277,8 +284,17 @@ func (s *Store) Close() error {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		s.flushMu.Lock()
-		defer s.flushMu.Unlock()
+		if s.flushGate != nil {
+			select {
+			case <-s.flushGate:
+				defer func() { s.flushGate <- struct{}{} }()
+			case <-ctx.Done():
+				readerErr := s.reader.Close()
+				writerErr := s.writer.Close()
+				s.closeErr = errors.Join(fmt.Errorf("wait for flush gate on close: %w", ctx.Err()), readerErr, writerErr)
+				return
+			}
+		}
 
 		flushErr := s.flushAccessTimesLocked(ctx)
 		readerErr := s.reader.Close()
@@ -717,9 +733,16 @@ func (s *Store) UpsertNode(ctx context.Context, n Node) (Node, error) {
 		(!n.IsDir && !n.IsWorkspaceStub && existing.Size != n.Size) ||
 		existing.IsDir != n.IsDir ||
 		existing.IsWorkspaceStub != n.IsWorkspaceStub
+	var chunksDeleted int64
 	if contentChanged {
-		if _, delErr := tx.ExecContext(ctx, `DELETE FROM chunks WHERE node_id = ?`, existing.NodeID); delErr != nil {
+		delRes, delErr := tx.ExecContext(ctx, `DELETE FROM chunks WHERE node_id = ?`, existing.NodeID)
+		if delErr != nil {
 			return Node{}, fmt.Errorf("invalidate chunks for node_id %d: %w", existing.NodeID, delErr)
+		}
+		if rows, raErr := delRes.RowsAffected(); raErr == nil {
+			chunksDeleted = rows
+		} else {
+			chunksDeleted = 1
 		}
 	}
 
@@ -748,6 +771,11 @@ func (s *Store) UpsertNode(ctx context.Context, n Node) (Node, error) {
 	}
 	if commitErr := tx.Commit(); commitErr != nil {
 		return Node{}, fmt.Errorf("commit upsert update: %w", commitErr)
+	}
+	if chunksDeleted > 0 {
+		if cpErr := checkpointWALFull(ctx, s.writer); cpErr != nil {
+			return Node{}, cpErr
+		}
 	}
 	return out, nil
 }

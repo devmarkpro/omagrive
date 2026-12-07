@@ -46,17 +46,27 @@ type BlobStore struct {
 	store        *Store
 	reconcileMu  sync.RWMutex
 	durableMu    sync.Mutex
+	dirDurable   bool
 	durableBlobs map[int64]bool
 
-	// Test-only hooks for crash-ordering and directory-fsync verification (INV-STORE-01).
-	faultBeforeCommit         func(nodeID, chunkIndex int64) error
-	faultBeforePunchFallocate func(nodeID, chunkIndex int64) error
-	onSyncDir                 func(dir string)
+	// Test-only hooks for crash-ordering, staging, checkpoint, and directory-fsync verification (INV-STORE-01).
+	faultBeforeCommit                   func(nodeID, chunkIndex int64) error
+	faultBeforePunchFallocate           func(nodeID, chunkIndex int64) error
+	faultBeforeStageRename              func(nodeID, chunkIndex int64) error
+	faultBeforeCleanOverwriteCheckpoint func(nodeID, chunkIndex int64) error
+	faultBeforeReconcileCheckpoint      func(ctx context.Context) error
+	onSyncDir                           func(dir string)
+	onSyncDirErr                        func(dir string) error
 }
 
-// NewBlobStore ensures blobsDir exists as a non-symlink 0700 directory and
-// returns a BlobStore backed by store.
+// NewBlobStore ensures blobsDir exists as a non-symlink 0700 directory,
+// establishes durability across user-owned ancestor directories, and returns a
+// BlobStore backed by store.
 func NewBlobStore(blobsDir string, store *Store) (*BlobStore, error) {
+	return newBlobStore(blobsDir, store, nil)
+}
+
+func newBlobStore(blobsDir string, store *Store, onSyncDirErr func(string) error) (*BlobStore, error) {
 	if store == nil {
 		return nil, errors.New("BlobStore requires non-nil Store")
 	}
@@ -65,24 +75,51 @@ func NewBlobStore(blobsDir string, store *Store) (*BlobStore, error) {
 		return nil, errors.New("blobsDir must not be empty")
 	}
 	cleanDir := filepath.Clean(trimmed)
-	if err := ensurePrivateDir(cleanDir); err != nil {
-		return nil, err
-	}
-	return &BlobStore{
+	bs := &BlobStore{
 		dir:          cleanDir,
 		store:        store,
 		durableBlobs: make(map[int64]bool),
-	}, nil
+		onSyncDirErr: onSyncDirErr,
+	}
+	if err := bs.ensureDirChainDurable(); err != nil {
+		return nil, err
+	}
+	return bs, nil
+}
+
+func (b *BlobStore) ensureDirChainDurable() error {
+	created, err := ensurePrivateDirEx(b.dir)
+	if err != nil {
+		return err
+	}
+	b.durableMu.Lock()
+	alreadyDurable := b.dirDurable && !created
+	b.durableMu.Unlock()
+	if alreadyDurable {
+		return nil
+	}
+	if err := syncUserOwnedDirChain(b.dir, b.syncDir); err != nil {
+		return err
+	}
+	b.durableMu.Lock()
+	b.dirDurable = true
+	b.durableMu.Unlock()
+	return nil
 }
 
 func ensurePrivateDir(dir string) error {
+	_, err := ensurePrivateDirEx(dir)
+	return err
+}
+
+func ensurePrivateDirEx(dir string) (created bool, err error) {
 	cleanDir := filepath.Clean(dir)
 	info, err := os.Lstat(cleanDir)
 	var newlyCreated []string
 	var existingParent string
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("lstat blobs dir %s: %w", cleanDir, err)
+			return false, fmt.Errorf("lstat blobs dir %s: %w", cleanDir, err)
 		}
 		for cur := cleanDir; ; {
 			_, stErr := os.Lstat(cur)
@@ -91,7 +128,7 @@ func ensurePrivateDir(dir string) error {
 				break
 			}
 			if !errors.Is(stErr, os.ErrNotExist) {
-				return fmt.Errorf("lstat ancestor dir %s: %w", cur, stErr)
+				return false, fmt.Errorf("lstat ancestor dir %s: %w", cur, stErr)
 			}
 			newlyCreated = append(newlyCreated, cur)
 			parent := filepath.Dir(cur)
@@ -101,44 +138,45 @@ func ensurePrivateDir(dir string) error {
 			cur = parent
 		}
 		if mkErr := os.MkdirAll(cleanDir, 0o700); mkErr != nil {
-			return fmt.Errorf("mkdir blobs dir %s: %w", cleanDir, mkErr)
+			return false, fmt.Errorf("mkdir blobs dir %s: %w", cleanDir, mkErr)
 		}
+		created = true
 		info, err = os.Lstat(cleanDir)
 		if err != nil {
-			return fmt.Errorf("lstat blobs dir after mkdir %s: %w", cleanDir, err)
+			return false, fmt.Errorf("lstat blobs dir after mkdir %s: %w", cleanDir, err)
 		}
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("%w: %s", ErrBlobSymlink, cleanDir)
+		return false, fmt.Errorf("%w: %s", ErrBlobSymlink, cleanDir)
 	}
 	if !info.IsDir() {
-		return fmt.Errorf("blobs path %s is not a directory", cleanDir)
+		return false, fmt.Errorf("blobs path %s is not a directory", cleanDir)
 	}
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
 		uid := os.Geteuid()
 		if int64(st.Uid) != int64(uid) {
-			return fmt.Errorf("blobs dir %s is owned by uid %d, expected %d", cleanDir, st.Uid, uid)
+			return false, fmt.Errorf("blobs dir %s is owned by uid %d, expected %d", cleanDir, st.Uid, uid)
 		}
 	}
 	if info.Mode().Perm() != 0o700 {
 		// #nosec G302 -- private 0700 directory requires owner execute bit for traversal.
 		if chErr := os.Chmod(cleanDir, 0o700); chErr != nil {
-			return fmt.Errorf("chmod blobs dir %s: %w", cleanDir, chErr)
+			return false, fmt.Errorf("chmod blobs dir %s: %w", cleanDir, chErr)
 		}
 	}
 	if len(newlyCreated) > 0 {
 		for _, createdDir := range newlyCreated {
 			if syncErr := syncBlobDir(createdDir); syncErr != nil {
-				return syncErr
+				return created, syncErr
 			}
 		}
 		if existingParent != "" {
 			if syncErr := syncBlobDir(existingParent); syncErr != nil {
-				return syncErr
+				return created, syncErr
 			}
 		}
 	}
-	return nil
+	return created, nil
 }
 
 func (b *BlobStore) lockNode(nodeID int64) func() {
@@ -159,6 +197,9 @@ func (b *BlobStore) syncDir(dir string) error {
 	}
 	if b.onSyncDir != nil {
 		b.onSyncDir(dir)
+	}
+	if b.onSyncDirErr != nil {
+		return b.onSyncDirErr(dir)
 	}
 	return nil
 }
@@ -191,10 +232,15 @@ func (b *BlobStore) blobPath(nodeID int64) (string, error) {
 	return filepath.Join(b.dir, strconv.FormatInt(nodeID, 10)), nil
 }
 
-// WriteChunk persists data at chunkIndex * ChunkSize following the strict
-// INV-STORE-01 crash order: invalidate any cached slot first, write blob bytes,
-// fsync blob and parent dir, then commit the SQLite chunk row with byte_len.
+// WriteChunk persists data at chunkIndex * ChunkSize following INV-STORE-01
+// and INV-DATA-02: dirty slot replacements are staged into a sibling temp file
+// and renamed atomically so the original bytes and chunk row stay readable on
+// failure, while clean occupied slots durably invalidate/checkpoint before
+// writing new bytes over disk blocks.
 func (b *BlobStore) WriteChunk(ctx context.Context, nodeID, chunkIndex int64, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if chunkIndex < 0 {
 		return fmt.Errorf("negative chunkIndex %d", chunkIndex)
 	}
@@ -213,8 +259,16 @@ func (b *BlobStore) WriteChunk(ctx context.Context, nodeID, chunkIndex int64, da
 	unlock := b.lockNode(nodeID)
 	defer unlock()
 
-	if err := ensurePrivateDir(b.dir); err != nil {
+	if err := b.ensureDirChainDurable(); err != nil {
 		return err
+	}
+
+	var dirty int
+	if qErr := b.store.Reader().QueryRowContext(ctx, `SELECT dirty FROM nodes WHERE node_id = ?`, nodeID).Scan(&dirty); qErr != nil {
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return fmt.Errorf("%w: node_id %d: %w", ErrNotFound, nodeID, sql.ErrNoRows)
+		}
+		return fmt.Errorf("query dirty state for node %d: %w", nodeID, qErr)
 	}
 
 	var newlyCreated bool
@@ -233,20 +287,42 @@ func (b *BlobStore) WriteChunk(ctx context.Context, nodeID, chunkIndex int64, da
 	if err != nil {
 		return err
 	}
-	if cached {
-		// Invalidate and checkpoint an existing cached slot before overwriting bytes
-		// in place so a crash mid-write cannot leave the old chunk row pointing
-		// at partial replacement bytes (INV-STORE-01).
-		delTx, txErr := b.store.Writer().BeginTx(ctx, nil)
-		if txErr != nil {
-			return fmt.Errorf("begin invalidate chunk tx for node %d: %w", nodeID, txErr)
+
+	offset := chunkIndex * ChunkSize
+	slotOccupied := false
+	if !newlyCreated {
+		slotOccupied, err = slotHasAllocatedData(path, offset, ChunkSize)
+		if err != nil {
+			return err
 		}
-		if _, execErr := delTx.ExecContext(ctx, `DELETE FROM chunks WHERE node_id = ? AND chunk_index = ?`, nodeID, chunkIndex); execErr != nil {
-			_ = delTx.Rollback()
-			return fmt.Errorf("invalidate cached chunk (%d, %d): %w", nodeID, chunkIndex, execErr)
+	}
+	occupied := cached || slotOccupied
+
+	if occupied && dirty != 0 {
+		return b.writeStagedDirtyChunkLocked(ctx, nodeID, chunkIndex, path, data, offset)
+	}
+
+	if occupied && dirty == 0 {
+		if cached {
+			// Invalidate and checkpoint an existing cached slot before overwriting
+			// bytes in place so a crash mid-write cannot leave the old chunk row
+			// pointing at partial replacement bytes (INV-STORE-01).
+			delTx, txErr := b.store.Writer().BeginTx(ctx, nil)
+			if txErr != nil {
+				return fmt.Errorf("begin invalidate chunk tx for node %d: %w", nodeID, txErr)
+			}
+			if _, execErr := delTx.ExecContext(ctx, `DELETE FROM chunks WHERE node_id = ? AND chunk_index = ?`, nodeID, chunkIndex); execErr != nil {
+				_ = delTx.Rollback()
+				return fmt.Errorf("invalidate cached chunk (%d, %d): %w", nodeID, chunkIndex, execErr)
+			}
+			if commitErr := delTx.Commit(); commitErr != nil {
+				return fmt.Errorf("commit chunk invalidation (%d, %d): %w", nodeID, chunkIndex, commitErr)
+			}
 		}
-		if commitErr := delTx.Commit(); commitErr != nil {
-			return fmt.Errorf("commit chunk invalidation (%d, %d): %w", nodeID, chunkIndex, commitErr)
+		if b.faultBeforeCleanOverwriteCheckpoint != nil {
+			if cpErr := b.faultBeforeCleanOverwriteCheckpoint(nodeID, chunkIndex); cpErr != nil {
+				return cpErr
+			}
 		}
 		if cpErr := checkpointWALFull(ctx, b.store.Writer()); cpErr != nil {
 			return cpErr
@@ -265,7 +341,6 @@ func (b *BlobStore) WriteChunk(ctx context.Context, nodeID, chunkIndex int64, da
 		}
 	}
 
-	offset := chunkIndex * ChunkSize
 	if err := writeAtFull(f, data, offset); err != nil {
 		_ = f.Close()
 		return fmt.Errorf("write chunk %d of node %d: %w", chunkIndex, nodeID, err)
@@ -309,6 +384,103 @@ func (b *BlobStore) WriteChunk(ctx context.Context, nodeID, chunkIndex int64, da
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit chunk (%d, %d): %w", nodeID, chunkIndex, err)
+	}
+	return nil
+}
+
+func (b *BlobStore) writeStagedDirtyChunkLocked(ctx context.Context, nodeID, chunkIndex int64, path string, data []byte, offset int64) error {
+	// #nosec G304 -- path is strictly <blobsDir>/<int64 node_id>.
+	srcFile, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open dirty blob %d for staging: %w", nodeID, err)
+	}
+	srcInfo, err := srcFile.Stat()
+	if err != nil {
+		_ = srcFile.Close()
+		return fmt.Errorf("stat dirty blob %d for staging: %w", nodeID, err)
+	}
+
+	stageFile, err := os.CreateTemp(b.dir, fmt.Sprintf("%d.stage.", nodeID))
+	if err != nil {
+		_ = srcFile.Close()
+		return fmt.Errorf("create staging blob for node %d: %w", nodeID, err)
+	}
+	stagePath := stageFile.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(stagePath)
+		}
+	}()
+
+	if chErr := stageFile.Chmod(0o600); chErr != nil {
+		_ = stageFile.Close()
+		_ = srcFile.Close()
+		return fmt.Errorf("chmod staging blob %d: %w", nodeID, chErr)
+	}
+	if copyErr := copySparseFile(stageFile, srcFile, srcInfo.Size()); copyErr != nil {
+		_ = stageFile.Close()
+		_ = srcFile.Close()
+		return fmt.Errorf("copy sparse extents to staging blob %d: %w", nodeID, copyErr)
+	}
+	if closeSrcErr := srcFile.Close(); closeSrcErr != nil {
+		_ = stageFile.Close()
+		return fmt.Errorf("close source blob %d: %w", nodeID, closeSrcErr)
+	}
+
+	if writeErr := writeAtFull(stageFile, data, offset); writeErr != nil {
+		_ = stageFile.Close()
+		return fmt.Errorf("write staged chunk %d of node %d: %w", chunkIndex, nodeID, writeErr)
+	}
+	if syncErr := stageFile.Sync(); syncErr != nil {
+		_ = stageFile.Close()
+		return fmt.Errorf("fsync staging blob %d: %w", nodeID, syncErr)
+	}
+	if closeErr := stageFile.Close(); closeErr != nil {
+		return fmt.Errorf("close staging blob %d: %w", nodeID, closeErr)
+	}
+
+	if b.faultBeforeStageRename != nil {
+		if err := b.faultBeforeStageRename(nodeID, chunkIndex); err != nil {
+			return err
+		}
+	}
+
+	if err := os.Rename(stagePath, path); err != nil {
+		return fmt.Errorf("rename staged blob %d: %w", nodeID, err)
+	}
+	renamed = true
+
+	if err := b.syncDir(b.dir); err != nil {
+		return err
+	}
+	b.markBlobDurable(nodeID)
+
+	if b.faultBeforeCommit != nil {
+		if err := b.faultBeforeCommit(nodeID, chunkIndex); err != nil {
+			return err
+		}
+	}
+
+	tx, err := b.store.Writer().BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin staged chunk tx for node %d: %w", nodeID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`INSERT INTO chunks (node_id, chunk_index, byte_len, last_accessed)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(node_id, chunk_index) DO UPDATE SET
+			byte_len = excluded.byte_len,
+			last_accessed = excluded.last_accessed`,
+		nodeID, chunkIndex, int64(len(data)), time.Now().UnixNano(),
+	); err != nil {
+		return fmt.Errorf("upsert staged chunk (%d, %d): %w", nodeID, chunkIndex, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit staged chunk (%d, %d): %w", nodeID, chunkIndex, err)
 	}
 	return nil
 }
@@ -424,6 +596,9 @@ func (b *BlobStore) PunchHole(ctx context.Context, nodeID, chunkIndex int64) err
 
 	unlock := b.lockNode(nodeID)
 	defer unlock()
+
+	b.store.pinEvictMu.RLock()
+	defer b.store.pinEvictMu.RUnlock()
 
 	info, statErr := os.Lstat(path)
 	if statErr == nil {
@@ -587,7 +762,7 @@ func (b *BlobStore) Reconcile(ctx context.Context) error {
 	b.reconcileMu.Lock()
 	defer b.reconcileMu.Unlock()
 
-	if err := ensurePrivateDir(b.dir); err != nil {
+	if err := b.ensureDirChainDurable(); err != nil {
 		return err
 	}
 
@@ -685,6 +860,7 @@ func (b *BlobStore) Reconcile(ctx context.Context) error {
 		return fmt.Errorf("read blobs dir during reconcile: %w", err)
 	}
 
+	walCheckpointed := false
 	removedAny := false
 	for _, de := range entries {
 		entryPath := filepath.Join(b.dir, de.Name())
@@ -746,9 +922,20 @@ func (b *BlobStore) Reconcile(ctx context.Context) error {
 			continue
 		}
 
-		// Clean active blob with cached chunks: punch holes for any allocated
-		// chunk extents absent from SQLite (e.g., crash after PunchHole DB commit
-		// before Fallocate, or partial WriteChunk crash on an existing blob).
+		// Clean active blob with cached chunks: ensure committed chunk deletions
+		// are checkpointed out of the WAL before punching uncached extents so a
+		// crash after hole punch can never resurrect the old chunk rows (INV-STORE-01).
+		if !walCheckpointed {
+			if b.faultBeforeReconcileCheckpoint != nil {
+				if err := b.faultBeforeReconcileCheckpoint(ctx); err != nil {
+					return err
+				}
+			}
+			if cpErr := checkpointWALFull(ctx, b.store.Writer()); cpErr != nil {
+				return cpErr
+			}
+			walCheckpointed = true
+		}
 		if punchErr := b.reclaimUncachedCleanExtents(ctx, nodeID, entryPath); punchErr != nil {
 			return punchErr
 		}
@@ -1146,4 +1333,147 @@ func syncBlobDir(dir string) error {
 	syncErr := d.Sync()
 	closeErr := d.Close()
 	return errors.Join(syncErr, closeErr)
+}
+
+func syncUserOwnedDirChain(dir string, syncFn func(string) error) error {
+	if syncFn == nil {
+		syncFn = syncBlobDir
+	}
+	uid := os.Geteuid()
+	cur := filepath.Clean(dir)
+	visited := make(map[string]struct{})
+	for {
+		if _, seen := visited[cur]; seen {
+			break
+		}
+		visited[cur] = struct{}{}
+
+		info, err := os.Lstat(cur)
+		if err != nil {
+			return fmt.Errorf("lstat dir %s for sync: %w", cur, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			realDir, resErr := filepath.EvalSymlinks(cur)
+			if resErr != nil {
+				return fmt.Errorf("resolve symlink ancestor %s: %w", cur, resErr)
+			}
+			cur = filepath.Clean(realDir)
+			if _, seen := visited[cur]; seen {
+				break
+			}
+			visited[cur] = struct{}{}
+			info, err = os.Lstat(cur)
+			if err != nil {
+				return fmt.Errorf("lstat resolved dir %s: %w", cur, err)
+			}
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("ancestor path %s is not a directory", cur)
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && int64(st.Uid) != int64(uid) {
+			break
+		}
+		if err := syncFn(cur); err != nil {
+			return err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return nil
+}
+
+func slotHasAllocatedData(path string, offset, slotLen int64) (bool, error) {
+	// #nosec G304 -- path is strictly <blobsDir>/<int64 node_id>.
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("open blob %s to inspect slot: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return false, fmt.Errorf("stat blob %s: %w", path, err)
+	}
+	if info.Size() <= offset {
+		return false, nil
+	}
+
+	fd := f.Fd()
+	if fd > math.MaxInt {
+		return false, fmt.Errorf("fd %d exceeds int range", fd)
+	}
+	dataPos, seekErr := unix.Seek(int(fd), offset, unix.SEEK_DATA)
+	if errors.Is(seekErr, unix.ENXIO) {
+		return false, nil
+	}
+	if seekErr != nil {
+		if errors.Is(seekErr, unix.EINVAL) || errors.Is(seekErr, unix.EOPNOTSUPP) {
+			return true, nil
+		}
+		return false, fmt.Errorf("seek data on %s at %d: %w", path, offset, seekErr)
+	}
+	return dataPos < offset+slotLen, nil
+}
+
+func copySparseFile(dst, src *os.File, srcSize int64) error {
+	if srcSize <= 0 {
+		return nil
+	}
+	srcFd := src.Fd()
+	if srcFd > math.MaxInt {
+		return fmt.Errorf("fd %d exceeds int range", srcFd)
+	}
+
+	buf := make([]byte, 256*1024)
+	for pos := int64(0); pos < srcSize; {
+		dataStart, err := unix.Seek(int(srcFd), pos, unix.SEEK_DATA)
+		if errors.Is(err, unix.ENXIO) {
+			break
+		}
+		if err != nil {
+			if _, sErr := src.Seek(0, io.SeekStart); sErr != nil {
+				return sErr
+			}
+			if _, dErr := dst.Seek(0, io.SeekStart); dErr != nil {
+				return dErr
+			}
+			if tErr := dst.Truncate(0); tErr != nil {
+				return tErr
+			}
+			_, cErr := io.CopyBuffer(dst, io.LimitReader(src, srcSize), buf)
+			return cErr
+		}
+		if dataStart >= srcSize {
+			break
+		}
+
+		holeStart, holeErr := unix.Seek(int(srcFd), dataStart, unix.SEEK_HOLE)
+		if holeErr != nil || holeStart > srcSize {
+			holeStart = srcSize
+		}
+		for cur := dataStart; cur < holeStart; {
+			toRead := min(int64(len(buf)), holeStart-cur)
+			n, rErr := src.ReadAt(buf[:toRead], cur)
+			if n > 0 {
+				if wErr := writeAtFull(dst, buf[:n], cur); wErr != nil {
+					return wErr
+				}
+				cur += int64(n)
+			}
+			if rErr != nil {
+				if errors.Is(rErr, io.EOF) && cur >= srcSize {
+					break
+				}
+				return rErr
+			}
+		}
+		pos = holeStart
+	}
+	return dst.Truncate(srcSize)
 }

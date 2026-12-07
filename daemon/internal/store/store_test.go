@@ -572,6 +572,220 @@ func TestINV_DATA_03_UpsertDirtyNodePreservesLocalState(t *testing.T) {
 	}
 }
 
+func TestINV_STORE_02_CloseWaitsForInFlightFlush(t *testing.T) {
+	t.Run("first_flush_commits_after_barrier", func(t *testing.T) {
+		ctx := context.Background()
+		st, dbPath := openTestStore(t)
+
+		node, err := st.UpsertNode(ctx, Node{
+			ParentID:    intPtr(RootNodeID),
+			DriveID:     strPtr("barrier-commit"),
+			DriveName:   "barrier1.bin",
+			Size:        100,
+			CanEdit:     true,
+			CanDownload: true,
+			CanTrash:    true,
+		})
+		if err != nil {
+			t.Fatalf("UpsertNode: %v", err)
+		}
+
+		const wantTS int64 = 424242
+		st.TouchAccess(node.NodeID, wantTS)
+
+		detached := make(chan struct{})
+		release := make(chan struct{})
+		st.flushBeforeWriteHook = func(context.Context) error {
+			close(detached)
+			<-release
+			return nil
+		}
+
+		flushErrCh := make(chan error, 1)
+		go func() {
+			flushErrCh <- st.FlushAccessTimes(ctx)
+		}()
+
+		<-detached
+		closeErrCh := make(chan error, 1)
+		go func() {
+			closeErrCh <- st.Close()
+		}()
+
+		select {
+		case err := <-closeErrCh:
+			t.Fatalf("Close returned prematurely while flush held gate: %v", err)
+		case <-time.After(25 * time.Millisecond):
+		}
+
+		close(release)
+		if err := <-flushErrCh; err != nil {
+			t.Fatalf("FlushAccessTimes: %v", err)
+		}
+		if err := <-closeErrCh; err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		reopened, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+		got, err := reopened.GetNode(ctx, node.NodeID)
+		if err != nil {
+			t.Fatalf("GetNode: %v", err)
+		}
+		if got.LastAccessed != wantTS {
+			t.Fatalf("LastAccessed = %d, want %d", got.LastAccessed, wantTS)
+		}
+	})
+
+	t.Run("failed_in_flight_flush_restores_for_close", func(t *testing.T) {
+		ctx := context.Background()
+		st, dbPath := openTestStore(t)
+
+		node, err := st.UpsertNode(ctx, Node{
+			ParentID:    intPtr(RootNodeID),
+			DriveID:     strPtr("barrier-fail-restore"),
+			DriveName:   "barrier2.bin",
+			Size:        100,
+			CanEdit:     true,
+			CanDownload: true,
+			CanTrash:    true,
+		})
+		if err != nil {
+			t.Fatalf("UpsertNode: %v", err)
+		}
+
+		const wantTS int64 = 737373
+		st.TouchAccess(node.NodeID, wantTS)
+
+		detached := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		simulatedErr := errors.New("simulated writer error")
+		st.flushBeforeWriteHook = func(context.Context) error {
+			triggered := false
+			once.Do(func() {
+				triggered = true
+				close(detached)
+				<-release
+			})
+			if triggered {
+				return simulatedErr
+			}
+			return nil
+		}
+
+		flushErrCh := make(chan error, 1)
+		go func() {
+			flushErrCh <- st.FlushAccessTimes(ctx)
+		}()
+
+		<-detached
+		closeErrCh := make(chan error, 1)
+		go func() {
+			closeErrCh <- st.Close()
+		}()
+
+		select {
+		case err := <-closeErrCh:
+			t.Fatalf("Close returned prematurely while failing flush held gate: %v", err)
+		case <-time.After(25 * time.Millisecond):
+		}
+
+		close(release)
+		if err := <-flushErrCh; !errors.Is(err, simulatedErr) {
+			t.Fatalf("FlushAccessTimes err = %v, want %v", err, simulatedErr)
+		}
+		if err := <-closeErrCh; err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		reopened, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+		got, err := reopened.GetNode(ctx, node.NodeID)
+		if err != nil {
+			t.Fatalf("GetNode: %v", err)
+		}
+		if got.LastAccessed != wantTS {
+			t.Fatalf("LastAccessed = %d, want %d", got.LastAccessed, wantTS)
+		}
+	})
+
+	t.Run("waiting_flush_honors_expired_context", func(t *testing.T) {
+		ctx := context.Background()
+		st, dbPath := openTestStore(t)
+
+		node, err := st.UpsertNode(ctx, Node{
+			ParentID:    intPtr(RootNodeID),
+			DriveID:     strPtr("barrier-ctx-timeout"),
+			DriveName:   "barrier3.bin",
+			Size:        100,
+			CanEdit:     true,
+			CanDownload: true,
+			CanTrash:    true,
+		})
+		if err != nil {
+			t.Fatalf("UpsertNode: %v", err)
+		}
+
+		st.TouchAccess(node.NodeID, 1001)
+		detached := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		st.flushBeforeWriteHook = func(context.Context) error {
+			once.Do(func() {
+				close(detached)
+				<-release
+			})
+			return nil
+		}
+
+		flush1ErrCh := make(chan error, 1)
+		go func() {
+			flush1ErrCh <- st.FlushAccessTimes(ctx)
+		}()
+		<-detached
+
+		// Queue a newer access timestamp while flush 1 holds flushGate.
+		const newerTS int64 = 9009
+		st.TouchAccess(node.NodeID, newerTS)
+
+		waitCtx, cancel := context.WithTimeout(ctx, 15*time.Millisecond)
+		defer cancel()
+		if err := st.FlushAccessTimes(waitCtx); !errors.Is(err, context.DeadlineExceeded) {
+			close(release)
+			t.Fatalf("waiting FlushAccessTimes err = %v, want context.DeadlineExceeded", err)
+		}
+
+		// Releasing flush 1 and closing must flush untouched newerTS.
+		close(release)
+		if err := <-flush1ErrCh; err != nil {
+			t.Fatalf("flush 1: %v", err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		reopened, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+		got, err := reopened.GetNode(ctx, node.NodeID)
+		if err != nil {
+			t.Fatalf("GetNode: %v", err)
+		}
+		if got.LastAccessed != newerTS {
+			t.Fatalf("LastAccessed = %d, want %d (expired waiting flush must not drain pending)", got.LastAccessed, newerTS)
+		}
+	})
+}
+
 func TestINV_STORE_02_ConcurrentFlushAccessAndClose(t *testing.T) {
 	ctx := context.Background()
 	st, dbPath := openTestStore(t)
