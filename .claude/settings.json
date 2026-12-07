@@ -1,0 +1,34 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(~/.local/state/omagdrive/**)",
+      "Edit(~/.local/state/omagdrive/**)",
+      "Write(~/.local/state/omagdrive/**)",
+      "Read(~/GoogleDrive/**)",
+      "Edit(~/GoogleDrive/**)",
+      "Write(~/GoogleDrive/**)"
+    ]
+  },
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "filesystem": {
+      "denyRead": [
+        "~/.local/state/omagdrive",
+        "~/GoogleDrive"
+      ],
+      "denyWrite": [
+        "~/.local/state/omagdrive",
+        "~/GoogleDrive"
+      ]
+    },
+    "network": {
+      "allowedDomains": [
+        "proxy.golang.org",
+        "sum.golang.org",
+        "github.com",
+        "api.github.com"
+      ]
+    }
+  }
+}

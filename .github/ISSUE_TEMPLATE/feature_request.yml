@@ -1,0 +1,25 @@
+name: Feature request
+description: Propose a new capability, CLI command, Folio action, or workflow improvement.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to accomplish in Omarchy, Folio, or the shell?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the observable behavior across FUSE, CLI, Folio, or GUI, plus any offline or error edge cases.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Non-goals and alternatives considered
+      description: Any workarounds, alternative designs, or explicit boundaries.
+    validations:
+      required: false

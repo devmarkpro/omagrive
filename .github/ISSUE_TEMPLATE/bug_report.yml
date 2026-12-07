@@ -1,0 +1,44 @@
+name: Bug report
+description: Report unexpected FUSE, sync, pinning, CLI, Folio, or GUI behavior.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug.
+        Never paste OAuth client secrets, `credentials.json`, or `token.json` into a GitHub issue.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected component
+      options:
+        - omagdrive-daemon (FUSE3 / SQLite / Drive sync / OAuth)
+        - omagdrive-ctl (CLI / Folio backend / open-doc / unmount-stale)
+        - omagdrive (Qt Quick GUI)
+        - folio-plugin (Folio sidebar / actions / details)
+        - Packaging / systemd / install
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the actual behavior and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Exact commands, editor/Folio actions, or file operations (with any personal file paths or secrets redacted).
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment and diagnostics
+      description: Output of `uname -r`, `fusermount3 --version`, `omagdrive-ctl status --json` (redacted), and relevant `journalctl --user -u omagdrive-daemon.service -n 50` lines.
+      render: shell
+    validations:
+      required: true

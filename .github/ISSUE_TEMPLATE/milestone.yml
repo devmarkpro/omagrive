@@ -1,0 +1,36 @@
+name: Milestone
+description: Track a sizeable delivery milestone with OpenSpec tasks and an exit checklist.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Milestone goal
+      description: What observable capability works end to end when this milestone closes?
+    validations:
+      required: true
+  - type: textarea
+    id: specs
+    attributes:
+      label: Specs and tasks
+      description: Link the OpenSpec change, spec files, and tasks.md sections covered by this milestone.
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope and deliverables
+      description: Checklist of concrete deliverables and test tiers (`unit`, `fuse`, `gui`, `drive`, `visual`).
+    validations:
+      required: true
+  - type: textarea
+    id: exit
+    attributes:
+      label: Exit checklist
+      value: |
+        - [ ] Covered `tasks.md` items checked off and reconciled with `design.md` / specs
+        - [ ] `openspec-verify-change` run scoped to this milestone
+        - [ ] Required test tiers passed (note manual `drive` smoke or `visual` results if applicable)
+        - [ ] 10-minute process retro written in `.agents/retros/M<N>.md`
+    validations:
+      required: true
