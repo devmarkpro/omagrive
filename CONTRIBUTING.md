@@ -88,7 +88,7 @@ At the end of each milestone (`M0` through `M5`), spend 10 minutes writing `.age
 
 1. What escaped the local checks and reviewers to CodeRabbit or human review?
 2. Which invariant in `docs/invariants.md` can move up the enforcement ladder (prose -> checklist -> automated guard)?
-3. Which rule in `AGENTS.md` or a skill was ignored, wrong, or unused across two milestones and should be deleted or trimmed?
+3. Which non-mandatory rule in `AGENTS.md` or a skill was ignored, wrong, or unused across two milestones and should be trimmed or deleted (without removing mandatory invariants in `docs/invariants.md` or security guardrails)?
 4. Which piece of ceremony is not paying for itself and should be dropped?
 
 Land process updates under `chore(process):` commits so `git log --grep='(process)'` stays a clear changelog of how the workflow evolved.

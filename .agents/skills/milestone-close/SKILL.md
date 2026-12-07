@@ -27,7 +27,7 @@ Create `.agents/retros/M<N>.md` answering four fixed questions concisely:
 
 1. **Escapes:** What bug, spec gap, or edge case got past local checks and `pr-reviewer` / `security-reviewer` and was caught by CodeRabbit or Mark?
 2. **Invariant promotions:** Which invariant in `docs/invariants.md` should move up the ladder (`prose` -> `checklist` -> automated `guard`) next?
-3. **Prune stale rules:** Which instruction in `AGENTS.md`, `docs/invariants.md`, review playbooks, or skills was ignored, wrong, or never triggered across two milestones? Delete or trim it.
+3. **Prune stale rules:** Which non-mandatory instruction in `AGENTS.md`, review playbooks, or skills was ignored, wrong, or never triggered across two milestones? Never remove mandatory invariants (`docs/invariants.md`) or security guardrails due to inactivity; only trim redundant prose when the underlying requirement stays intact.
 4. **Drop low-value ceremony:** Which check, template field, or step added friction without catching real issues?
 
 Every answer that recommends a change must produce a concrete diff (either in this PR or a dedicated `chore(process):` commit/PR), not just a note.

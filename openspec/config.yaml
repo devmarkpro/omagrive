@@ -49,7 +49,7 @@ operations:
       - Never silently narrow, defer, or drop specified behavior; update
         `design.md` or specs in the same PR when real-world findings or scope
         changes require an adjustment.
-      - Tick off completed items in `tasks.md` in each milestone PR (`Part of #N`, final PR `Closes #N`).
+      - "Tick off completed items in `tasks.md` in each milestone PR (`Part of #N`, final PR `Closes #N`)."
       - Run applicable local test tiers, `pr-reviewer`, conditional
         `security-reviewer`, and local `coderabbit` CLI review before opening or
         updating a PR.

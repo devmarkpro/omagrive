@@ -10,9 +10,12 @@
     ]
   },
   "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
     "filesystem": {
       "denyRead": [
-        "~/.local/state/omagdrive"
+        "~/.local/state/omagdrive",
+        "~/GoogleDrive"
       ],
       "denyWrite": [
         "~/.local/state/omagdrive",
@@ -23,7 +26,8 @@
       "allowedDomains": [
         "proxy.golang.org",
         "sum.golang.org",
-        "github.com"
+        "github.com",
+        "api.github.com"
       ]
     }
   }

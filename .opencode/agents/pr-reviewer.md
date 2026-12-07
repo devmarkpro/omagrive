@@ -12,8 +12,20 @@ permissions:
   - action: webfetch
     resource: "*"
     effect: deny
+  - action: external_directory
+    resource: "*"
+    effect: deny
+  - action: read
+    resource: "~/.local/state/omagdrive"
+    effect: deny
   - action: read
     resource: "~/.local/state/omagdrive/*"
+    effect: deny
+  - action: read
+    resource: "~/GoogleDrive"
+    effect: deny
+  - action: read
+    resource: "~/GoogleDrive/*"
     effect: deny
   - action: shell
     resource: "*"
