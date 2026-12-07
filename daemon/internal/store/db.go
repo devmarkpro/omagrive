@@ -1,0 +1,703 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	_ "modernc.org/sqlite" // Register pure-Go SQLite driver for INV-STORE-02.
+)
+
+const (
+	// SchemaVersion is the PRAGMA user_version managed by Store migrations.
+	SchemaVersion = 1
+	// RootNodeID is the reserved FUSE inode / SQLite node_id for My Drive root.
+	RootNodeID int64 = 1
+)
+
+// ErrNotFound is returned when a requested node or sync_state row does not exist.
+var ErrNotFound = errors.New("store: not found")
+
+// Node represents a row in the SQLite nodes table.
+type Node struct {
+	NodeID           int64
+	ParentID         *int64
+	DriveID          *string
+	DriveName        string
+	LocalName        string
+	MimeType         string
+	Size             int64
+	MTime            int64 // Unix nanoseconds
+	CanEdit          bool
+	CanDownload      bool
+	CanTrash         bool
+	BaseRevisionID   string
+	BaseMD5          string
+	RemoteRevisionID string
+	RemoteMD5        string
+	RemoteChanged    bool
+	IsDir            bool
+	IsWorkspaceStub  bool
+	WebViewLink      string
+	DirectPin        bool
+	Dirty            bool
+	Generation       int64
+	Trashed          bool
+	LastAccessed     int64 // Unix nanoseconds
+}
+
+// SyncState represents the singleton sync_state table row (id = 1).
+type SyncState struct {
+	RootDriveID    string
+	StartPageToken string
+	Paused         bool
+	AuthError      bool
+	LowDisk        bool
+	StateGen       int64
+}
+
+// Store owns the single-writer SQLite WAL connection and concurrent reader pool
+// (INV-STORE-02), plus coalesced access-time batching.
+type Store struct {
+	writer *sql.DB
+	reader *sql.DB
+
+	accessMu      sync.Mutex
+	pendingAccess map[int64]int64
+
+	closeOnce sync.Once
+	closeErr  error
+}
+
+// Open initializes or opens the SQLite WAL database at dbPath using DSN PRAGMAs
+// so every pooled connection inherits busy_timeout(5000), WAL, synchronous(NORMAL),
+// foreign_keys(1), and query_only(1) on the reader pool (INV-STORE-02).
+func Open(dbPath string) (*Store, error) {
+	trimmed := strings.TrimSpace(dbPath)
+	if trimmed == "" || trimmed == ":memory:" || strings.HasPrefix(trimmed, "file::memory:") {
+		return nil, errors.New("store.Open requires a filesystem path")
+	}
+
+	absPath, err := filepath.Abs(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("resolve db path: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(absPath), 0o700); err != nil {
+		return nil, fmt.Errorf("create db parent dir: %w", err)
+	}
+
+	writerDSN, readerDSN := buildDSNs(absPath)
+
+	// INV-STORE-02: Store.Open is the sole caller of sql.Open for SQLite.
+	writer, err := sql.Open("sqlite", writerDSN)
+	if err != nil {
+		return nil, fmt.Errorf("open writer sqlite: %w", err)
+	}
+	writer.SetMaxOpenConns(1)
+	writer.SetMaxIdleConns(1)
+	writer.SetConnMaxLifetime(0)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := writer.PingContext(ctx); err != nil {
+		_ = writer.Close()
+		return nil, fmt.Errorf("ping writer sqlite: %w", err)
+	}
+	if err := migrate(ctx, writer); err != nil {
+		_ = writer.Close()
+		return nil, fmt.Errorf("migrate sqlite schema: %w", err)
+	}
+
+	reader, err := sql.Open("sqlite", readerDSN)
+	if err != nil {
+		_ = writer.Close()
+		return nil, fmt.Errorf("open reader sqlite: %w", err)
+	}
+	readerPoolSize := max(4, runtime.NumCPU())
+	reader.SetMaxOpenConns(readerPoolSize)
+	reader.SetMaxIdleConns(readerPoolSize)
+	reader.SetConnMaxLifetime(0)
+
+	if err := reader.PingContext(ctx); err != nil {
+		_ = reader.Close()
+		_ = writer.Close()
+		return nil, fmt.Errorf("ping reader sqlite: %w", err)
+	}
+
+	return &Store{
+		writer:        writer,
+		reader:        reader,
+		pendingAccess: make(map[int64]int64),
+	}, nil
+}
+
+func buildDSNs(absPath string) (writerDSN, readerDSN string) {
+	baseQuery := "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)"
+	u := url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(absPath),
+		RawQuery: baseQuery,
+	}
+	writerDSN = u.String()
+	u.RawQuery = baseQuery + "&_pragma=query_only(1)"
+	readerDSN = u.String()
+	return writerDSN, readerDSN
+}
+
+func migrate(ctx context.Context, writer *sql.DB) error {
+	var userVersion int
+	if err := writer.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&userVersion); err != nil {
+		return fmt.Errorf("read user_version: %w", err)
+	}
+	if userVersion > SchemaVersion {
+		return fmt.Errorf("database schema version %d is newer than supported %d", userVersion, SchemaVersion)
+	}
+	if userVersion == SchemaVersion {
+		var rootID int64
+		if err := writer.QueryRowContext(ctx, `SELECT node_id FROM nodes WHERE node_id = ?`, RootNodeID).Scan(&rootID); err != nil {
+			return fmt.Errorf("verify root node: %w", err)
+		}
+		return nil
+	}
+
+	tx, err := writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin migration tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmts := []string{
+		`CREATE TABLE nodes (
+			node_id INTEGER PRIMARY KEY AUTOINCREMENT,
+			parent_id INTEGER REFERENCES nodes(node_id),
+			drive_id TEXT UNIQUE,
+			drive_name TEXT NOT NULL,
+			local_name TEXT NOT NULL,
+			mime_type TEXT NOT NULL DEFAULT '',
+			size INTEGER NOT NULL DEFAULT 0,
+			mtime INTEGER NOT NULL DEFAULT 0,
+			can_edit INTEGER NOT NULL DEFAULT 1,
+			can_download INTEGER NOT NULL DEFAULT 1,
+			can_trash INTEGER NOT NULL DEFAULT 1,
+			base_revision_id TEXT NOT NULL DEFAULT '',
+			base_md5 TEXT NOT NULL DEFAULT '',
+			remote_revision_id TEXT NOT NULL DEFAULT '',
+			remote_md5 TEXT NOT NULL DEFAULT '',
+			remote_changed INTEGER NOT NULL DEFAULT 0,
+			is_dir INTEGER NOT NULL DEFAULT 0,
+			is_workspace_stub INTEGER NOT NULL DEFAULT 0,
+			web_view_link TEXT NOT NULL DEFAULT '',
+			direct_pin INTEGER NOT NULL DEFAULT 0,
+			dirty INTEGER NOT NULL DEFAULT 0,
+			generation INTEGER NOT NULL DEFAULT 1,
+			trashed INTEGER NOT NULL DEFAULT 0,
+			last_accessed INTEGER NOT NULL DEFAULT 0,
+			CHECK ((node_id = 1 AND parent_id IS NULL) OR (node_id > 1 AND parent_id IS NOT NULL))
+		)`,
+		`INSERT INTO nodes (
+			node_id, parent_id, drive_id, drive_name, local_name, mime_type,
+			can_edit, can_download, can_trash, is_dir, generation
+		) VALUES (1, NULL, NULL, '', '', 'application/vnd.google-apps.folder', 1, 1, 0, 1, 1)`,
+		`CREATE UNIQUE INDEX idx_nodes_parent_local_name_active
+			ON nodes(parent_id, local_name)
+			WHERE trashed = 0 AND parent_id IS NOT NULL`,
+		`CREATE INDEX idx_nodes_last_accessed ON nodes(last_accessed)`,
+		`CREATE INDEX idx_nodes_parent_id ON nodes(parent_id)`,
+		`CREATE INDEX idx_nodes_direct_pin ON nodes(direct_pin) WHERE direct_pin = 1`,
+		`CREATE TABLE chunks (
+			node_id INTEGER NOT NULL REFERENCES nodes(node_id) ON DELETE CASCADE,
+			chunk_index INTEGER NOT NULL,
+			last_accessed INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (node_id, chunk_index)
+		)`,
+		`CREATE INDEX idx_chunks_last_accessed ON chunks(last_accessed)`,
+		`CREATE TABLE upload_queue (
+			op_id INTEGER PRIMARY KEY AUTOINCREMENT,
+			op_type TEXT NOT NULL CHECK (op_type IN ('create', 'update', 'rename', 'move', 'trash', 'utimens')),
+			node_id INTEGER REFERENCES nodes(node_id) ON DELETE SET NULL,
+			target_drive_id TEXT,
+			resumable_uri TEXT NOT NULL DEFAULT '',
+			op_generation INTEGER NOT NULL DEFAULT 0,
+			payload_json TEXT NOT NULL DEFAULT '{}',
+			created_at INTEGER NOT NULL,
+			retry_after INTEGER NOT NULL DEFAULT 0,
+			attempts INTEGER NOT NULL DEFAULT 0,
+			last_error TEXT NOT NULL DEFAULT ''
+		)`,
+		`CREATE INDEX idx_upload_queue_node_id ON upload_queue(node_id)`,
+		`CREATE TABLE sync_state (
+			id INTEGER PRIMARY KEY CHECK (id = 1),
+			root_drive_id TEXT NOT NULL DEFAULT '',
+			start_page_token TEXT NOT NULL DEFAULT '',
+			paused INTEGER NOT NULL DEFAULT 0,
+			auth_error INTEGER NOT NULL DEFAULT 0,
+			low_disk INTEGER NOT NULL DEFAULT 0,
+			state_gen INTEGER NOT NULL DEFAULT 1
+		)`,
+		`INSERT INTO sync_state (id) VALUES (1)`,
+		fmt.Sprintf(`PRAGMA user_version = %d`, SchemaVersion),
+	}
+
+	for _, stmt := range stmts {
+		if _, execErr := tx.ExecContext(ctx, stmt); execErr != nil {
+			return fmt.Errorf("exec migration statement: %w", execErr)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit migration: %w", err)
+	}
+	return nil
+}
+
+// Writer returns the single-connection read/write SQLite pool.
+func (s *Store) Writer() *sql.DB {
+	return s.writer
+}
+
+// Reader returns the concurrent query_only=1 SQLite reader pool.
+func (s *Store) Reader() *sql.DB {
+	return s.reader
+}
+
+// Close flushes pending coalesced access times and closes both reader and writer pools.
+func (s *Store) Close() error {
+	s.closeOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		flushErr := s.FlushAccessTimes(ctx)
+		readerErr := s.reader.Close()
+		writerErr := s.writer.Close()
+		s.closeErr = errors.Join(flushErr, readerErr, writerErr)
+	})
+	return s.closeErr
+}
+
+const nodeSelectColumns = `
+	node_id, parent_id, drive_id, drive_name, local_name, mime_type,
+	size, mtime, can_edit, can_download, can_trash,
+	base_revision_id, base_md5, remote_revision_id, remote_md5, remote_changed,
+	is_dir, is_workspace_stub, web_view_link, direct_pin, dirty,
+	generation, trashed, last_accessed`
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanNode(row rowScanner) (Node, error) {
+	var (
+		n             Node
+		parentID      sql.NullInt64
+		driveID       sql.NullString
+		canEdit       int
+		canDownload   int
+		canTrash      int
+		remoteChanged int
+		isDir         int
+		isStub        int
+		directPin     int
+		dirty         int
+		trashed       int
+	)
+	err := row.Scan(
+		&n.NodeID, &parentID, &driveID, &n.DriveName, &n.LocalName, &n.MimeType,
+		&n.Size, &n.MTime, &canEdit, &canDownload, &canTrash,
+		&n.BaseRevisionID, &n.BaseMD5, &n.RemoteRevisionID, &n.RemoteMD5, &remoteChanged,
+		&isDir, &isStub, &n.WebViewLink, &directPin, &dirty,
+		&n.Generation, &trashed, &n.LastAccessed,
+	)
+	if err != nil {
+		return Node{}, err
+	}
+	if parentID.Valid {
+		v := parentID.Int64
+		n.ParentID = &v
+	}
+	if driveID.Valid {
+		v := driveID.String
+		n.DriveID = &v
+	}
+	n.CanEdit = canEdit != 0
+	n.CanDownload = canDownload != 0
+	n.CanTrash = canTrash != 0
+	n.RemoteChanged = remoteChanged != 0
+	n.IsDir = isDir != 0
+	n.IsWorkspaceStub = isStub != 0
+	n.DirectPin = directPin != 0
+	n.Dirty = dirty != 0
+	n.Trashed = trashed != 0
+	return n, nil
+}
+
+type queryRunner interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func getNodeWith(ctx context.Context, q queryRunner, nodeID int64) (Node, error) {
+	n, err := scanNode(q.QueryRowContext(ctx, `SELECT `+nodeSelectColumns+` FROM nodes WHERE node_id = ?`, nodeID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Node{}, fmt.Errorf("%w: node_id %d: %w", ErrNotFound, nodeID, sql.ErrNoRows)
+		}
+		return Node{}, err
+	}
+	return n, nil
+}
+
+// GetNode fetches a node by SQLite node_id.
+func (s *Store) GetNode(ctx context.Context, nodeID int64) (Node, error) {
+	return getNodeWith(ctx, s.reader, nodeID)
+}
+
+// GetByDriveID fetches a node by Google Drive file ID.
+func (s *Store) GetByDriveID(ctx context.Context, driveID string) (Node, error) {
+	if driveID == "" {
+		return Node{}, fmt.Errorf("%w: empty drive_id", ErrNotFound)
+	}
+	n, err := scanNode(s.reader.QueryRowContext(ctx, `SELECT `+nodeSelectColumns+` FROM nodes WHERE drive_id = ?`, driveID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Node{}, fmt.Errorf("%w: drive_id %q: %w", ErrNotFound, driveID, sql.ErrNoRows)
+		}
+		return Node{}, err
+	}
+	return n, nil
+}
+
+// LookupChild resolves an active (non-trashed) child of parentID by exact local_name.
+func (s *Store) LookupChild(ctx context.Context, parentID int64, localName string) (Node, error) {
+	n, err := scanNode(s.reader.QueryRowContext(
+		ctx,
+		`SELECT `+nodeSelectColumns+` FROM nodes WHERE parent_id = ? AND local_name = ? AND trashed = 0`,
+		parentID, localName,
+	))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Node{}, fmt.Errorf("%w: child %q under %d: %w", ErrNotFound, localName, parentID, sql.ErrNoRows)
+		}
+		return Node{}, err
+	}
+	return n, nil
+}
+
+// ListChildren returns all active (non-trashed) children of parentID ordered deterministically.
+func (s *Store) ListChildren(ctx context.Context, parentID int64) ([]Node, error) {
+	rows, err := s.reader.QueryContext(
+		ctx,
+		`SELECT `+nodeSelectColumns+` FROM nodes WHERE parent_id = ? AND trashed = 0 ORDER BY local_name ASC, node_id ASC`,
+		parentID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list children of %d: %w", parentID, err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []Node
+	for rows.Next() {
+		n, scanErr := scanNode(rows)
+		if scanErr != nil {
+			return nil, fmt.Errorf("scan child of %d: %w", parentID, scanErr)
+		}
+		out = append(out, n)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate children of %d: %w", parentID, err)
+	}
+	return out, nil
+}
+
+// InsertLocalNode inserts a node preserving its exact LocalName (used for local
+// FUSE creates where user-chosen filenames must not be auto-renamed).
+func (s *Store) InsertLocalNode(ctx context.Context, n Node) (Node, error) {
+	if n.ParentID == nil || *n.ParentID < RootNodeID {
+		return Node{}, errors.New("InsertLocalNode requires parent_id >= 1")
+	}
+	if !IsValidPOSIXName(n.LocalName) {
+		return Node{}, fmt.Errorf("invalid POSIX local_name %q", n.LocalName)
+	}
+	if n.DriveName == "" {
+		n.DriveName = n.LocalName
+	}
+	if n.Generation <= 0 {
+		n.Generation = 1
+	}
+
+	var driveID any
+	if n.DriveID != nil && *n.DriveID != "" {
+		driveID = *n.DriveID
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return Node{}, fmt.Errorf("begin insert local node tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(
+		ctx,
+		`INSERT INTO nodes (
+			parent_id, drive_id, drive_name, local_name, mime_type,
+			size, mtime, can_edit, can_download, can_trash,
+			base_revision_id, base_md5, remote_revision_id, remote_md5, remote_changed,
+			is_dir, is_workspace_stub, web_view_link, direct_pin, dirty,
+			generation, trashed, last_accessed
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		*n.ParentID, driveID, n.DriveName, n.LocalName, n.MimeType,
+		n.Size, n.MTime, boolToInt(n.CanEdit), boolToInt(n.CanDownload), boolToInt(n.CanTrash),
+		n.BaseRevisionID, n.BaseMD5, n.RemoteRevisionID, n.RemoteMD5, boolToInt(n.RemoteChanged),
+		boolToInt(n.IsDir), boolToInt(n.IsWorkspaceStub), n.WebViewLink, boolToInt(n.DirectPin), boolToInt(n.Dirty),
+		n.Generation, boolToInt(n.Trashed), n.LastAccessed,
+	)
+	if err != nil {
+		return Node{}, fmt.Errorf("insert local node: %w", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return Node{}, fmt.Errorf("last insert id: %w", err)
+	}
+	inserted, err := getNodeWith(ctx, tx, id)
+	if err != nil {
+		return Node{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Node{}, fmt.Errorf("commit local node: %w", err)
+	}
+	return inserted, nil
+}
+
+// UpsertNode inserts or updates a Drive-backed node using persistent duplicate
+// local_name allocation so existing active siblings never swap local paths.
+// On update, local-only state (direct_pin, dirty, generation, last_accessed) is preserved.
+func (s *Store) UpsertNode(ctx context.Context, n Node) (Node, error) {
+	if n.DriveID == nil || *n.DriveID == "" {
+		return Node{}, errors.New("UpsertNode requires non-empty DriveID")
+	}
+	if n.ParentID == nil || *n.ParentID < RootNodeID {
+		return Node{}, errors.New("UpsertNode requires parent_id >= 1")
+	}
+
+	desiredBase := n.LocalName
+	if desiredBase == "" {
+		desiredBase = EscapePOSIXName(n.DriveName, workspaceStubExtension(n))
+	} else if !IsValidPOSIXName(desiredBase) {
+		desiredBase = EscapePOSIXName(desiredBase, "")
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return Node{}, fmt.Errorf("begin upsert tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	existing, err := scanNode(tx.QueryRowContext(ctx, `SELECT `+nodeSelectColumns+` FROM nodes WHERE drive_id = ?`, *n.DriveID))
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return Node{}, fmt.Errorf("lookup drive_id %q: %w", *n.DriveID, err)
+	}
+
+	if errors.Is(err, sql.ErrNoRows) {
+		localName, allocErr := AllocateUniqueLocalNameTx(ctx, tx, *n.ParentID, desiredBase, 0)
+		if allocErr != nil {
+			return Node{}, allocErr
+		}
+		gen := n.Generation
+		if gen <= 0 {
+			gen = 1
+		}
+		res, insErr := tx.ExecContext(
+			ctx,
+			`INSERT INTO nodes (
+				parent_id, drive_id, drive_name, local_name, mime_type,
+				size, mtime, can_edit, can_download, can_trash,
+				base_revision_id, base_md5, remote_revision_id, remote_md5, remote_changed,
+				is_dir, is_workspace_stub, web_view_link, direct_pin, dirty,
+				generation, trashed, last_accessed
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			*n.ParentID, *n.DriveID, n.DriveName, localName, n.MimeType,
+			n.Size, n.MTime, boolToInt(n.CanEdit), boolToInt(n.CanDownload), boolToInt(n.CanTrash),
+			n.BaseRevisionID, n.BaseMD5, n.RemoteRevisionID, n.RemoteMD5, boolToInt(n.RemoteChanged),
+			boolToInt(n.IsDir), boolToInt(n.IsWorkspaceStub), n.WebViewLink, boolToInt(n.DirectPin), boolToInt(n.Dirty),
+			gen, boolToInt(n.Trashed), n.LastAccessed,
+		)
+		if insErr != nil {
+			return Node{}, fmt.Errorf("insert drive node %q: %w", *n.DriveID, insErr)
+		}
+		id, idErr := res.LastInsertId()
+		if idErr != nil {
+			return Node{}, fmt.Errorf("last insert id: %w", idErr)
+		}
+		out, getErr := getNodeWith(ctx, tx, id)
+		if getErr != nil {
+			return Node{}, getErr
+		}
+		if commitErr := tx.Commit(); commitErr != nil {
+			return Node{}, fmt.Errorf("commit upsert insert: %w", commitErr)
+		}
+		return out, nil
+	}
+
+	sameParent := existing.ParentID != nil && *existing.ParentID == *n.ParentID
+	sameSource := existing.DriveName == n.DriveName &&
+		existing.IsWorkspaceStub == n.IsWorkspaceStub &&
+		existing.MimeType == n.MimeType
+	explicitRename := n.LocalName != "" && n.LocalName != existing.LocalName
+	reactivated := existing.Trashed && !n.Trashed
+
+	localName := existing.LocalName
+	if !n.Trashed && (!sameParent || !sameSource || explicitRename || reactivated) {
+		allocBase := desiredBase
+		if !explicitRename {
+			allocBase = EscapePOSIXName(n.DriveName, workspaceStubExtension(n))
+		}
+		var allocErr error
+		localName, allocErr = AllocateUniqueLocalNameTx(ctx, tx, *n.ParentID, allocBase, existing.NodeID)
+		if allocErr != nil {
+			return Node{}, allocErr
+		}
+	}
+
+	baseRev := existing.BaseRevisionID
+	if n.BaseRevisionID != "" {
+		baseRev = n.BaseRevisionID
+	}
+	baseMD5 := existing.BaseMD5
+	if n.BaseMD5 != "" {
+		baseMD5 = n.BaseMD5
+	}
+
+	_, updErr := tx.ExecContext(
+		ctx,
+		`UPDATE nodes SET
+			parent_id = ?, drive_name = ?, local_name = ?, mime_type = ?,
+			size = ?, mtime = ?, can_edit = ?, can_download = ?, can_trash = ?,
+			base_revision_id = ?, base_md5 = ?, remote_revision_id = ?, remote_md5 = ?,
+			remote_changed = ?, is_dir = ?, is_workspace_stub = ?, web_view_link = ?,
+			trashed = ?
+		WHERE node_id = ?`,
+		*n.ParentID, n.DriveName, localName, n.MimeType,
+		n.Size, n.MTime, boolToInt(n.CanEdit), boolToInt(n.CanDownload), boolToInt(n.CanTrash),
+		baseRev, baseMD5, n.RemoteRevisionID, n.RemoteMD5,
+		boolToInt(n.RemoteChanged), boolToInt(n.IsDir), boolToInt(n.IsWorkspaceStub), n.WebViewLink,
+		boolToInt(n.Trashed), existing.NodeID,
+	)
+	if updErr != nil {
+		return Node{}, fmt.Errorf("update drive node %q: %w", *n.DriveID, updErr)
+	}
+
+	out, getErr := getNodeWith(ctx, tx, existing.NodeID)
+	if getErr != nil {
+		return Node{}, getErr
+	}
+	if commitErr := tx.Commit(); commitErr != nil {
+		return Node{}, fmt.Errorf("commit upsert update: %w", commitErr)
+	}
+	return out, nil
+}
+
+// GetSyncState returns the singleton sync_state row.
+func (s *Store) GetSyncState(ctx context.Context) (SyncState, error) {
+	return scanSyncState(ctx, s.reader)
+}
+
+// UpdateSyncState updates the singleton sync_state row in a write transaction
+// and monotonically increments state_gen.
+func (s *Store) UpdateSyncState(ctx context.Context, fn func(*SyncState) error) (SyncState, error) {
+	if fn == nil {
+		return SyncState{}, errors.New("UpdateSyncState callback must not be nil")
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return SyncState{}, fmt.Errorf("begin sync_state tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	st, err := scanSyncState(ctx, tx)
+	if err != nil {
+		return SyncState{}, err
+	}
+	if err := fn(&st); err != nil {
+		return SyncState{}, err
+	}
+	st.StateGen++
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE sync_state SET
+			root_drive_id = ?,
+			start_page_token = ?,
+			paused = ?,
+			auth_error = ?,
+			low_disk = ?,
+			state_gen = ?
+		WHERE id = 1`,
+		st.RootDriveID,
+		st.StartPageToken,
+		boolToInt(st.Paused),
+		boolToInt(st.AuthError),
+		boolToInt(st.LowDisk),
+		st.StateGen,
+	); err != nil {
+		return SyncState{}, fmt.Errorf("update sync_state: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return SyncState{}, fmt.Errorf("commit sync_state: %w", err)
+	}
+	return st, nil
+}
+
+func scanSyncState(ctx context.Context, q queryRunner) (SyncState, error) {
+	var (
+		st        SyncState
+		paused    int
+		authError int
+		lowDisk   int
+	)
+	err := q.QueryRowContext(
+		ctx,
+		`SELECT root_drive_id, start_page_token, paused, auth_error, low_disk, state_gen FROM sync_state WHERE id = 1`,
+	).Scan(&st.RootDriveID, &st.StartPageToken, &paused, &authError, &lowDisk, &st.StateGen)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return SyncState{}, fmt.Errorf("%w: sync_state missing: %w", ErrNotFound, sql.ErrNoRows)
+		}
+		return SyncState{}, fmt.Errorf("query sync_state: %w", err)
+	}
+	st.Paused = paused != 0
+	st.AuthError = authError != 0
+	st.LowDisk = lowDisk != 0
+	return st, nil
+}
+
+func workspaceStubExtension(n Node) string {
+	if !n.IsWorkspaceStub {
+		return ""
+	}
+	switch n.MimeType {
+	case "application/vnd.google-apps.document":
+		return ".gdoc"
+	case "application/vnd.google-apps.spreadsheet":
+		return ".gsheet"
+	case "application/vnd.google-apps.presentation":
+		return ".gslides"
+	default:
+		return ".glink"
+	}
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

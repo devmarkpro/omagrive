@@ -1,0 +1,482 @@
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func testPaths(t *testing.T) Paths {
+	t.Helper()
+	base := t.TempDir()
+	return Paths{
+		ConfigDir:  filepath.Join(base, "config"),
+		StateDir:   filepath.Join(base, "state"),
+		DataDir:    filepath.Join(base, "data"),
+		RuntimeDir: filepath.Join(base, "runtime"),
+		MountDir:   filepath.Join(base, "mount"),
+	}
+}
+
+func TestINV_SEC_01_AtomicSecretPermissionsAndSeparation(t *testing.T) {
+	// Test under permissive umask 0000 to verify 0600/0700 modes never rely on process umask.
+	oldMask := syscall.Umask(0)
+	defer syscall.Umask(oldMask)
+
+	paths := testPaths(t)
+	mgr := NewManager(paths)
+
+	cfg := DefaultConfig()
+	cfg.AccountID = "100200300"
+	cfg.AccountEmail = "user@example.com"
+	if err := mgr.SaveConfig(cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	creds := Credentials{
+		ClientID:     "synthetic-client-id.apps.googleusercontent.com",
+		ClientSecret: "synthetic-client-secret-value",
+	}
+	if err := mgr.SaveCredentials(creds); err != nil {
+		t.Fatalf("SaveCredentials: %v", err)
+	}
+
+	tok := Token{
+		AccessToken:  "ya29.synthetic-access-token",
+		TokenType:    "Bearer",
+		RefreshToken: "1//synthetic-refresh-token",
+		Expiry:       time.Date(2026, 12, 7, 15, 0, 0, 0, time.UTC),
+		AccountID:    "100200300",
+		AccountEmail: "user@example.com",
+	}
+	if err := mgr.SaveToken(tok); err != nil {
+		t.Fatalf("SaveToken: %v", err)
+	}
+
+	stateInfo, err := os.Lstat(paths.StateDir)
+	if err != nil {
+		t.Fatalf("Lstat StateDir: %v", err)
+	}
+	if got := stateInfo.Mode().Perm(); got != 0o700 {
+		t.Fatalf("StateDir mode = %04o, want 0700", got)
+	}
+
+	for _, secretFile := range []string{paths.CredentialsFilePath(), paths.TokenFilePath()} {
+		info, statErr := os.Lstat(secretFile)
+		if statErr != nil {
+			t.Fatalf("Lstat %s: %v", secretFile, statErr)
+		}
+		if got := info.Mode().Perm(); got != 0o600 {
+			t.Fatalf("%s mode = %04o, want 0600", secretFile, got)
+		}
+	}
+
+	// Ensure no leftover temp files exist in ConfigDir or StateDir.
+	for _, dir := range []string{paths.ConfigDir, paths.StateDir} {
+		entries, readErr := os.ReadDir(dir)
+		if readErr != nil {
+			t.Fatalf("ReadDir %s: %v", dir, readErr)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".tmp-") {
+				t.Fatalf("unexpected leftover temp file %s in %s", e.Name(), dir)
+			}
+		}
+	}
+
+	// Verify config.json never stores secrets and secret files do not exist in ConfigDir.
+	rawCfg, err := os.ReadFile(paths.ConfigFilePath())
+	if err != nil {
+		t.Fatalf("ReadFile config.json: %v", err)
+	}
+	for _, secret := range []string{creds.ClientSecret, tok.AccessToken, tok.RefreshToken} {
+		if strings.Contains(string(rawCfg), secret) {
+			t.Fatalf("config.json leaked secret %q", secret)
+		}
+	}
+	for _, wrongPath := range []string{
+		filepath.Join(paths.ConfigDir, "credentials.json"),
+		filepath.Join(paths.ConfigDir, "token.json"),
+	} {
+		if _, err := os.Stat(wrongPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unexpected secret file in ConfigDir: %s", wrongPath)
+		}
+	}
+}
+
+func TestINV_SEC_01_RejectSymlinkStateDirAndFiles(t *testing.T) {
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real-state")
+	if err := os.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	symlinkDir := filepath.Join(base, "sym-state")
+	if err := os.Symlink(realDir, symlinkDir); err != nil {
+		t.Fatalf("Symlink dir: %v", err)
+	}
+
+	paths := testPaths(t)
+	paths.StateDir = symlinkDir
+	mgr := NewManager(paths)
+
+	creds := Credentials{ClientID: "cid", ClientSecret: "csec"}
+	if err := mgr.SaveCredentials(creds); !errors.Is(err, ErrSymlinkPath) {
+		t.Fatalf("SaveCredentials on symlink StateDir err = %v, want ErrSymlinkPath", err)
+	}
+	if err := mgr.SaveToken(Token{AccessToken: "at", RefreshToken: "rt"}); !errors.Is(err, ErrSymlinkPath) {
+		t.Fatalf("SaveToken on symlink StateDir err = %v, want ErrSymlinkPath", err)
+	}
+	if _, err := mgr.LoadCredentials(); !errors.Is(err, ErrSymlinkPath) {
+		t.Fatalf("LoadCredentials on symlink StateDir err = %v, want ErrSymlinkPath", err)
+	}
+
+	// Symlink file inside real StateDir must also be rejected.
+	paths2 := testPaths(t)
+	if err := os.MkdirAll(paths2.StateDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll paths2.StateDir: %v", err)
+	}
+	decoy := filepath.Join(base, "decoy.json")
+	if err := os.WriteFile(decoy, []byte(`{"client_id":"a","client_secret":"b"}`), 0o600); err != nil {
+		t.Fatalf("WriteFile decoy: %v", err)
+	}
+	if err := os.Symlink(decoy, paths2.TokenFilePath()); err != nil {
+		t.Fatalf("Symlink token.json: %v", err)
+	}
+	mgr2 := NewManager(paths2)
+	if _, err := mgr2.LoadToken(); !errors.Is(err, ErrSymlinkPath) {
+		t.Fatalf("LoadToken on symlink token.json err = %v, want ErrSymlinkPath", err)
+	}
+	if err := mgr2.SaveToken(Token{AccessToken: "at", RefreshToken: "rt"}); !errors.Is(err, ErrSymlinkPath) {
+		t.Fatalf("SaveToken on symlink token.json err = %v, want ErrSymlinkPath", err)
+	}
+	if err := mgr2.ClearToken(); !errors.Is(err, ErrSymlinkPath) {
+		t.Fatalf("ClearToken on symlink token.json err = %v, want ErrSymlinkPath", err)
+	}
+}
+
+func TestINV_SEC_01_ConfigDefaultsAndRoundTrip(t *testing.T) {
+	paths := testPaths(t)
+	mgr := NewManager(paths)
+
+	// Missing config.json yields defaults without error.
+	cfg, err := mgr.LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig missing: %v", err)
+	}
+	if cfg.CacheLimitBytes != DefaultCacheLimitBytes {
+		t.Fatalf("CacheLimitBytes = %d, want %d", cfg.CacheLimitBytes, DefaultCacheLimitBytes)
+	}
+	if cfg.PollIntervalSec != DefaultPollIntervalSec {
+		t.Fatalf("PollIntervalSec = %d, want %d", cfg.PollIntervalSec, DefaultPollIntervalSec)
+	}
+	if cfg.LogLevel != DefaultLogLevel {
+		t.Fatalf("LogLevel = %q, want %q", cfg.LogLevel, DefaultLogLevel)
+	}
+
+	// Negative settings fail validation.
+	badCfg := cfg
+	badCfg.CacheLimitBytes = -1
+	if err := mgr.SaveConfig(badCfg); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("SaveConfig negative cache limit err = %v, want ErrInvalidConfig", err)
+	}
+	badCfg = cfg
+	badCfg.PollIntervalSec = -5
+	if err := mgr.SaveConfig(badCfg); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("SaveConfig negative poll interval err = %v, want ErrInvalidConfig", err)
+	}
+
+	// Valid round trip.
+	wantCfg := Config{
+		CacheLimitBytes: 5 * 1024 * 1024 * 1024,
+		AccountID:       "acct_1",
+		AccountEmail:    "acct1@example.com",
+		PollIntervalSec: 60,
+		LogLevel:        "debug",
+	}
+	if err := mgr.SaveConfig(wantCfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	gotCfg, err := mgr.LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if gotCfg != wantCfg {
+		t.Fatalf("LoadConfig = %+v, want %+v", gotCfg, wantCfg)
+	}
+
+	wantCreds := Credentials{ClientID: "cid-1", ClientSecret: "csec-1"}
+	if err := mgr.SaveCredentials(wantCreds); err != nil {
+		t.Fatalf("SaveCredentials: %v", err)
+	}
+	gotCreds, err := mgr.LoadCredentials()
+	if err != nil {
+		t.Fatalf("LoadCredentials: %v", err)
+	}
+	if gotCreds != wantCreds {
+		t.Fatalf("LoadCredentials = %+v, want %+v", gotCreds, wantCreds)
+	}
+	if err := mgr.ClearCredentials(); err != nil {
+		t.Fatalf("ClearCredentials: %v", err)
+	}
+	if _, err := mgr.LoadCredentials(); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("LoadCredentials after clear err = %v, want os.ErrNotExist", err)
+	}
+
+	wantTok := Token{
+		AccessToken:  "ya29.tok1",
+		TokenType:    "Bearer",
+		RefreshToken: "1//ref1",
+		Expiry:       time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC),
+		AccountID:    "acct_1",
+		AccountEmail: "acct1@example.com",
+	}
+	if err := mgr.SaveToken(wantTok); err != nil {
+		t.Fatalf("SaveToken: %v", err)
+	}
+	gotTok, err := mgr.LoadToken()
+	if err != nil {
+		t.Fatalf("LoadToken: %v", err)
+	}
+	if gotTok.AccessToken != wantTok.AccessToken || gotTok.RefreshToken != wantTok.RefreshToken || !gotTok.Expiry.Equal(wantTok.Expiry) {
+		t.Fatalf("LoadToken mismatch: got %+v, want %+v", gotTok, wantTok)
+	}
+	if err := mgr.ClearToken(); err != nil {
+		t.Fatalf("ClearToken: %v", err)
+	}
+	if _, err := mgr.LoadToken(); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("LoadToken after clear err = %v, want os.ErrNotExist", err)
+	}
+}
+
+func TestINV_SEC_01_PathsEnvAndAccountIsolation(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_STATE_HOME", "")
+	t.Setenv("XDG_DATA_HOME", "")
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	t.Setenv("OMAGDRIVE_CONFIG_DIR", "")
+	t.Setenv("OMAGDRIVE_STATE_DIR", "")
+	t.Setenv("OMAGDRIVE_DATA_DIR", "")
+	t.Setenv("OMAGDRIVE_RUNTIME_DIR", "")
+	t.Setenv("OMAGDRIVE_MOUNT", "")
+
+	defaults, err := ResolvePaths()
+	if err != nil {
+		t.Fatalf("ResolvePaths defaults: %v", err)
+	}
+	if defaults.ConfigDir != filepath.Join(home, ".config", "omagdrive") {
+		t.Fatalf("ConfigDir = %q", defaults.ConfigDir)
+	}
+	if defaults.StateDir != filepath.Join(home, ".local", "state", "omagdrive") {
+		t.Fatalf("StateDir = %q", defaults.StateDir)
+	}
+	if defaults.DataDir != filepath.Join(home, ".local", "share", "omagdrive") {
+		t.Fatalf("DataDir = %q", defaults.DataDir)
+	}
+	if defaults.MountDir != filepath.Join(home, "GoogleDrive") {
+		t.Fatalf("MountDir = %q", defaults.MountDir)
+	}
+	if !strings.HasSuffix(defaults.RuntimeDir, fmt.Sprintf("omagdrive-%d", os.Getuid())) {
+		t.Fatalf("RuntimeDir = %q", defaults.RuntimeDir)
+	}
+
+	// Explicit OMAGDRIVE_* overrides take precedence over XDG_*.
+	overrideBase := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(overrideBase, "xdg-cfg"))
+	t.Setenv("OMAGDRIVE_CONFIG_DIR", filepath.Join(overrideBase, "iso-cfg"))
+	t.Setenv("OMAGDRIVE_STATE_DIR", filepath.Join(overrideBase, "iso-state"))
+	t.Setenv("OMAGDRIVE_DATA_DIR", filepath.Join(overrideBase, "iso-data"))
+	t.Setenv("OMAGDRIVE_RUNTIME_DIR", filepath.Join(overrideBase, "iso-run"))
+	t.Setenv("OMAGDRIVE_MOUNT", filepath.Join(overrideBase, "iso-mnt"))
+
+	iso, err := ResolvePaths()
+	if err != nil {
+		t.Fatalf("ResolvePaths overrides: %v", err)
+	}
+	if iso.ConfigDir != filepath.Join(overrideBase, "iso-cfg") ||
+		iso.StateDir != filepath.Join(overrideBase, "iso-state") ||
+		iso.DataDir != filepath.Join(overrideBase, "iso-data") ||
+		iso.RuntimeDir != filepath.Join(overrideBase, "iso-run") ||
+		iso.MountDir != filepath.Join(overrideBase, "iso-mnt") {
+		t.Fatalf("unexpected override paths: %+v", iso)
+	}
+
+	// Account isolation and path-traversal rejection.
+	dirA, err := iso.AccountDataDir("acct-a@example.com")
+	if err != nil {
+		t.Fatalf("AccountDataDir A: %v", err)
+	}
+	dirB, err := iso.AccountDataDir("acct-b@example.com")
+	if err != nil {
+		t.Fatalf("AccountDataDir B: %v", err)
+	}
+	if dirA == dirB {
+		t.Fatalf("accounts A and B share directory %q", dirA)
+	}
+	dbA, err := iso.IndexDBPath("acct-a@example.com")
+	if err != nil || dbA != filepath.Join(dirA, "index.db") {
+		t.Fatalf("IndexDBPath A = (%q, %v)", dbA, err)
+	}
+	blobsA, err := iso.BlobsDir("acct-a@example.com")
+	if err != nil || blobsA != filepath.Join(dirA, "blobs") {
+		t.Fatalf("BlobsDir A = (%q, %v)", blobsA, err)
+	}
+
+	badIDs := []string{
+		"",
+		".",
+		"..",
+		"../evil",
+		"a/b",
+		`a\b`,
+		"acct\x00id",
+		"acct\nid",
+		"acct id",
+		"acct$id",
+		strings.Repeat("a", 256),
+	}
+	for _, id := range badIDs {
+		if _, err := iso.AccountDataDir(id); !errors.Is(err, ErrInvalidAccountID) {
+			t.Fatalf("AccountDataDir(%q) err = %v, want ErrInvalidAccountID", id, err)
+		}
+	}
+}
+
+func TestINV_SEC_01_ConcurrentManagerWrites(t *testing.T) {
+	paths := testPaths(t)
+	mgr := NewManager(paths)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				if err := mgr.SaveToken(Token{
+					AccessToken:  fmt.Sprintf("ya29.token-%d-%d", idx, j),
+					TokenType:    "Bearer",
+					RefreshToken: fmt.Sprintf("1//refresh-%d-%d", idx, j),
+					Expiry:       time.Now().UTC().Truncate(time.Second),
+					AccountID:    "acct_race",
+				}); err != nil {
+					t.Errorf("SaveToken: %v", err)
+					return
+				}
+				if _, err := mgr.LoadToken(); err != nil {
+					t.Errorf("LoadToken: %v", err)
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func TestINV_SEC_02_SecretRedaction(t *testing.T) {
+	creds := Credentials{
+		ClientID:     "public-client-id",
+		ClientSecret: "GOCSPX-synthetic-client-secret-999",
+	}
+	tok := Token{
+		AccessToken:  "ya29.synthetic-access-secret-888",
+		TokenType:    "Bearer",
+		RefreshToken: "1//synthetic-refresh-secret-777",
+		Expiry:       time.Date(2026, 12, 7, 15, 0, 0, 0, time.UTC),
+		AccountID:    "acct-1",
+		AccountEmail: "user@example.com",
+	}
+
+	// Verify %v, %+v, %#v, %s on value and pointer forms never emit secret material.
+	formatted := fmt.Sprintf(
+		"%v %+v %#v %s | %v %+v %#v %s | %v %+v %v %+v",
+		creds, creds, creds, creds,
+		&creds, &creds, &creds, &creds,
+		tok, tok, &tok, &tok,
+	)
+	for _, secret := range []string{creds.ClientSecret, tok.AccessToken, tok.RefreshToken} {
+		if strings.Contains(formatted, secret) {
+			t.Fatalf("fmt formatting leaked secret %q in %q", secret, formatted)
+		}
+	}
+	if !strings.Contains(formatted, RedactedValue) {
+		t.Fatalf("expected %q in formatted output %q", RedactedValue, formatted)
+	}
+
+	logSecrets := []string{
+		"synthetic-raw-token",
+		"synthetic-access-val",
+		"synthetic-refresh-val",
+		"synthetic-client-secret-val",
+		"synthetic-generic-secret",
+		"synthetic-auth-header",
+		"synthetic-auth-code",
+		"synthetic-code-verifier",
+		"synthetic-password-val",
+		"synthetic-bearer-xyz",
+		"ya29.synthetic-google-access",
+		"1//synthetic-google-refresh",
+		"GOCSPX-synthetic-google-secret",
+	}
+
+	emit := func(logger *slog.Logger) {
+		logger.Info(
+			"oauth exchange failed with Bearer synthetic-bearer-xyz",
+			"token", "synthetic-raw-token",
+			"access_token", "synthetic-access-val",
+			"refresh_token", "synthetic-refresh-val",
+			"client_secret", "synthetic-client-secret-val",
+			"secret", "synthetic-generic-secret",
+			"authorization", "synthetic-auth-header",
+			"code", "synthetic-auth-code",
+			"auth_code", "synthetic-auth-code",
+			"code_verifier", "synthetic-code-verifier",
+			"password", "synthetic-password-val",
+			"raw_header", "Bearer synthetic-bearer-xyz",
+			"google_access", "ya29.synthetic-google-access",
+			"google_refresh", "1//synthetic-google-refresh",
+			"google_secret", "GOCSPX-synthetic-google-secret",
+			"creds", creds,
+			"tok", tok,
+			"err", fmt.Errorf("upstream failed token=ya29.synthetic-google-access"),
+			slog.Group("nested",
+				slog.String("refresh_token", "synthetic-refresh-val"),
+				slog.String("error_code", "AUTH_REQUIRED"),
+				slog.String("start_page_token", "page-token-42"),
+			),
+		)
+	}
+
+	var jsonBuf bytes.Buffer
+	emit(NewJSONLogger(&jsonBuf, slog.LevelDebug))
+	jsonOut := jsonBuf.String()
+
+	var textBuf bytes.Buffer
+	emit(NewTextLogger(&textBuf, slog.LevelDebug))
+	textOut := textBuf.String()
+
+	for _, out := range []string{jsonOut, textOut} {
+		for _, secret := range logSecrets {
+			if strings.Contains(out, secret) {
+				t.Fatalf("slog output leaked secret %q:\n%s", secret, out)
+			}
+		}
+		if strings.Contains(out, creds.ClientSecret) || strings.Contains(out, tok.AccessToken) || strings.Contains(out, tok.RefreshToken) {
+			t.Fatalf("slog output leaked struct secret:\n%s", out)
+		}
+		// Non-secret operational fields must remain intact for diagnostics.
+		for _, keep := range []string{"AUTH_REQUIRED", "page-token-42", "public-client-id"} {
+			if !strings.Contains(out, keep) {
+				t.Fatalf("slog output over-redacted non-secret %q:\n%s", keep, out)
+			}
+		}
+	}
+}

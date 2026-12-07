@@ -1,0 +1,445 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"testing"
+	"time"
+)
+
+func strPtr(s string) *string { return &s }
+func intPtr(v int64) *int64   { return &v }
+
+func openTestStore(t *testing.T) (*Store, string) {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "index.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open(%q): %v", dbPath, err)
+	}
+	t.Cleanup(func() {
+		_ = st.Close()
+	})
+	return st, dbPath
+}
+
+func assertConnPragmas(t *testing.T, ctx context.Context, q queryRunner, wantQueryOnly int) {
+	t.Helper()
+
+	var busyTimeout int
+	if err := q.QueryRowContext(ctx, `PRAGMA busy_timeout`).Scan(&busyTimeout); err != nil {
+		t.Fatalf("PRAGMA busy_timeout: %v", err)
+	}
+	if busyTimeout != 5000 {
+		t.Fatalf("busy_timeout = %d, want 5000", busyTimeout)
+	}
+
+	var journalMode string
+	if err := q.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&journalMode); err != nil {
+		t.Fatalf("PRAGMA journal_mode: %v", err)
+	}
+	if journalMode != "wal" {
+		t.Fatalf("journal_mode = %q, want wal", journalMode)
+	}
+
+	var synchronous int
+	if err := q.QueryRowContext(ctx, `PRAGMA synchronous`).Scan(&synchronous); err != nil {
+		t.Fatalf("PRAGMA synchronous: %v", err)
+	}
+	if synchronous != 1 {
+		t.Fatalf("synchronous = %d, want 1 (NORMAL)", synchronous)
+	}
+
+	var foreignKeys int
+	if err := q.QueryRowContext(ctx, `PRAGMA foreign_keys`).Scan(&foreignKeys); err != nil {
+		t.Fatalf("PRAGMA foreign_keys: %v", err)
+	}
+	if foreignKeys != 1 {
+		t.Fatalf("foreign_keys = %d, want 1", foreignKeys)
+	}
+
+	var queryOnly int
+	if err := q.QueryRowContext(ctx, `PRAGMA query_only`).Scan(&queryOnly); err != nil {
+		t.Fatalf("PRAGMA query_only: %v", err)
+	}
+	if queryOnly != wantQueryOnly {
+		t.Fatalf("query_only = %d, want %d", queryOnly, wantQueryOnly)
+	}
+}
+
+func TestINV_STORE_02_DSNPragmasAndReaderReadOnly(t *testing.T) {
+	ctx := context.Background()
+	// Include spaces and URI meta-characters in directory path to verify URL escaping.
+	dbPath := filepath.Join(t.TempDir(), "acct #1 dir", "index.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open(%q): %v", dbPath, err)
+	}
+	defer func() {
+		if err := st.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}()
+
+	assertConnPragmas(t, ctx, st.Writer(), 0)
+
+	// Hold max(4, NumCPU) simultaneous connections from Reader() so every pooled
+	// SQLite connection is materialized and verified individually.
+	poolCount := max(4, runtime.NumCPU())
+	conns := make([]*sql.Conn, poolCount)
+	for i := 0; i < poolCount; i++ {
+		c, connErr := st.Reader().Conn(ctx)
+		if connErr != nil {
+			t.Fatalf("Reader().Conn[%d]: %v", i, connErr)
+		}
+		conns[i] = c
+	}
+	for i, c := range conns {
+		assertConnPragmas(t, ctx, c, 1)
+		if _, writeErr := c.ExecContext(
+			ctx,
+			`UPDATE sync_state SET paused = 1 WHERE id = 1`,
+		); writeErr == nil {
+			_ = c.Close()
+			t.Fatalf("reader pool conn[%d] unexpectedly permitted UPDATE despite query_only=1", i)
+		}
+		_ = c.Close()
+	}
+
+	if _, insErr := st.Reader().ExecContext(
+		ctx,
+		`INSERT INTO nodes (parent_id, drive_name, local_name) VALUES (1, 'bad', 'bad')`,
+	); insErr == nil {
+		t.Fatal("Reader() unexpectedly permitted INSERT")
+	}
+}
+
+func TestINV_STORE_02_RootNodeAndReopenPersistence(t *testing.T) {
+	ctx := context.Background()
+	st, dbPath := openTestStore(t)
+
+	var userVersion int
+	if err := st.Reader().QueryRowContext(ctx, `PRAGMA user_version`).Scan(&userVersion); err != nil {
+		t.Fatalf("PRAGMA user_version: %v", err)
+	}
+	if userVersion != SchemaVersion {
+		t.Fatalf("user_version = %d, want %d", userVersion, SchemaVersion)
+	}
+
+	root, err := st.GetNode(ctx, RootNodeID)
+	if err != nil {
+		t.Fatalf("GetNode(1): %v", err)
+	}
+	if root.NodeID != 1 || root.ParentID != nil || !root.IsDir || root.CanTrash {
+		t.Fatalf("unexpected root row: %+v", root)
+	}
+
+	// Child inserts must start after reserved node_id = 1.
+	child, err := st.InsertLocalNode(ctx, Node{
+		ParentID:  intPtr(RootNodeID),
+		LocalName: "notes.txt",
+		Size:      42,
+		MTime:     123456,
+		CanEdit:   true,
+		CanTrash:  true,
+		Dirty:     true,
+	})
+	if err != nil {
+		t.Fatalf("InsertLocalNode: %v", err)
+	}
+	if child.NodeID != 2 {
+		t.Fatalf("first child NodeID = %d, want 2", child.NodeID)
+	}
+
+	// Verify upload_queue op_type CHECK constraint and ON DELETE SET NULL.
+	if _, badOpErr := st.Writer().ExecContext(
+		ctx,
+		`INSERT INTO upload_queue (op_type, node_id, created_at) VALUES ('invalid', ?, 1)`,
+		child.NodeID,
+	); badOpErr == nil {
+		t.Fatal("upload_queue allowed invalid op_type")
+	}
+	if _, opErr := st.Writer().ExecContext(
+		ctx,
+		`INSERT INTO upload_queue (op_type, node_id, target_drive_id, created_at) VALUES ('trash', ?, 'drv-trash-1', 100)`,
+		child.NodeID,
+	); opErr != nil {
+		t.Fatalf("insert upload_queue trash op: %v", opErr)
+	}
+	if _, delErr := st.Writer().ExecContext(ctx, `DELETE FROM nodes WHERE node_id = ?`, child.NodeID); delErr != nil {
+		t.Fatalf("delete child node: %v", delErr)
+	}
+	var opNodeID sql.NullInt64
+	var targetDriveID string
+	if err := st.Reader().QueryRowContext(
+		ctx,
+		`SELECT node_id, target_drive_id FROM upload_queue WHERE target_drive_id = 'drv-trash-1'`,
+	).Scan(&opNodeID, &targetDriveID); err != nil {
+		t.Fatalf("query detached upload_queue op: %v", err)
+	}
+	if opNodeID.Valid {
+		t.Fatalf("expected upload_queue.node_id = NULL after ON DELETE SET NULL, got %d", opNodeID.Int64)
+	}
+
+	// Reinsert Drive-backed child and update sync_state, then reopen DB.
+	driveChild, err := st.UpsertNode(ctx, Node{
+		ParentID:         intPtr(RootNodeID),
+		DriveID:          strPtr("drive-id-1"),
+		DriveName:        "report.pdf",
+		MimeType:         "application/pdf",
+		Size:             4096,
+		MTime:            987654321,
+		CanEdit:          true,
+		CanDownload:      true,
+		CanTrash:         true,
+		BaseRevisionID:   "rev-1",
+		BaseMD5:          "abc123",
+		RemoteRevisionID: "rev-1",
+		RemoteMD5:        "abc123",
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+
+	updatedState, err := st.UpdateSyncState(ctx, func(ss *SyncState) error {
+		ss.RootDriveID = "root-drive-id"
+		ss.StartPageToken = "page-100"
+		ss.Paused = true
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateSyncState: %v", err)
+	}
+	if updatedState.StateGen != 2 {
+		t.Fatalf("StateGen = %d, want 2", updatedState.StateGen)
+	}
+
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen Open: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	gotByID, err := reopened.GetByDriveID(ctx, "drive-id-1")
+	if err != nil {
+		t.Fatalf("GetByDriveID after reopen: %v", err)
+	}
+	if gotByID.NodeID != driveChild.NodeID || gotByID.LocalName != "report.pdf" || gotByID.BaseRevisionID != "rev-1" {
+		t.Fatalf("reopened node mismatch: %+v", gotByID)
+	}
+
+	gotLookup, err := reopened.LookupChild(ctx, RootNodeID, "report.pdf")
+	if err != nil {
+		t.Fatalf("LookupChild after reopen: %v", err)
+	}
+	if gotLookup.NodeID != driveChild.NodeID {
+		t.Fatalf("LookupChild NodeID = %d, want %d", gotLookup.NodeID, driveChild.NodeID)
+	}
+
+	children, err := reopened.ListChildren(ctx, RootNodeID)
+	if err != nil {
+		t.Fatalf("ListChildren after reopen: %v", err)
+	}
+	if len(children) != 1 || children[0].NodeID != driveChild.NodeID {
+		t.Fatalf("ListChildren = %+v, want [report.pdf]", children)
+	}
+
+	gotState, err := reopened.GetSyncState(ctx)
+	if err != nil {
+		t.Fatalf("GetSyncState after reopen: %v", err)
+	}
+	if gotState != updatedState {
+		t.Fatalf("reopened SyncState = %+v, want %+v", gotState, updatedState)
+	}
+
+	if _, err := reopened.GetNode(ctx, 9999); !errors.Is(err, ErrNotFound) || !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("missing GetNode err = %v, want ErrNotFound and sql.ErrNoRows", err)
+	}
+
+	// InsertLocalNode preserves exact intent and rejects duplicate active local_name.
+	if _, dupErr := reopened.InsertLocalNode(ctx, Node{
+		ParentID:  intPtr(RootNodeID),
+		LocalName: "report.pdf",
+		CanEdit:   true,
+	}); dupErr == nil {
+		t.Fatal("InsertLocalNode unexpectedly allowed duplicate active local_name")
+	}
+
+	// CHECK constraint rejects NULL parent_id for node_id > 1.
+	if _, chkErr := reopened.Writer().ExecContext(
+		ctx,
+		`INSERT INTO nodes (parent_id, drive_name, local_name) VALUES (NULL, 'orphan', 'orphan')`,
+	); chkErr == nil {
+		t.Fatal("nodes CHECK constraint unexpectedly allowed parent_id=NULL for node_id > 1")
+	}
+}
+
+func TestINV_STORE_02_ConcurrentReaderWriterStress(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	folder, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(RootNodeID),
+		DriveID:     strPtr("folder-stress"),
+		DriveName:   "Stress",
+		IsDir:       true,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode folder: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	// 2 writer goroutines: upserts + sync_state updates + access flushes.
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			id := fmt.Sprintf("drv-%d", i)
+			node, upErr := st.UpsertNode(ctx, Node{
+				ParentID:    intPtr(folder.NodeID),
+				DriveID:     strPtr(id),
+				DriveName:   fmt.Sprintf("file-%02d.txt", i),
+				Size:        int64(i * 100),
+				CanEdit:     true,
+				CanDownload: true,
+				CanTrash:    true,
+			})
+			if upErr != nil {
+				t.Errorf("UpsertNode %s: %v", id, upErr)
+				return
+			}
+			st.TouchAccess(node.NodeID, int64(1000+i))
+			if i%5 == 0 {
+				if flushErr := st.FlushAccessTimes(ctx); flushErr != nil {
+					t.Errorf("FlushAccessTimes: %v", flushErr)
+					return
+				}
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 25; i++ {
+			if _, upErr := st.UpdateSyncState(ctx, func(ss *SyncState) error {
+				ss.StartPageToken = fmt.Sprintf("tok-%d", i)
+				return nil
+			}); upErr != nil {
+				t.Errorf("UpdateSyncState: %v", upErr)
+				return
+			}
+		}
+	}()
+
+	// 6 concurrent reader goroutines exercising reader pool.
+	for r := 0; r < 6; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				if _, listErr := st.ListChildren(ctx, folder.NodeID); listErr != nil {
+					t.Errorf("ListChildren: %v", listErr)
+					return
+				}
+				if _, stateErr := st.GetSyncState(ctx); stateErr != nil {
+					t.Errorf("GetSyncState: %v", stateErr)
+					return
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	children, err := st.ListChildren(ctx, folder.NodeID)
+	if err != nil {
+		t.Fatalf("final ListChildren: %v", err)
+	}
+	if len(children) != 40 {
+		t.Fatalf("final child count = %d, want 40", len(children))
+	}
+}
+
+func TestINV_STORE_02_BatchedAccessFlushAndClose(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "access.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	n1, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(RootNodeID),
+		DriveID:     strPtr("acc-1"),
+		DriveName:   "a.bin",
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode n1: %v", err)
+	}
+
+	// Empty flush should be a cheap no-op.
+	if err := st.FlushAccessTimes(ctx); err != nil {
+		t.Fatalf("empty FlushAccessTimes: %v", err)
+	}
+
+	// Coalesce multiple timestamps keeping the newest monotonic value.
+	st.TouchAccess(n1.NodeID, 2000)
+	st.TouchAccess(n1.NodeID, 5000)
+	st.TouchAccess(n1.NodeID, 3000)
+
+	before, err := st.GetNode(ctx, n1.NodeID)
+	if err != nil {
+		t.Fatalf("GetNode before flush: %v", err)
+	}
+	if before.LastAccessed != 0 {
+		t.Fatalf("LastAccessed before flush = %d, want 0", before.LastAccessed)
+	}
+
+	if err := st.FlushAccessTimes(ctx); err != nil {
+		t.Fatalf("FlushAccessTimes: %v", err)
+	}
+	after, err := st.GetNode(ctx, n1.NodeID)
+	if err != nil {
+		t.Fatalf("GetNode after flush: %v", err)
+	}
+	if after.LastAccessed != 5000 {
+		t.Fatalf("LastAccessed after flush = %d, want 5000", after.LastAccessed)
+	}
+
+	// Touch again without explicit flush and verify Store.Close() flushes it.
+	tsOnClose := time.Now().UnixNano()
+	if tsOnClose <= 5000 {
+		tsOnClose = 6000
+	}
+	st.TouchAccess(n1.NodeID, tsOnClose)
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen Open: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	persisted, err := reopened.GetNode(ctx, n1.NodeID)
+	if err != nil {
+		t.Fatalf("GetNode after close flush: %v", err)
+	}
+	if persisted.LastAccessed != tsOnClose {
+		t.Fatalf("LastAccessed after Close() = %d, want %d", persisted.LastAccessed, tsOnClose)
+	}
+}
