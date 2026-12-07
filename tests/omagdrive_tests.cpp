@@ -42,11 +42,11 @@ QQuickItem *item(QQuickItem *from, const QString &name) {
     return nullptr;
 }
 
-// A hyprctl that answers with response.json beside it and counts its calls.
+// A hyprctl that answers with response.json beside it and records both starts and completions.
 QString fakeHyprctl(const QString &directory) {
     const QString command = directory + "/hyprctl";
     write(command, "#!/bin/bash\necho >> '" + directory.toUtf8() + "/calls'\ncat '" + directory.toUtf8()
-                       + "/response.json'\n");
+                       + "/response.json'\necho >> '" + directory.toUtf8() + "/done'\n");
     QFile::setPermissions(command, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
     return command;
 }
@@ -175,6 +175,24 @@ private slots:
         QCOMPARE(backend.count(), 1);
     }
 
+    void backendTracksLayoutDirection() {
+        const Qt::LayoutDirection original = QGuiApplication::layoutDirection();
+        QGuiApplication::setLayoutDirection(Qt::LeftToRight);
+        Backend backend;
+        QSignalSpy spy(&backend, &Backend::rightToLeftChanged);
+        QVERIFY(!backend.rightToLeft());
+
+        QGuiApplication::setLayoutDirection(Qt::RightToLeft);
+        QVERIFY(backend.rightToLeft());
+        QCOMPARE(spy.count(), 1);
+
+        QGuiApplication::setLayoutDirection(Qt::LeftToRight);
+        QVERIFY(!backend.rightToLeft());
+        QCOMPARE(spy.count(), 2);
+
+        QGuiApplication::setLayoutDirection(original);
+    }
+
     void themeFallsBack() {
         QTemporaryDir dir;
         Theme theme(dir.path());
@@ -217,6 +235,7 @@ private slots:
         QTRY_VERIFY(events.hasPendingConnections());
         QLocalSocket *hyprland = events.nextPendingConnection();
         QTRY_COMPARE(lines(hypr.filePath("calls")), 2);
+        QTRY_COMPARE(lines(hypr.filePath("done")), 2);
         QTRY_COMPARE(theme.radius(), 4);
 
         QVERIFY(write(hypr.filePath("response.json"), "{\"int\":10}"));
@@ -229,6 +248,7 @@ private slots:
         QCOMPARE(lines(hypr.filePath("calls")), 2);
         hyprland->write("oaded>>\n");
         QTRY_COMPARE(theme.radius(), 10);
+        QTRY_COMPARE(lines(hypr.filePath("done")), 3);
         QCOMPARE(lines(hypr.filePath("calls")), 3);
     }
 
@@ -237,6 +257,7 @@ private slots:
         const QString command = fakeHyprctl(hypr.path());
         QVERIFY(write(hypr.filePath("response.json"), "{\"int\":4}"));
         Theme theme(dir.path(), nullptr, command, hypr.filePath("events.sock"));
+        QTRY_COMPARE(lines(hypr.filePath("done")), 1);
         QTRY_COMPARE(theme.radius(), 4);
 
         QVERIFY(write(hypr.filePath("response.json"), "{\"int\":8}"));
@@ -322,17 +343,36 @@ private slots:
         const QString folder = QFileInfo(QFINDTESTDATA("../src/i18n/en.json")).absolutePath();
         const QJsonObject english = readCatalog(folder + "/en.json");
         QStringList problems;
+        if (english.isEmpty())
+            problems << "en.json missing, unreadable, or empty";
+
+        // INV-GUI-02: en.json and da.json stay in key parity; check outside the
+        // directory loop so a missing or unreadable da.json always fails.
+        {
+            QFile daFile(folder + "/da.json");
+            if (!daFile.exists()) {
+                problems << "da.json is missing";
+            } else if (!daFile.open(QIODevice::ReadOnly)) {
+                problems << "da.json is not readable";
+            } else {
+                QJsonParseError parseError;
+                const QJsonDocument daDoc = QJsonDocument::fromJson(daFile.readAll(), &parseError);
+                const QJsonObject da = daDoc.object();
+                if (parseError.error != QJsonParseError::NoError || !daDoc.isObject() || da.isEmpty()) {
+                    problems << "da.json is not a non-empty JSON object";
+                } else {
+                    for (const QString &key : english.keys())
+                        if (!da.contains(key))
+                            problems << "da: missing key from en.json: " + key;
+                }
+            }
+        }
+
         for (const QFileInfo &file : QDir(folder).entryInfoList({"*.json"}, QDir::Files)) {
             const QString code = file.completeBaseName();
             const QJsonObject catalog = readCatalog(file.filePath());
             if (catalog.isEmpty())
                 problems << code + ": not a JSON object, or empty";
-            // INV-GUI-02: en.json and da.json stay in key parity.
-            if (code == QStringLiteral("da")) {
-                for (const QString &key : english.keys())
-                    if (!catalog.contains(key))
-                        problems << "da: missing key from en.json: " + key;
-            }
             // Some languages reach a form only at a million ("many" in French).
             QSet<QString> categories{"other", Translator::pluralCategory(code, 1000000)};
             for (long long n = 0; n <= 1000; ++n)
@@ -378,6 +418,11 @@ private slots:
 
         QStringList warnings;
         {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+            QTest::failOnWarning();
+#else
+            QTest::failOnWarning(QRegularExpression(QStringLiteral(".*"), QRegularExpression::DotMatchesEverythingOption));
+#endif
             QQmlApplicationEngine engine;
             connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
                 for (const auto &error : errors)
@@ -393,6 +438,12 @@ private slots:
             QVERIFY(QTest::qWaitForWindowExposed(window));
             window->requestActivate();
             QVERIFY(QTest::qWaitForWindowActive(window));
+
+            QCOMPARE(window->property("rightToLeft").toBool(), false);
+            QGuiApplication::setLayoutDirection(Qt::RightToLeft);
+            QTRY_VERIFY(window->property("rightToLeft").toBool());
+            QGuiApplication::setLayoutDirection(Qt::LeftToRight);
+            QTRY_VERIFY(!window->property("rightToLeft").toBool());
 
             auto *count = item(window->contentItem(), "count");
             QVERIFY(count);

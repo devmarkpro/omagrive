@@ -18,7 +18,7 @@ ApplicationWindow {
     Material.background: theme.background
     Material.foreground: theme.foreground
 
-    readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
+    readonly property bool rightToLeft: backend.rightToLeft
 
     Shortcut { sequence: "?"; onActivated: help.opened ? help.close() : help.open() }
     Shortcut { sequence: "Q"; onActivated: Qt.quit() }

@@ -2,7 +2,7 @@
 Type=Application
 Name=OmaGDrive
 Comment=One line on what it does
-Exec=@CMAKE_INSTALL_FULL_BINDIR@/omagdrive %f
+Exec="@CMAKE_INSTALL_FULL_BINDIR@/omagdrive" %f
 Icon=omagdrive
 Terminal=false
 Categories=Utility;

@@ -31,9 +31,9 @@ func (r *probeRoot) Lookup(ctx context.Context, name string, out *fuse.EntryOut)
 	if name != "hello.txt" {
 		return nil, syscall.ENOENT
 	}
-	out.Attr.Mode = fuse.S_IFREG | 0o444
-	out.Attr.Size = uint64(len(smokePayload))
-	out.Attr.Blocks = (out.Attr.Size + 511) / 512
+	out.Mode = fuse.S_IFREG | 0o444
+	out.Size = uint64(len(smokePayload))
+	out.Blocks = (out.Size + 511) / 512
 	child := r.NewPersistentInode(ctx, &probeFile{}, fs.StableAttr{Mode: fuse.S_IFREG, Ino: 2})
 	return child, 0
 }
@@ -54,9 +54,9 @@ var (
 )
 
 func (f *probeFile) Getattr(ctx context.Context, fh fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
-	out.Attr.Mode = fuse.S_IFREG | 0o444
-	out.Attr.Size = uint64(len(smokePayload))
-	out.Attr.Blocks = (out.Attr.Size + 511) / 512
+	out.Mode = fuse.S_IFREG | 0o444
+	out.Size = uint64(len(smokePayload))
+	out.Blocks = (out.Size + 511) / 512
 	return 0
 }
 

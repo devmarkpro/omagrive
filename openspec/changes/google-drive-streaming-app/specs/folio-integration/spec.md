@@ -17,9 +17,13 @@ The Folio plugin SHALL decorate Folio's automatic Home sidebar row for `~/Google
 - **WHEN** the daemon is syncing, paused, offline, low on disk space, or requires re-authentication
 - **THEN** the Folio plugin poll reports the corresponding `places` status and `tone` (`warning`/`error`/`quiet`) and updates its state token so file details refresh
 
-#### Scenario: Daemon stopped or mount folder absent
-- **WHEN** `~/GoogleDrive` does not exist or `omagdrive-daemon` is unreachable
-- **THEN** `folio poll` exits 0, emits `"actions": []`, and includes `places` with `"status": "stopped"` and `"tone": "quiet"` when `~/GoogleDrive` exists (emitting `{}` if `~/GoogleDrive` is absent) without crashing or stalling Folio
+#### Scenario: Daemon stopped while mount folder exists
+- **WHEN** `~/GoogleDrive` exists and `omagdrive-daemon` is unreachable
+- **THEN** `folio poll` exits 0, emits `"actions": []`, and includes `places` with `"status": "stopped"` and `"tone": "quiet"` without crashing or stalling Folio
+
+#### Scenario: Mount folder absent
+- **WHEN** `~/GoogleDrive` does not exist
+- **THEN** `folio poll` exits 0 and emits `{}` (without `"actions"` or `"places"`) without crashing or stalling Folio
 
 ### Requirement: Right-click Keep Downloaded, Remove Local Copy, and Copy Drive Link actions
 The Folio plugin SHALL invoke the installed CLI binary directly by configured absolute path to expose **Keep Downloaded** and **Remove Local Copy** in the main right-click menu and **Copy Drive Link** under Share for items inside `~/GoogleDrive/`, returning immediately once pin/unpin operations are queued.

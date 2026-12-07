@@ -83,8 +83,20 @@ add_test(NAME go_fuse_tests
 )
 set_tests_properties(go_fuse_tests PROPERTIES LABELS "fuse")
 
-# `cmake --install build --prefix ~/.local` puts the app in the launcher
-# before it is packaged; a package installs the same files under /usr.
+# Configure with `-DCMAKE_INSTALL_PREFIX="$HOME/.local"` before building and
+# installing (`cmake -B build -DCMAKE_INSTALL_PREFIX="$HOME/.local" && cmake --build build && cmake --install build`)
+# so configured absolute paths in `.desktop` (and M4 Folio/systemd assets) stay
+# consistent; a distro package configures with `-DCMAKE_INSTALL_PREFIX=/usr`.
+get_filename_component(OMAGDRIVE_CONFIGURED_PREFIX "${CMAKE_INSTALL_PREFIX}" ABSOLUTE)
+install(CODE "
+  get_filename_component(_omagdrive_effective_prefix \"\${CMAKE_INSTALL_PREFIX}\" ABSOLUTE)
+  if(NOT _omagdrive_effective_prefix STREQUAL \"${OMAGDRIVE_CONFIGURED_PREFIX}\")
+    message(FATAL_ERROR
+      \"CMAKE_INSTALL_PREFIX changed from configured '${OMAGDRIVE_CONFIGURED_PREFIX}' to '\${_omagdrive_effective_prefix}'. \"
+      \"Reconfigure with -DCMAKE_INSTALL_PREFIX='\${_omagdrive_effective_prefix}' before building and installing so generated desktop paths match the install prefix.\"
+    )
+  endif()
+")
 install(TARGETS omagdrive RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 install(PROGRAMS
   "${CMAKE_BINARY_DIR}/omagdrive-daemon"

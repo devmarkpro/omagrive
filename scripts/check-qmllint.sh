@@ -19,8 +19,13 @@ if [ "${#qml_files[@]}" -eq 0 ]; then
   exit 1
 fi
 
+lint_args=(--unqualified disable)
+if "$qmllint_bin" --help 2>&1 | grep -q -- '--max-warnings'; then
+  lint_args+=(--max-warnings 0)
+fi
+
 set +e
-output="$("$qmllint_bin" --unqualified disable "${qml_files[@]}" 2>&1)"
+output="$("$qmllint_bin" "${lint_args[@]}" "${qml_files[@]}" 2>&1)"
 status=$?
 set -e
 
@@ -29,11 +34,9 @@ if [ "$status" -ne 0 ]; then
   exit "$status"
 fi
 
-# Filter out the known Qt 6 starter warning on Qt.application.layoutDirection
-# documented by omarchy-make-app (works at runtime).
-unexpected="$(printf '%s\n' "$output" | grep -E '^(Warning|Error):' | grep -v 'Member "layoutDirection" not found on type "QQmlApplication"' || true)"
-if [ -n "$unexpected" ]; then
+diagnostics="$(printf '%s\n' "$output" | grep -E '^(Warning|Error):' || true)"
+if [ -n "$diagnostics" ]; then
   echo "Unexpected qmllint diagnostics:" >&2
-  echo "$unexpected" >&2
+  echo "$output" >&2
   exit 1
 fi
