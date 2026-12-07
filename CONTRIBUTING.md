@@ -12,6 +12,7 @@ OmaGDrive targets Arch / Omarchy Linux.
 - `fuse3` and `xdg-utils`
 - [OpenSpec CLI](https://github.com/Fission-AI/OpenSpec) 2.x (`openspec`)
 - Optional for local review and hooks: `coderabbit` CLI, `golangci-lint`, `lefthook`, `actionlint`
+- Required if using Claude Code with `.claude/settings.json` sandboxing enabled: `bubblewrap` and `socat` (missing either causes Claude Code to fail closed because `failIfUnavailable` is `true`)
 
 ## Architecture and repository layout
 
