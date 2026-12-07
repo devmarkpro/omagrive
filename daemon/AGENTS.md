@@ -7,7 +7,7 @@ Go module (`github.com/devmarkpro/omagrive/daemon`) building `omagdrive-daemon` 
 - Use `-mod=vendor` when `daemon/vendor/` exists (run `go mod vendor` inside `daemon/` if you want a vendored tree; `daemon/vendor/` is gitignored and must never be committed). On fresh checkouts without `daemon/vendor/` and in CI, use `-mod=readonly`.
 - Working directories: run `go` and `golangci-lint` commands from `daemon/`, and run `bin/build`, `bin/test`, and `ctest` commands from the repo root.
 - Unit tests (no `/dev/fuse`): from `daemon/`, run `go test -mod=readonly -race -count=1 ./...` (or `-mod=vendor` if vendored); from the repo root, run `ctest --test-dir build -L unit`.
-- Live FUSE tests (build tag `fuse`): from `daemon/`, run `go test -mod=readonly -tags=fuse -count=1 -timeout=60s -run TestFUSE ./...` (or `-mod=vendor` if vendored); from the repo root, run `ctest --test-dir build -L fuse`.
+- Live FUSE tests (build tag `fuse`): from `daemon/`, run `go test -mod=readonly -tags=fuse -count=1 -timeout=60s -run TestFUSE ./...` (or `-mod=vendor` if vendored); from the repo root, run `ctest --test-dir build -L fuse`. Name every `//go:build fuse` test `TestFUSE...` (for example `TestFUSE_INV_...`) because both CTest and CI filter with `-run TestFUSE`.
 - Set `OMAGDRIVE_REQUIRE_FUSE=1` when `/dev/fuse` must be present and mount failure must fail the run rather than skip.
 
 ## Subsystem invariants

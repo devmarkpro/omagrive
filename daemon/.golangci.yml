@@ -24,6 +24,9 @@ linters:
         - pattern: '^fs\.Inode\.Notify(Content|Entry|Delete)$'
           pkg: '^github\.com/hanwen/go-fuse/v2/fs$'
           msg: "INV-FUSE-01: Route FUSE kernel invalidations exclusively through the async invalidator package."
+        - pattern: '^fuse\.Server\.(Inode|Entry|Delete)Notify$'
+          pkg: '^github\.com/hanwen/go-fuse/v2/fuse$'
+          msg: "INV-FUSE-01: Route FUSE kernel invalidations exclusively through the async invalidator package."
     depguard:
       rules:
         fuse-no-direct-drive:
@@ -36,11 +39,11 @@ linters:
               desc: "INV-FUSE-03: FUSE handlers must not import internal/drive directly; route reads through the bounded fetcher."
   exclusions:
     rules:
-      - path: internal/store/db\.go$
+      - path: '(^|/)internal/store/db\.go$'
         linters:
           - forbidigo
         text: "INV-STORE-02"
-      - path: internal/fs/notify\.go$
+      - path: '(^|/)internal/fs/notify\.go$'
         linters:
           - forbidigo
         text: "INV-FUSE-01"

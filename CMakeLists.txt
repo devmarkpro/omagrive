@@ -9,6 +9,9 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
+if(NOT IS_ABSOLUTE "${CMAKE_INSTALL_PREFIX}")
+  message(FATAL_ERROR "CMAKE_INSTALL_PREFIX must be an absolute path (got '${CMAKE_INSTALL_PREFIX}'). Reconfigure with an absolute prefix such as -DCMAKE_INSTALL_PREFIX=\"$HOME/.local\".")
+endif()
 include(GNUInstallDirs)
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 DBus Test)
 find_program(GO_EXECUTABLE go REQUIRED)
@@ -72,7 +75,7 @@ add_test(NAME qmllint
 set_tests_properties(qmllint PROPERTIES LABELS "gui")
 
 add_test(NAME go_unit_tests
-  COMMAND "${GO_EXECUTABLE}" test "${OMAGDRIVE_GO_MOD_FLAG}" -count=1 ./...
+  COMMAND "${GO_EXECUTABLE}" test "${OMAGDRIVE_GO_MOD_FLAG}" -race -count=1 ./...
   WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/daemon"
 )
 set_tests_properties(go_unit_tests PROPERTIES LABELS "unit")

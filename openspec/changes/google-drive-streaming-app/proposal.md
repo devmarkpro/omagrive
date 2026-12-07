@@ -31,5 +31,5 @@ Multi-terabyte Google Drive accounts cannot be synced in full to a local laptop 
 - New repository layout combining the `omarchy-make-app` C++/Qt Quick/CMake app (`src/`, `tests/`, `share/`, `bin/`) with a single Go module (`daemon/`) building `omagdrive-daemon` and `omagdrive-ctl`, plus Folio plugin assets (`folio-plugin/`).
 - Runtime dependencies: Qt 6 (`qt6-base`, `qt6-declarative`, `qt6-svg`, `qt6-wayland`), `fuse3`, `xdg-utils` (all standard on Omarchy; SQLite is embedded via pure-Go `modernc.org/sqlite`).
 - Build-time dependencies: `cmake`, `base-devel`, `go` (Go compiles standalone binaries; no Go runtime or `rclone` binary is required at runtime).
-- Local user installation installs binaries, `.desktop` files, MIME types, `systemd --user` service, and the Folio plugin under `~/.local/` via `cmake --install build --prefix ~/.local`.
+- Local user installation configures CMake with `-DCMAKE_INSTALL_PREFIX="$HOME/.local"` before building and installing (`cmake -B build -DCMAKE_INSTALL_PREFIX="$HOME/.local" && cmake --build build && cmake --install build`), placing binaries, `.desktop` files, MIME types, `systemd --user` service, and the Folio plugin under `~/.local/`.
 - Git workflow: `main` on `devmarkpro/omagrive` is ruleset-protected, so all work lands via feature branch and pull request.

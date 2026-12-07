@@ -456,10 +456,12 @@ private slots:
             // The caption reads on the accent: black on the fallback yellow.
             auto *button = item(window->contentItem(), "countButton");
             QVERIFY(button);
-            QCOMPARE(button->property("contentItem").value<QQuickItem *>()->property("color").value<QColor>(),
-                     theme.accentForeground());
+            auto *label = button->property("contentItem").value<QQuickItem *>();
+            QVERIFY(label);
+            QCOMPARE(label->property("color").value<QColor>(), theme.accentForeground());
 
             auto *help = window->findChild<QObject *>("help");
+            QVERIFY(help);
             QTest::keyClick(window, '?');
             QTRY_VERIFY(help->property("opened").toBool());
             // A Material popup animates out: `opened` drops at once, `visible` after.

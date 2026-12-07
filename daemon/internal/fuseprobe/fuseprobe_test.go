@@ -127,6 +127,10 @@ func TestFUSEMountSmoke(t *testing.T) {
 	case <-readDone:
 	case <-time.After(5 * time.Second):
 		_ = exec.Command("fusermount3", "-uz", mnt).Run()
+		select {
+		case <-readDone:
+		case <-time.After(2 * time.Second):
+		}
 		t.Fatal("timed out reading from live FUSE mount")
 	}
 	if readErr != nil {
