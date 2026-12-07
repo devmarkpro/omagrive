@@ -90,7 +90,7 @@ func ResolvePaths() (Paths, error) {
 	} else if xdgRuntime := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); xdgRuntime != "" && filepath.IsAbs(xdgRuntime) {
 		runtimeDir = filepath.Join(filepath.Clean(xdgRuntime), appDirName)
 	} else {
-		runtimeDir = filepath.Join(os.TempDir(), appDirName+"-"+strconv.Itoa(os.Getuid()))
+		runtimeDir = filepath.Join(os.TempDir(), appDirName+"-"+strconv.Itoa(os.Geteuid()))
 	}
 
 	var mountDir string

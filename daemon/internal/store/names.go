@@ -27,7 +27,7 @@ const (
 // preserving the caller's original drive_name separately in SQLite.
 func EscapePOSIXName(driveName, extSuffix string) string {
 	sanitizedBase := sanitizeNameSegment(driveName)
-	sanitizedExt := sanitizeNameSegmentRaw(extSuffix)
+	sanitizedExt := sanitizeNameSegment(extSuffix)
 
 	switch sanitizedBase {
 	case "":
@@ -89,10 +89,6 @@ func IsValidPOSIXName(name string) bool {
 }
 
 func sanitizeNameSegment(s string) string {
-	return sanitizeNameSegmentRaw(s)
-}
-
-func sanitizeNameSegmentRaw(s string) string {
 	if s == "" {
 		return ""
 	}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -13,6 +14,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -67,9 +70,14 @@ func (c Config) normalize() (Config, error) {
 	if c.PollIntervalSec == 0 {
 		c.PollIntervalSec = DefaultPollIntervalSec
 	}
-	c.LogLevel = strings.TrimSpace(c.LogLevel)
+	c.LogLevel = strings.ToLower(strings.TrimSpace(c.LogLevel))
 	if c.LogLevel == "" {
 		c.LogLevel = DefaultLogLevel
+	}
+	switch c.LogLevel {
+	case "debug", "info", "warn", "error":
+	default:
+		return Config{}, fmt.Errorf("%w: unsupported log_level %q", ErrInvalidConfig, c.LogLevel)
 	}
 	if c.AccountID != "" {
 		if err := ValidateAccountID(c.AccountID); err != nil {
@@ -262,6 +270,11 @@ func (m *Manager) LoadToken() (Token, error) {
 	if err := json.Unmarshal(data, &tok); err != nil {
 		return Token{}, fmt.Errorf("parse token: %w", err)
 	}
+	if tok.AccountID != "" {
+		if err := ValidateAccountID(tok.AccountID); err != nil {
+			return Token{}, fmt.Errorf("token account_id: %w", err)
+		}
+	}
 	return tok, nil
 }
 
@@ -338,6 +351,9 @@ func verifyDirNoSymlink(dir string) error {
 			return fmt.Errorf("directory %s is owned by uid %d, expected %d", dir, st.Uid, uid)
 		}
 	}
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		return fmt.Errorf("state directory %s has overly permissive mode %04o; expected 0700", dir, perm)
+	}
 	return nil
 }
 
@@ -359,8 +375,15 @@ func ensureSecureDir(dir string, mode os.FileMode, rejectSymlink bool) error {
 		}
 	}
 
-	if rejectSymlink && info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("%w: %s", ErrSymlinkPath, dir)
+	isSymlink := info.Mode()&os.ModeSymlink != 0
+	if isSymlink {
+		if rejectSymlink {
+			return fmt.Errorf("%w: %s", ErrSymlinkPath, dir)
+		}
+		info, err = os.Stat(dir)
+		if err != nil {
+			return fmt.Errorf("stat symlinked directory %s: %w", dir, err)
+		}
 	}
 	if !info.IsDir() {
 		return fmt.Errorf("%s is not a directory", dir)
@@ -373,7 +396,7 @@ func ensureSecureDir(dir string, mode os.FileMode, rejectSymlink bool) error {
 			}
 		}
 	}
-	if info.Mode().Perm() != mode {
+	if !isSymlink && info.Mode().Perm() != mode {
 		if chErr := os.Chmod(dir, mode); chErr != nil {
 			return fmt.Errorf("chmod %s: %w", dir, chErr)
 		}
@@ -382,23 +405,42 @@ func ensureSecureDir(dir string, mode os.FileMode, rejectSymlink bool) error {
 }
 
 func readRegularFile(path string, rejectSymlink bool) ([]byte, error) {
-	info, err := os.Lstat(path)
+	if rejectSymlink {
+		cleanPath := filepath.Clean(path)
+		fd, err := unix.Open(cleanPath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			if errors.Is(err, unix.ELOOP) {
+				return nil, fmt.Errorf("%w: %s", ErrSymlinkPath, path)
+			}
+			if errors.Is(err, unix.ENOENT) {
+				return nil, fmt.Errorf("open %s: %w", path, os.ErrNotExist)
+			}
+			return nil, fmt.Errorf("open %s: %w", path, err)
+		}
+		if fd < 0 {
+			return nil, fmt.Errorf("invalid fd %d opening %s", fd, path)
+		}
+		f := os.NewFile(uintptr(fd), cleanPath)
+		defer func() { _ = f.Close() }()
+
+		info, err := f.Stat()
+		if err != nil {
+			return nil, fmt.Errorf("stat %s: %w", path, err)
+		}
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("%s is not a regular file", path)
+		}
+		return io.ReadAll(f)
+	}
+
+	info, err := os.Stat(path)
 	if err != nil {
 		return nil, err
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		if rejectSymlink {
-			return nil, fmt.Errorf("%w: %s", ErrSymlinkPath, path)
-		}
-		info, err = os.Stat(path)
-		if err != nil {
-			return nil, err
-		}
 	}
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s is not a regular file", path)
 	}
-	// #nosec G304 -- path is resolved inside Manager from validated config/state Paths.
+	// #nosec G304 -- path is resolved inside Manager from validated config Paths.
 	return os.ReadFile(filepath.Clean(path))
 }
 

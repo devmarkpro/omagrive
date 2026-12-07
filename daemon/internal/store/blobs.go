@@ -20,8 +20,13 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// ChunkSize is the 4 MiB aligned streaming/sparse cache block size.
-const ChunkSize int64 = 4 * 1024 * 1024
+const (
+	// ChunkSize is the 4 MiB aligned streaming/sparse cache block size.
+	ChunkSize int64 = 4 * 1024 * 1024
+	// maxChunkIndex guarantees both chunkIndex*ChunkSize and (chunkIndex+1)*ChunkSize
+	// stay within int64 file offset limits.
+	maxChunkIndex int64 = (math.MaxInt64 - ChunkSize) / ChunkSize
+)
 
 var (
 	// ErrChunkNotCached indicates the requested chunk is not recorded in SQLite.
@@ -42,8 +47,9 @@ type BlobStore struct {
 	reconcileMu sync.RWMutex
 	nodeMu      [64]sync.Mutex
 
-	// Test-only hook invoked after blob fsync and before SQLite commit in WriteChunk.
-	faultBeforeCommit func(nodeID, chunkIndex int64) error
+	// Test-only hooks for crash-ordering verification (INV-STORE-01).
+	faultBeforeCommit         func(nodeID, chunkIndex int64) error
+	faultBeforePunchFallocate func(nodeID, chunkIndex int64) error
 }
 
 // NewBlobStore ensures blobsDir exists as a non-symlink 0700 directory and
@@ -130,7 +136,7 @@ func (b *BlobStore) WriteChunk(ctx context.Context, nodeID, chunkIndex int64, da
 	if len(data) == 0 || int64(len(data)) > ChunkSize {
 		return fmt.Errorf("invalid chunk length %d (must be 1..%d)", len(data), ChunkSize)
 	}
-	if chunkIndex > math.MaxInt64/ChunkSize {
+	if chunkIndex > maxChunkIndex {
 		return fmt.Errorf("chunkIndex %d overflows file offset", chunkIndex)
 	}
 
@@ -223,7 +229,7 @@ func (b *BlobStore) ReadChunk(ctx context.Context, nodeID, chunkIndex, length in
 	if length < 0 || length > ChunkSize {
 		return nil, fmt.Errorf("invalid read length %d (must be 0..%d)", length, ChunkSize)
 	}
-	if chunkIndex > math.MaxInt64/ChunkSize {
+	if chunkIndex > maxChunkIndex {
 		return nil, fmt.Errorf("chunkIndex %d overflows file offset", chunkIndex)
 	}
 
@@ -293,14 +299,15 @@ func (b *BlobStore) hasChunkLocked(ctx context.Context, nodeID, chunkIndex int64
 	return exists, nil
 }
 
-// PunchHole reclaims allocated disk blocks for chunkIndex via
-// FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE while keeping open file descriptors
-// intact (INV-DATA-02), then removes the chunk row from SQLite.
+// PunchHole commits deletion of (nodeID, chunkIndex) from SQLite (refusing
+// dirty nodes per INV-DATA-02) before reclaiming disk blocks via
+// FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE so a crash never leaves a zeroed
+// hole marked cached in SQLite (INV-STORE-01).
 func (b *BlobStore) PunchHole(ctx context.Context, nodeID, chunkIndex int64) error {
 	if chunkIndex < 0 {
 		return fmt.Errorf("negative chunkIndex %d", chunkIndex)
 	}
-	if chunkIndex > math.MaxInt64/ChunkSize {
+	if chunkIndex > maxChunkIndex {
 		return fmt.Errorf("chunkIndex %d overflows file offset", chunkIndex)
 	}
 
@@ -320,7 +327,42 @@ func (b *BlobStore) PunchHole(ctx context.Context, nodeID, chunkIndex int64) err
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("blob %s is not a regular file", path)
 		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("lstat blob %d: %w", nodeID, statErr)
+	}
 
+	tx, err := b.store.Writer().BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin delete chunk tx for node %d: %w", nodeID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var dirty int
+	qErr := tx.QueryRowContext(ctx, `SELECT dirty FROM nodes WHERE node_id = ?`, nodeID).Scan(&dirty)
+	if errors.Is(qErr, sql.ErrNoRows) {
+		return fmt.Errorf("%w: node_id %d: %w", ErrNotFound, nodeID, sql.ErrNoRows)
+	}
+	if qErr != nil {
+		return fmt.Errorf("query dirty state for node %d: %w", nodeID, qErr)
+	}
+	if dirty != 0 {
+		return fmt.Errorf("cannot punch hole on dirty node %d", nodeID)
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM chunks WHERE node_id = ? AND chunk_index = ?`, nodeID, chunkIndex); err != nil {
+		return fmt.Errorf("delete chunk (%d, %d): %w", nodeID, chunkIndex, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit delete chunk (%d, %d): %w", nodeID, chunkIndex, err)
+	}
+
+	if b.faultBeforePunchFallocate != nil {
+		if err := b.faultBeforePunchFallocate(nodeID, chunkIndex); err != nil {
+			return err
+		}
+	}
+
+	if statErr == nil {
 		// #nosec G304 -- path is strictly <blobsDir>/<int64 node_id>.
 		f, err := os.OpenFile(path, os.O_RDWR, 0o600)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -347,21 +389,6 @@ func (b *BlobStore) PunchHole(ctx context.Context, nodeID, chunkIndex int64) err
 				return fmt.Errorf("sync/close blob %d after hole punch: %w", nodeID, err)
 			}
 		}
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return fmt.Errorf("lstat blob %d: %w", nodeID, statErr)
-	}
-
-	tx, err := b.store.Writer().BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin delete chunk tx for node %d: %w", nodeID, err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	if _, err := tx.ExecContext(ctx, `DELETE FROM chunks WHERE node_id = ? AND chunk_index = ?`, nodeID, chunkIndex); err != nil {
-		return fmt.Errorf("delete chunk (%d, %d): %w", nodeID, chunkIndex, err)
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit delete chunk (%d, %d): %w", nodeID, chunkIndex, err)
 	}
 	return nil
 }
@@ -461,7 +488,7 @@ func (b *BlobStore) Reconcile(ctx context.Context) error {
 			return fmt.Errorf("scan chunk for reconcile: %w", scanErr)
 		}
 
-		if nodeID <= RootNodeID || chunkIdx < 0 || chunkIdx > math.MaxInt64/ChunkSize {
+		if nodeID <= RootNodeID || chunkIdx < 0 || chunkIdx > maxChunkIndex {
 			stale = append(stale, chunkKey{nodeID: nodeID, chunkIndex: chunkIdx})
 			continue
 		}
@@ -562,6 +589,14 @@ func (b *BlobStore) Reconcile(ctx context.Context) error {
 				return fmt.Errorf("remove clean unrecorded/trashed blob %s: %w", entryPath, rmErr)
 			}
 			removedAny = true
+			continue
+		}
+
+		// Clean active blob with cached chunks: punch holes for any allocated
+		// chunk extents absent from SQLite (e.g., crash after PunchHole DB commit
+		// before Fallocate, or partial WriteChunk crash on an existing blob).
+		if punchErr := b.reclaimUncachedCleanExtents(ctx, nodeID, entryPath); punchErr != nil {
+			return punchErr
 		}
 	}
 
@@ -571,6 +606,92 @@ func (b *BlobStore) Reconcile(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func (b *BlobStore) reclaimUncachedCleanExtents(ctx context.Context, nodeID int64, path string) error {
+	sz := regularBlobSize(path)
+	if sz <= 0 {
+		return nil
+	}
+
+	rows, err := b.store.Reader().QueryContext(ctx, `SELECT chunk_index FROM chunks WHERE node_id = ?`, nodeID)
+	if err != nil {
+		return fmt.Errorf("query chunks for extent reconcile on node %d: %w", nodeID, err)
+	}
+	present := make(map[int64]struct{})
+	for rows.Next() {
+		var idx int64
+		if scanErr := rows.Scan(&idx); scanErr != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan chunk during extent reconcile on node %d: %w", nodeID, scanErr)
+		}
+		present[idx] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate chunks during extent reconcile on node %d: %w", nodeID, err)
+	}
+	_ = rows.Close()
+
+	// #nosec G304 -- path is strictly <blobsDir>/<int64 node_id>.
+	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("open blob %d for extent reconcile: %w", nodeID, err)
+	}
+	fd := f.Fd()
+	if fd > math.MaxInt {
+		_ = f.Close()
+		return fmt.Errorf("fd %d exceeds int range", fd)
+	}
+
+	punched := false
+	lastSlot := (sz - 1) / ChunkSize
+	for pos := int64(0); pos < sz; {
+		dataPos, seekErr := unix.Seek(int(fd), pos, unix.SEEK_DATA)
+		if errors.Is(seekErr, unix.ENXIO) {
+			break
+		}
+		if seekErr != nil {
+			// Filesystem without SEEK_DATA support: fall back to checking slot range.
+			for idx := pos / ChunkSize; idx <= lastSlot && idx <= maxChunkIndex; idx++ {
+				if _, ok := present[idx]; ok {
+					continue
+				}
+				if fallocErr := unix.Fallocate(int(fd), unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, idx*ChunkSize, ChunkSize); fallocErr != nil {
+					_ = f.Close()
+					return fmt.Errorf("punch orphaned chunk %d of node %d: %w", idx, nodeID, fallocErr)
+				}
+				punched = true
+			}
+			break
+		}
+
+		chunkIdx := dataPos / ChunkSize
+		if chunkIdx > maxChunkIndex {
+			break
+		}
+		if _, ok := present[chunkIdx]; !ok {
+			if fallocErr := unix.Fallocate(int(fd), unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, chunkIdx*ChunkSize, ChunkSize); fallocErr != nil {
+				_ = f.Close()
+				return fmt.Errorf("punch orphaned chunk %d of node %d: %w", chunkIdx, nodeID, fallocErr)
+			}
+			punched = true
+		}
+		if chunkIdx >= lastSlot {
+			break
+		}
+		pos = (chunkIdx + 1) * ChunkSize
+	}
+
+	var syncErr error
+	if punched {
+		syncErr = f.Sync()
+	}
+	closeErr := f.Close()
+	return errors.Join(syncErr, closeErr)
 }
 
 // ReclaimTrashedOrRemoved clears direct_pin on nodeID and deletes its blob and
@@ -639,7 +760,7 @@ func (b *BlobStore) ReclaimTrashedOrRemoved(ctx context.Context, nodeID int64) e
 
 // VerifyFullHydrationMD5 verifies every expected chunk of nodeID is cached in
 // SQLite and streams blobs/<node_id> up to node.Size bytes through MD5. On
-// checksum mismatch or truncation, it purges the corrupted blob and chunk rows.
+// checksum mismatch or truncation for clean files, it purges chunk rows and blob.
 func (b *BlobStore) VerifyFullHydrationMD5(ctx context.Context, nodeID int64, expectedMD5 string) error {
 	wantMD5 := strings.TrimSpace(expectedMD5)
 	if wantMD5 == "" {
@@ -655,7 +776,8 @@ func (b *BlobStore) VerifyFullHydrationMD5(ctx context.Context, nodeID int64, ex
 	defer unlock()
 
 	var size int64
-	if err := b.store.Reader().QueryRowContext(ctx, `SELECT size FROM nodes WHERE node_id = ?`, nodeID).Scan(&size); err != nil {
+	var dirty int
+	if err := b.store.Reader().QueryRowContext(ctx, `SELECT size, dirty FROM nodes WHERE node_id = ?`, nodeID).Scan(&size, &dirty); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("%w: node_id %d: %w", ErrNotFound, nodeID, sql.ErrNoRows)
 		}
@@ -667,7 +789,7 @@ func (b *BlobStore) VerifyFullHydrationMD5(ctx context.Context, nodeID int64, ex
 
 	var expectedChunks int64
 	if size > 0 {
-		expectedChunks = (size + ChunkSize - 1) / ChunkSize
+		expectedChunks = (size-1)/ChunkSize + 1
 	}
 
 	rows, err := b.store.Reader().QueryContext(
@@ -700,34 +822,35 @@ func (b *BlobStore) VerifyFullHydrationMD5(ctx context.Context, nodeID int64, ex
 		return fmt.Errorf("%w: node %d has %d of %d chunks", ErrIncompleteHydration, nodeID, nextChunk, expectedChunks)
 	}
 
+	handleMismatch := func(msg string) error {
+		if dirty != 0 {
+			return fmt.Errorf("%w: %s (dirty blob preserved)", ErrChecksumMismatch, msg)
+		}
+		if purgeErr := b.purgeCorruptedLocked(ctx, nodeID, path); purgeErr != nil {
+			return fmt.Errorf("%w: %s (purge failed: %v)", ErrChecksumMismatch, msg, purgeErr)
+		}
+		return fmt.Errorf("%w: %s", ErrChecksumMismatch, msg)
+	}
+
 	if size == 0 {
 		// #nosec G401 G501 -- Google Drive API v3 exposes md5Checksum for content verification.
 		emptySum := md5.Sum(nil)
 		actualHex := hex.EncodeToString(emptySum[:])
 		if !strings.EqualFold(actualHex, wantMD5) {
-			if purgeErr := b.purgeCorruptedLocked(ctx, nodeID, path); purgeErr != nil {
-				return fmt.Errorf("%w: node %d got %s want %s (purge failed: %v)", ErrChecksumMismatch, nodeID, actualHex, wantMD5, purgeErr)
-			}
-			return fmt.Errorf("%w: node %d got %s want %s", ErrChecksumMismatch, nodeID, actualHex, wantMD5)
+			return handleMismatch(fmt.Sprintf("node %d got %s want %s", nodeID, actualHex, wantMD5))
 		}
 		return nil
 	}
 
 	info, err := os.Lstat(path)
 	if err != nil {
-		if purgeErr := b.purgeCorruptedLocked(ctx, nodeID, path); purgeErr != nil {
-			return fmt.Errorf("%w: node %d stat blob: %v (purge failed: %v)", ErrChecksumMismatch, nodeID, err, purgeErr)
-		}
-		return fmt.Errorf("%w: node %d blob missing or unreadable: %v", ErrChecksumMismatch, nodeID, err)
+		return handleMismatch(fmt.Sprintf("node %d blob missing or unreadable: %v", nodeID, err))
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("%w: %s", ErrBlobSymlink, path)
 	}
 	if !info.Mode().IsRegular() || info.Size() < size {
-		if purgeErr := b.purgeCorruptedLocked(ctx, nodeID, path); purgeErr != nil {
-			return fmt.Errorf("%w: node %d truncated (%d < %d) (purge failed: %v)", ErrChecksumMismatch, nodeID, info.Size(), size, purgeErr)
-		}
-		return fmt.Errorf("%w: node %d blob size %d < expected %d", ErrChecksumMismatch, nodeID, info.Size(), size)
+		return handleMismatch(fmt.Sprintf("node %d blob size %d < expected %d", nodeID, info.Size(), size))
 	}
 
 	// #nosec G304 -- path is strictly <blobsDir>/<int64 node_id>.
@@ -741,40 +864,35 @@ func (b *BlobStore) VerifyFullHydrationMD5(ctx context.Context, nodeID int64, ex
 	_, copyErr := io.CopyN(h, f, size)
 	closeErr := f.Close()
 	if err := errors.Join(copyErr, closeErr); err != nil {
-		if purgeErr := b.purgeCorruptedLocked(ctx, nodeID, path); purgeErr != nil {
-			return fmt.Errorf("%w: hash blob %d: %v (purge failed: %v)", ErrChecksumMismatch, nodeID, err, purgeErr)
-		}
-		return fmt.Errorf("%w: hash blob %d: %v", ErrChecksumMismatch, nodeID, err)
+		return handleMismatch(fmt.Sprintf("hash blob %d: %v", nodeID, err))
 	}
 
 	actualHex := hex.EncodeToString(h.Sum(nil))
 	if !strings.EqualFold(actualHex, wantMD5) {
-		if purgeErr := b.purgeCorruptedLocked(ctx, nodeID, path); purgeErr != nil {
-			return fmt.Errorf("%w: node %d got %s want %s (purge failed: %v)", ErrChecksumMismatch, nodeID, actualHex, wantMD5, purgeErr)
-		}
-		return fmt.Errorf("%w: node %d got %s want %s", ErrChecksumMismatch, nodeID, actualHex, wantMD5)
+		return handleMismatch(fmt.Sprintf("node %d got %s want %s", nodeID, actualHex, wantMD5))
 	}
 	return nil
 }
 
 func (b *BlobStore) purgeCorruptedLocked(ctx context.Context, nodeID int64, path string) error {
-	rmErr := os.Remove(path)
-	if errors.Is(rmErr, os.ErrNotExist) {
-		rmErr = nil
-	}
-
+	// Commit SQLite chunk deletion before unlinking blob so crash recovery never
+	// exposes an unlinked file with stale cached chunk rows.
 	tx, err := b.store.Writer().BeginTx(ctx, nil)
 	if err != nil {
-		return errors.Join(rmErr, fmt.Errorf("begin purge chunks tx: %w", err))
+		return fmt.Errorf("begin purge chunks tx: %w", err)
 	}
 	if _, execErr := tx.ExecContext(ctx, `DELETE FROM chunks WHERE node_id = ?`, nodeID); execErr != nil {
 		_ = tx.Rollback()
-		return errors.Join(rmErr, fmt.Errorf("delete chunks for corrupted node %d: %w", nodeID, execErr))
+		return fmt.Errorf("delete chunks for corrupted node %d: %w", nodeID, execErr)
 	}
 	if commitErr := tx.Commit(); commitErr != nil {
-		return errors.Join(rmErr, fmt.Errorf("commit purge chunks for node %d: %w", nodeID, commitErr))
+		return fmt.Errorf("commit purge chunks for node %d: %w", nodeID, commitErr)
 	}
-	return rmErr
+
+	if rmErr := os.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+		return fmt.Errorf("remove corrupted blob %s: %w", path, rmErr)
+	}
+	return nil
 }
 
 func writeAtFull(f *os.File, data []byte, offset int64) error {

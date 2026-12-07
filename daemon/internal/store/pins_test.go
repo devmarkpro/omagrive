@@ -212,3 +212,75 @@ func TestINV_STORE_02_PinCycleGuardTerminates(t *testing.T) {
 		t.Fatalf("ListEffectivelyPinnedFiles on cycle = %+v, want [leaf]", eff)
 	}
 }
+
+func TestINV_STORE_02_TrashedAncestorAndPinRejection(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	grandparent, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(RootNodeID),
+		DriveID:     strPtr("gp"),
+		DriveName:   "Grandparent",
+		IsDir:       true,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+	})
+	if err != nil {
+		t.Fatalf("upsert grandparent: %v", err)
+	}
+	if err := st.SetDirectPin(ctx, grandparent.NodeID, true); err != nil {
+		t.Fatalf("pin grandparent: %v", err)
+	}
+
+	trashedMid, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(grandparent.NodeID),
+		DriveID:     strPtr("mid"),
+		DriveName:   "Mid",
+		IsDir:       true,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+		Trashed:     true,
+	})
+	if err != nil {
+		t.Fatalf("upsert trashedMid: %v", err)
+	}
+	childUnderTrashed, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(trashedMid.NodeID),
+		DriveID:     strPtr("child-tr"),
+		DriveName:   "child.bin",
+		Size:        100,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+	})
+	if err != nil {
+		t.Fatalf("upsert childUnderTrashed: %v", err)
+	}
+
+	// Trashed intermediate folder must cut off pin inheritance from pinned grandparent.
+	has, err := st.HasPinnedAncestor(ctx, childUnderTrashed.NodeID)
+	if err != nil {
+		t.Fatalf("HasPinnedAncestor: %v", err)
+	}
+	if has {
+		t.Fatal("HasPinnedAncestor = true across trashed intermediate ancestor, want false")
+	}
+	direct, inherited, err := st.IsEffectivelyPinned(ctx, childUnderTrashed.NodeID)
+	if err != nil || direct || inherited {
+		t.Fatalf("IsEffectivelyPinned = (%v, %v, %v), want (false, false, nil)", direct, inherited, err)
+	}
+	eff, err := st.ListEffectivelyPinnedFiles(ctx)
+	if err != nil {
+		t.Fatalf("ListEffectivelyPinnedFiles: %v", err)
+	}
+	if len(eff) != 0 {
+		t.Fatalf("ListEffectivelyPinnedFiles = %+v, want empty across trashed folder", eff)
+	}
+
+	// Pinning a trashed node directly must be rejected.
+	if err := st.SetDirectPin(ctx, trashedMid.NodeID, true); err == nil {
+		t.Fatal("SetDirectPin unexpectedly succeeded on trashed node")
+	}
+}

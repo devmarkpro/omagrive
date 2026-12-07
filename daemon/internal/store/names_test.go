@@ -278,3 +278,51 @@ func TestINV_STORE_02_StableDuplicateAllocation(t *testing.T) {
 		t.Fatalf("restored d2.LocalName = %q, want Report (4).txt", d2Restored.LocalName)
 	}
 }
+
+func TestINV_STORE_02_MimeChangePreservesLocalName(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	first, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(RootNodeID),
+		DriveID:     strPtr("mime-1"),
+		DriveName:   "data",
+		MimeType:    "application/octet-stream",
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+	})
+	if err != nil {
+		t.Fatalf("upsert first: %v", err)
+	}
+	second, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(RootNodeID),
+		DriveID:     strPtr("mime-2"),
+		DriveName:   "data",
+		MimeType:    "application/octet-stream",
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+	})
+	if err != nil {
+		t.Fatalf("upsert second: %v", err)
+	}
+	if first.LocalName != "data" || second.LocalName != "data (2)" {
+		t.Fatalf("unexpected initial names: %q, %q", first.LocalName, second.LocalName)
+	}
+
+	// Trash first so "data" becomes free, then change MIME type of second;
+	// regular MIME change must NOT swap second's existing local_name.
+	first.Trashed = true
+	if _, err := st.UpsertNode(ctx, first); err != nil {
+		t.Fatalf("trash first: %v", err)
+	}
+	second.MimeType = "text/plain"
+	updated, err := st.UpsertNode(ctx, second)
+	if err != nil {
+		t.Fatalf("update second MimeType: %v", err)
+	}
+	if updated.LocalName != "data (2)" {
+		t.Fatalf("MIME change mutated local_name to %q, want data (2)", updated.LocalName)
+	}
+}

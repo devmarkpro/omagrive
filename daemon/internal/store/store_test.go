@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
@@ -441,5 +442,132 @@ func TestINV_STORE_02_BatchedAccessFlushAndClose(t *testing.T) {
 	}
 	if persisted.LastAccessed != tsOnClose {
 		t.Fatalf("LastAccessed after Close() = %d, want %d", persisted.LastAccessed, tsOnClose)
+	}
+}
+
+func TestINV_STORE_02_OpenDirectoryHardening(t *testing.T) {
+	base := t.TempDir()
+
+	realDir := filepath.Join(base, "real-acct")
+	if err := os.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll realDir: %v", err)
+	}
+	symDir := filepath.Join(base, "sym-acct")
+	if err := os.Symlink(realDir, symDir); err != nil {
+		t.Fatalf("Symlink symDir: %v", err)
+	}
+	if _, err := Open(filepath.Join(symDir, "index.db")); !errors.Is(err, ErrBlobSymlink) {
+		t.Fatalf("Open on symlinked parent dir err = %v, want ErrBlobSymlink", err)
+	}
+
+	permDir := filepath.Join(base, "permissive-acct")
+	if err := os.MkdirAll(permDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll permDir: %v", err)
+	}
+	if err := os.Chmod(permDir, 0o755); err != nil {
+		t.Fatalf("Chmod 0755: %v", err)
+	}
+	st, err := Open(filepath.Join(permDir, "index.db"))
+	if err != nil {
+		t.Fatalf("Open on 0755 dir: %v", err)
+	}
+	_ = st.Close()
+	info, err := os.Lstat(permDir)
+	if err != nil {
+		t.Fatalf("Lstat permDir: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o700 {
+		t.Fatalf("Open did not tighten parent dir to 0700: got %04o", got)
+	}
+}
+
+func TestINV_DATA_03_UpsertDirtyNodePreservesLocalState(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	otherFolder, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(RootNodeID),
+		DriveID:     strPtr("drv-other-folder"),
+		DriveName:   "Other",
+		IsDir:       true,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+	})
+	if err != nil {
+		t.Fatalf("upsert otherFolder: %v", err)
+	}
+
+	orig, err := st.UpsertNode(ctx, Node{
+		ParentID:         intPtr(RootNodeID),
+		DriveID:          strPtr("drv-dirty-conflict"),
+		DriveName:        "notes.txt",
+		MimeType:         "text/plain",
+		Size:             100,
+		MTime:            1000,
+		CanEdit:          true,
+		CanDownload:      true,
+		CanTrash:         true,
+		BaseRevisionID:   "rev-base",
+		BaseMD5:          "md5-base",
+		RemoteRevisionID: "rev-base",
+		RemoteMD5:        "md5-base",
+		WebViewLink:      "https://drive.google.com/file/d/old",
+	})
+	if err != nil {
+		t.Fatalf("upsert orig: %v", err)
+	}
+
+	// Simulate local dirty edit (modified size, mtime, local_name, dirty=1).
+	if _, err := st.Writer().ExecContext(
+		ctx,
+		`UPDATE nodes SET dirty = 1, size = 250, mtime = 2000, local_name = 'notes-local.txt' WHERE node_id = ?`,
+		orig.NodeID,
+	); err != nil {
+		t.Fatalf("mark dirty: %v", err)
+	}
+
+	// Apply remote change via UpsertNode: local state and base_* must stay untouched,
+	// while remote_* and capabilities update and remote_changed = 1 (INV-DATA-03).
+	updated, err := st.UpsertNode(ctx, Node{
+		ParentID:         intPtr(otherFolder.NodeID),
+		DriveID:          strPtr("drv-dirty-conflict"),
+		DriveName:        "notes-remote.txt",
+		MimeType:         "text/markdown",
+		Size:             999,
+		MTime:            9999,
+		CanEdit:          false,
+		CanDownload:      true,
+		CanTrash:         false,
+		BaseRevisionID:   "rev-should-not-overwrite",
+		BaseMD5:          "md5-should-not-overwrite",
+		RemoteRevisionID: "rev-remote-2",
+		RemoteMD5:        "md5-remote-2",
+		WebViewLink:      "https://drive.google.com/file/d/new",
+	})
+	if err != nil {
+		t.Fatalf("remote UpsertNode on dirty node: %v", err)
+	}
+
+	if updated.ParentID == nil || *updated.ParentID != RootNodeID {
+		t.Fatalf("dirty node ParentID changed to %v, want %d", updated.ParentID, RootNodeID)
+	}
+	if updated.DriveName != "notes.txt" || updated.LocalName != "notes-local.txt" {
+		t.Fatalf("dirty node names overwritten: drive=%q local=%q", updated.DriveName, updated.LocalName)
+	}
+	if updated.Size != 250 || updated.MTime != 2000 {
+		t.Fatalf("dirty node size/mtime overwritten: size=%d mtime=%d", updated.Size, updated.MTime)
+	}
+	if updated.BaseRevisionID != "rev-base" || updated.BaseMD5 != "md5-base" {
+		t.Fatalf("dirty node base_* overwritten: rev=%q md5=%q", updated.BaseRevisionID, updated.BaseMD5)
+	}
+	if !updated.Dirty || !updated.RemoteChanged {
+		t.Fatalf("expected Dirty=true and RemoteChanged=true, got dirty=%v remoteChanged=%v", updated.Dirty, updated.RemoteChanged)
+	}
+	if updated.RemoteRevisionID != "rev-remote-2" || updated.RemoteMD5 != "md5-remote-2" {
+		t.Fatalf("remote_* not updated: rev=%q md5=%q", updated.RemoteRevisionID, updated.RemoteMD5)
+	}
+	if updated.CanEdit || updated.CanTrash || updated.WebViewLink != "https://drive.google.com/file/d/new" {
+		t.Fatalf("capabilities/link not updated on dirty node: %+v", updated)
 	}
 }

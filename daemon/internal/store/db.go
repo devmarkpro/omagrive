@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -90,8 +89,8 @@ func Open(dbPath string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve db path: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Dir(absPath), 0o700); err != nil {
-		return nil, fmt.Errorf("create db parent dir: %w", err)
+	if err := ensurePrivateDir(filepath.Dir(absPath)); err != nil {
+		return nil, fmt.Errorf("prepare db parent dir: %w", err)
 	}
 
 	writerDSN, readerDSN := buildDSNs(absPath)
@@ -546,10 +545,39 @@ func (s *Store) UpsertNode(ctx context.Context, n Node) (Node, error) {
 		return out, nil
 	}
 
+	if existing.Dirty {
+		// INV-DATA-03: Applying a remote change to a dirty node never overwrites
+		// its local name/parent/size/mtime or base_revision_id/base_md5; it only
+		// updates remote head metadata/capabilities and marks remote_changed = 1.
+		_, updErr := tx.ExecContext(
+			ctx,
+			`UPDATE nodes SET
+				can_edit = ?, can_download = ?, can_trash = ?,
+				remote_revision_id = ?, remote_md5 = ?,
+				remote_changed = 1, web_view_link = ?
+			WHERE node_id = ?`,
+			boolToInt(n.CanEdit), boolToInt(n.CanDownload), boolToInt(n.CanTrash),
+			n.RemoteRevisionID, n.RemoteMD5, n.WebViewLink,
+			existing.NodeID,
+		)
+		if updErr != nil {
+			return Node{}, fmt.Errorf("update dirty drive node %q: %w", *n.DriveID, updErr)
+		}
+
+		out, getErr := getNodeWith(ctx, tx, existing.NodeID)
+		if getErr != nil {
+			return Node{}, getErr
+		}
+		if commitErr := tx.Commit(); commitErr != nil {
+			return Node{}, fmt.Errorf("commit dirty upsert update: %w", commitErr)
+		}
+		return out, nil
+	}
+
 	sameParent := existing.ParentID != nil && *existing.ParentID == *n.ParentID
 	sameSource := existing.DriveName == n.DriveName &&
 		existing.IsWorkspaceStub == n.IsWorkspaceStub &&
-		existing.MimeType == n.MimeType
+		workspaceStubExtension(existing) == workspaceStubExtension(n)
 	explicitRename := n.LocalName != "" && n.LocalName != existing.LocalName
 	reactivated := existing.Trashed && !n.Trashed
 

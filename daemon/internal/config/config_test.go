@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/oauth2"
 )
 
 func testPaths(t *testing.T) Paths {
@@ -160,6 +162,67 @@ func TestINV_SEC_01_RejectSymlinkStateDirAndFiles(t *testing.T) {
 	if err := mgr2.ClearToken(); !errors.Is(err, ErrSymlinkPath) {
 		t.Fatalf("ClearToken on symlink token.json err = %v, want ErrSymlinkPath", err)
 	}
+
+	// Symlinked credentials.json must also be rejected on load/save/clear.
+	if err := os.Symlink(decoy, paths2.CredentialsFilePath()); err != nil {
+		t.Fatalf("Symlink credentials.json: %v", err)
+	}
+	if _, err := mgr2.LoadCredentials(); !errors.Is(err, ErrSymlinkPath) {
+		t.Fatalf("LoadCredentials on symlink credentials.json err = %v, want ErrSymlinkPath", err)
+	}
+	if err := mgr2.SaveCredentials(creds); !errors.Is(err, ErrSymlinkPath) {
+		t.Fatalf("SaveCredentials on symlink credentials.json err = %v, want ErrSymlinkPath", err)
+	}
+	if err := mgr2.ClearCredentials(); !errors.Is(err, ErrSymlinkPath) {
+		t.Fatalf("ClearCredentials on symlink credentials.json err = %v, want ErrSymlinkPath", err)
+	}
+
+	// Overly permissive StateDir (0755) must be rejected on LoadCredentials/LoadToken.
+	paths3 := testPaths(t)
+	mgr3 := NewManager(paths3)
+	if err := mgr3.SaveCredentials(creds); err != nil {
+		t.Fatalf("SaveCredentials mgr3: %v", err)
+	}
+	if err := mgr3.SaveToken(Token{AccessToken: "at", RefreshToken: "rt", AccountID: "acct-3"}); err != nil {
+		t.Fatalf("SaveToken mgr3: %v", err)
+	}
+	if err := os.Chmod(paths3.StateDir, 0o755); err != nil {
+		t.Fatalf("Chmod StateDir 0755: %v", err)
+	}
+	if _, err := mgr3.LoadCredentials(); err == nil {
+		t.Fatal("LoadCredentials on 0755 StateDir unexpectedly succeeded")
+	}
+	if _, err := mgr3.LoadToken(); err == nil {
+		t.Fatal("LoadToken on 0755 StateDir unexpectedly succeeded")
+	}
+	// Restore 0700 and corrupt token.json with traversal account_id -> LoadToken rejects.
+	if err := os.Chmod(paths3.StateDir, 0o700); err != nil {
+		t.Fatalf("Chmod StateDir 0700: %v", err)
+	}
+	if err := os.WriteFile(paths3.TokenFilePath(), []byte(`{"access_token":"at","account_id":"../evil"}`), 0o600); err != nil {
+		t.Fatalf("write invalid account_id token: %v", err)
+	}
+	if _, err := mgr3.LoadToken(); !errors.Is(err, ErrInvalidAccountID) {
+		t.Fatalf("LoadToken invalid account_id err = %v, want ErrInvalidAccountID", err)
+	}
+
+	// Symlinked ConfigDir (e.g. stowed dotfiles) must work cleanly without chmodding the symlink.
+	stowTarget := filepath.Join(base, "stow-config")
+	if err := os.MkdirAll(stowTarget, 0o755); err != nil {
+		t.Fatalf("MkdirAll stowTarget: %v", err)
+	}
+	paths4 := testPaths(t)
+	paths4.ConfigDir = filepath.Join(base, "sym-config")
+	if err := os.Symlink(stowTarget, paths4.ConfigDir); err != nil {
+		t.Fatalf("Symlink ConfigDir: %v", err)
+	}
+	mgr4 := NewManager(paths4)
+	if err := mgr4.SaveConfig(DefaultConfig()); err != nil {
+		t.Fatalf("SaveConfig on symlinked ConfigDir: %v", err)
+	}
+	if _, err := mgr4.LoadConfig(); err != nil {
+		t.Fatalf("LoadConfig on symlinked ConfigDir: %v", err)
+	}
 }
 
 func TestINV_SEC_01_ConfigDefaultsAndRoundTrip(t *testing.T) {
@@ -181,7 +244,7 @@ func TestINV_SEC_01_ConfigDefaultsAndRoundTrip(t *testing.T) {
 		t.Fatalf("LogLevel = %q, want %q", cfg.LogLevel, DefaultLogLevel)
 	}
 
-	// Negative settings fail validation.
+	// Negative or invalid settings fail validation.
 	badCfg := cfg
 	badCfg.CacheLimitBytes = -1
 	if err := mgr.SaveConfig(badCfg); !errors.Is(err, ErrInvalidConfig) {
@@ -192,14 +255,19 @@ func TestINV_SEC_01_ConfigDefaultsAndRoundTrip(t *testing.T) {
 	if err := mgr.SaveConfig(badCfg); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("SaveConfig negative poll interval err = %v, want ErrInvalidConfig", err)
 	}
+	badCfg = cfg
+	badCfg.LogLevel = "verbose"
+	if err := mgr.SaveConfig(badCfg); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("SaveConfig invalid log level err = %v, want ErrInvalidConfig", err)
+	}
 
-	// Valid round trip.
+	// Valid round trip (also verifies LogLevel case normalization).
 	wantCfg := Config{
 		CacheLimitBytes: 5 * 1024 * 1024 * 1024,
 		AccountID:       "acct_1",
 		AccountEmail:    "acct1@example.com",
 		PollIntervalSec: 60,
-		LogLevel:        "debug",
+		LogLevel:        "DEBUG",
 	}
 	if err := mgr.SaveConfig(wantCfg); err != nil {
 		t.Fatalf("SaveConfig: %v", err)
@@ -208,6 +276,7 @@ func TestINV_SEC_01_ConfigDefaultsAndRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
+	wantCfg.LogLevel = "debug"
 	if gotCfg != wantCfg {
 		t.Fatalf("LoadConfig = %+v, want %+v", gotCfg, wantCfg)
 	}
@@ -285,7 +354,7 @@ func TestINV_SEC_01_PathsEnvAndAccountIsolation(t *testing.T) {
 	if defaults.MountDir != filepath.Join(home, "GoogleDrive") {
 		t.Fatalf("MountDir = %q", defaults.MountDir)
 	}
-	if !strings.HasSuffix(defaults.RuntimeDir, fmt.Sprintf("omagdrive-%d", os.Getuid())) {
+	if !strings.HasSuffix(defaults.RuntimeDir, fmt.Sprintf("omagdrive-%d", os.Geteuid())) {
 		t.Fatalf("RuntimeDir = %q", defaults.RuntimeDir)
 	}
 
@@ -411,6 +480,28 @@ func TestINV_SEC_02_SecretRedaction(t *testing.T) {
 		t.Fatalf("expected %q in formatted output %q", RedactedValue, formatted)
 	}
 
+	oauthTok := &oauth2.Token{
+		AccessToken:  "synthetic-oauth2-struct-access",
+		TokenType:    "Bearer",
+		RefreshToken: "synthetic-oauth2-struct-refresh",
+	}
+	plainStruct := &struct {
+		AccessToken  string
+		ClientSecret string
+		SafeField    string
+	}{
+		AccessToken:  "synthetic-plain-struct-access",
+		ClientSecret: "synthetic-plain-struct-secret",
+		SafeField:    "safe-struct-value",
+	}
+	secretMap := map[string]any{
+		"access_token": "synthetic-map-access",
+		"error_code":   "MAP_ERR_OK",
+		"nested": map[string]any{
+			"secret": "synthetic-nested-map-secret",
+		},
+	}
+
 	logSecrets := []string{
 		"synthetic-raw-token",
 		"synthetic-access-val",
@@ -425,6 +516,17 @@ func TestINV_SEC_02_SecretRedaction(t *testing.T) {
 		"ya29.synthetic-google-access",
 		"1//synthetic-google-refresh",
 		"GOCSPX-synthetic-google-secret",
+		"synthetic-group-secret",
+		"4/0A-synthetic-bare-code",
+		"synthetic-bare-kv-token",
+		"synthetic-json-access",
+		"synthetic-json-refresh",
+		"synthetic-oauth2-struct-access",
+		"synthetic-oauth2-struct-refresh",
+		"synthetic-plain-struct-access",
+		"synthetic-plain-struct-secret",
+		"synthetic-map-access",
+		"synthetic-nested-map-secret",
 	}
 
 	emit := func(logger *slog.Logger) {
@@ -444,15 +546,22 @@ func TestINV_SEC_02_SecretRedaction(t *testing.T) {
 			"google_access", "ya29.synthetic-google-access",
 			"google_refresh", "1//synthetic-google-refresh",
 			"google_secret", "GOCSPX-synthetic-google-secret",
+			"bare_code_query", "code=4/0A-synthetic-bare-code&grant_type=authorization_code",
+			"bare_tok_kv", "token=synthetic-bare-kv-token",
+			"safe_kv", "error_code=0 start_page_token=cursor123",
 			"creds", creds,
 			"tok", tok,
-			"err", fmt.Errorf("upstream failed token=ya29.synthetic-google-access"),
+			"oauth_tok", oauthTok,
+			"plain_struct", plainStruct,
+			"secret_map", secretMap,
+			"err", fmt.Errorf(`upstream {"access_token":"synthetic-json-access","refresh_token":"synthetic-json-refresh","error_code":"ERR_KEEP"}`),
 			slog.Group("nested",
 				slog.String("refresh_token", "synthetic-refresh-val"),
 				slog.String("error_code", "AUTH_REQUIRED"),
 				slog.String("start_page_token", "page-token-42"),
 			),
 		)
+		logger.WithGroup("token").Info("group-level secret test", "value", "synthetic-group-secret")
 	}
 
 	var jsonBuf bytes.Buffer
@@ -473,7 +582,16 @@ func TestINV_SEC_02_SecretRedaction(t *testing.T) {
 			t.Fatalf("slog output leaked struct secret:\n%s", out)
 		}
 		// Non-secret operational fields must remain intact for diagnostics.
-		for _, keep := range []string{"AUTH_REQUIRED", "page-token-42", "public-client-id"} {
+		for _, keep := range []string{
+			"AUTH_REQUIRED",
+			"page-token-42",
+			"public-client-id",
+			"error_code=0",
+			"start_page_token=cursor123",
+			"ERR_KEEP",
+			"safe-struct-value",
+			"MAP_ERR_OK",
+		} {
 			if !strings.Contains(out, keep) {
 				t.Fatalf("slog output over-redacted non-secret %q:\n%s", keep, out)
 			}

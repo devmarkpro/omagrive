@@ -557,3 +557,147 @@ func TestINV_STORE_01_PermissionsAndSymlinkRejection(t *testing.T) {
 		t.Fatalf("PunchHole on symlink err = %v, want ErrBlobSymlink", err)
 	}
 }
+
+func TestINV_STORE_01_PunchHoleCrashSafety(t *testing.T) {
+	ctx := context.Background()
+	st, bs, blobsDir := openTestBlobStore(t)
+
+	node, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(RootNodeID),
+		DriveID:     strPtr("punch-crash"),
+		DriveName:   "punch.bin",
+		Size:        ChunkSize + 512*1024,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+	})
+	if err != nil {
+		t.Fatalf("upsert node: %v", err)
+	}
+	c0 := bytes.Repeat([]byte("P"), int(ChunkSize))
+	c1 := bytes.Repeat([]byte("Q"), 512*1024)
+	if err := bs.WriteChunk(ctx, node.NodeID, 0, c0); err != nil {
+		t.Fatalf("WriteChunk 0: %v", err)
+	}
+	if err := bs.WriteChunk(ctx, node.NodeID, 1, c1); err != nil {
+		t.Fatalf("WriteChunk 1: %v", err)
+	}
+
+	beforeAlloc, err := bs.AllocatedBytes(node.NodeID)
+	if err != nil {
+		t.Fatalf("AllocatedBytes before crash: %v", err)
+	}
+
+	// Simulate crash right after SQLite chunk delete commit, before unix.Fallocate.
+	errPunchCrash := errors.New("simulated crash after DB commit before Fallocate")
+	bs.faultBeforePunchFallocate = func(nodeID, chunkIndex int64) error {
+		return errPunchCrash
+	}
+	if err := bs.PunchHole(ctx, node.NodeID, 0); !errors.Is(err, errPunchCrash) {
+		t.Fatalf("PunchHole fault err = %v, want %v", err, errPunchCrash)
+	}
+	bs.faultBeforePunchFallocate = nil
+
+	// Chunk 0 is already unmarked in SQLite so ReadChunk never serves stale/zero data.
+	if has, err := bs.HasChunk(ctx, node.NodeID, 0); err != nil || has {
+		t.Fatalf("HasChunk(0) after DB commit = (%v, %v), want (false, nil)", has, err)
+	}
+	if _, err := bs.ReadChunk(ctx, node.NodeID, 0, 16); !errors.Is(err, ErrChunkNotCached) {
+		t.Fatalf("ReadChunk(0) after PunchHole DB commit err = %v, want ErrChunkNotCached", err)
+	}
+
+	// Startup Reconcile reclaims orphaned disk blocks of chunk 0 while preserving chunk 1.
+	if err := bs.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile after PunchHole crash: %v", err)
+	}
+	afterAlloc, err := bs.AllocatedBytes(node.NodeID)
+	if err != nil {
+		t.Fatalf("AllocatedBytes after Reconcile: %v", err)
+	}
+	if afterAlloc >= beforeAlloc {
+		t.Fatalf("expected Reconcile to reclaim unrecorded chunk 0 blocks: before=%d after=%d", beforeAlloc, afterAlloc)
+	}
+	got1, err := bs.ReadChunk(ctx, node.NodeID, 1, int64(len(c1)))
+	if err != nil || !bytes.Equal(got1, c1) {
+		t.Fatalf("chunk 1 corrupted after Reconcile: len=%d err=%v", len(got1), err)
+	}
+	if _, err := os.Lstat(filepath.Join(blobsDir, "2")); err != nil {
+		t.Fatalf("blob file missing after partial hole reclaim: %v", err)
+	}
+
+	// INV-DATA-02: PunchHole must refuse dirty nodes.
+	dirtyNode, err := st.InsertLocalNode(ctx, Node{
+		ParentID:  intPtr(RootNodeID),
+		LocalName: "dirty-nopunch.bin",
+		Size:      1024,
+		CanEdit:   true,
+		Dirty:     true,
+	})
+	if err != nil {
+		t.Fatalf("insert dirtyNode: %v", err)
+	}
+	if err := bs.WriteChunk(ctx, dirtyNode.NodeID, 0, []byte("keep-dirty")); err != nil {
+		t.Fatalf("WriteChunk dirtyNode: %v", err)
+	}
+	if err := bs.PunchHole(ctx, dirtyNode.NodeID, 0); err == nil {
+		t.Fatal("PunchHole unexpectedly succeeded on dirty node")
+	}
+	if has, err := bs.HasChunk(ctx, dirtyNode.NodeID, 0); err != nil || !has {
+		t.Fatalf("dirty node chunk lost: (%v, %v)", has, err)
+	}
+}
+
+func TestINV_DATA_02_ReclaimHardDeletedAndDirtyMD5(t *testing.T) {
+	ctx := context.Background()
+	st, bs, blobsDir := openTestBlobStore(t)
+
+	// Hard-deleted node row: ReclaimTrashedOrRemoved cleans up its leftover blob.
+	deletedNode, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(RootNodeID),
+		DriveID:     strPtr("hard-del"),
+		DriveName:   "gone.bin",
+		Size:        128,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+	})
+	if err != nil {
+		t.Fatalf("upsert deletedNode: %v", err)
+	}
+	if err := bs.WriteChunk(ctx, deletedNode.NodeID, 0, []byte("orphan-bytes")); err != nil {
+		t.Fatalf("WriteChunk deletedNode: %v", err)
+	}
+	if _, err := st.Writer().ExecContext(ctx, `DELETE FROM nodes WHERE node_id = ?`, deletedNode.NodeID); err != nil {
+		t.Fatalf("hard delete node: %v", err)
+	}
+	if err := bs.ReclaimTrashedOrRemoved(ctx, deletedNode.NodeID); err != nil {
+		t.Fatalf("ReclaimTrashedOrRemoved hard-deleted node: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(blobsDir, "2")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected hard-deleted node blob removed (err=%v)", err)
+	}
+
+	// Dirty node MD5 mismatch must NOT purge dirty blob or chunk rows (INV-DATA-02).
+	dirtyNode, err := st.InsertLocalNode(ctx, Node{
+		ParentID:  intPtr(RootNodeID),
+		LocalName: "dirty-md5.bin",
+		Size:      11,
+		CanEdit:   true,
+		Dirty:     true,
+	})
+	if err != nil {
+		t.Fatalf("insert dirtyNode: %v", err)
+	}
+	if err := bs.WriteChunk(ctx, dirtyNode.NodeID, 0, []byte("unsynced-ok")); err != nil {
+		t.Fatalf("WriteChunk dirtyNode: %v", err)
+	}
+	if err := bs.VerifyFullHydrationMD5(ctx, dirtyNode.NodeID, "00000000000000000000000000000000"); !errors.Is(err, ErrChecksumMismatch) {
+		t.Fatalf("dirty VerifyFullHydrationMD5 err = %v, want ErrChecksumMismatch", err)
+	}
+	if _, err := os.Lstat(filepath.Join(blobsDir, "3")); err != nil {
+		t.Fatalf("dirty blob was wrongly purged on MD5 mismatch: %v", err)
+	}
+	if has, err := bs.HasChunk(ctx, dirtyNode.NodeID, 0); err != nil || !has {
+		t.Fatalf("dirty chunk row was wrongly purged on MD5 mismatch: (%v, %v)", has, err)
+	}
+}

@@ -7,8 +7,6 @@ import (
 	"fmt"
 )
 
-const maxPinTreeDepth = 1024
-
 // SetDirectPin sets or clears direct_pin on nodeID without materializing pins
 // onto descendants.
 func (s *Store) SetDirectPin(ctx context.Context, nodeID int64, pinned bool) error {
@@ -43,7 +41,7 @@ func (s *Store) SetDirectPin(ctx context.Context, nodeID int64, pinned bool) err
 }
 
 // HasPinnedAncestor reports whether any active ancestor folder of nodeID has
-// direct_pin = 1, using a bounded recursive CTE cycle guard.
+// direct_pin = 1, using a deduplicating UNION recursive CTE cycle guard.
 func (s *Store) HasPinnedAncestor(ctx context.Context, nodeID int64) (bool, error) {
 	if nodeID < RootNodeID {
 		return false, fmt.Errorf("invalid node_id %d", nodeID)
@@ -63,19 +61,19 @@ func (s *Store) HasPinnedAncestor(ctx context.Context, nodeID int64) (bool, erro
 	var has bool
 	err := s.reader.QueryRowContext(
 		ctx,
-		`WITH RECURSIVE ancestors(node_id, parent_id, direct_pin, depth) AS (
-			SELECT p.node_id, p.parent_id, p.direct_pin, 1
+		`WITH RECURSIVE ancestors(node_id, parent_id, direct_pin) AS (
+			SELECT p.node_id, p.parent_id, p.direct_pin
 			FROM nodes n
 			JOIN nodes p ON p.node_id = n.parent_id
 			WHERE n.node_id = ? AND p.trashed = 0
-			UNION ALL
-			SELECT p.node_id, p.parent_id, p.direct_pin, a.depth + 1
+			UNION
+			SELECT p.node_id, p.parent_id, p.direct_pin
 			FROM ancestors a
 			JOIN nodes p ON p.node_id = a.parent_id
-			WHERE a.depth < ? AND p.trashed = 0
+			WHERE p.trashed = 0
 		)
 		SELECT EXISTS(SELECT 1 FROM ancestors WHERE direct_pin = 1)`,
-		nodeID, maxPinTreeDepth,
+		nodeID,
 	).Scan(&has)
 	if err != nil {
 		return false, fmt.Errorf("query pinned ancestors for %d: %w", nodeID, err)
@@ -131,19 +129,19 @@ func (s *Store) ListDirectPins(ctx context.Context) ([]Node, error) {
 
 // ListEffectivelyPinnedFiles returns every active, non-directory, non-Workspace-stub
 // file that is directly pinned or descends from a directly pinned folder,
-// deduplicated when nested folders are directly pinned.
+// evaluated in a single deduplicated UNION CTE pass.
 func (s *Store) ListEffectivelyPinnedFiles(ctx context.Context) ([]Node, error) {
 	rows, err := s.reader.QueryContext(
 		ctx,
-		`WITH RECURSIVE pinned_subtree(node_id, depth) AS (
-			SELECT node_id, 0
+		`WITH RECURSIVE pinned_subtree(node_id) AS (
+			SELECT node_id
 			FROM nodes
 			WHERE direct_pin = 1 AND trashed = 0
-			UNION ALL
-			SELECT c.node_id, p.depth + 1
+			UNION
+			SELECT c.node_id
 			FROM pinned_subtree p
 			JOIN nodes c ON c.parent_id = p.node_id
-			WHERE p.depth < ? AND c.trashed = 0
+			WHERE c.trashed = 0
 		)
 		SELECT `+nodeSelectColumns+`
 		FROM nodes
@@ -152,7 +150,6 @@ func (s *Store) ListEffectivelyPinnedFiles(ctx context.Context) ([]Node, error) 
 			AND is_dir = 0
 			AND is_workspace_stub = 0
 		ORDER BY node_id ASC`,
-		maxPinTreeDepth,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("list effectively pinned files: %w", err)
