@@ -892,10 +892,7 @@ func (b *BlobStore) EvictCleanBlobIf(ctx context.Context, nodeID int64, allowEvi
 	if err := tx.Commit(); err != nil {
 		return 0, false, fmt.Errorf("commit evict blob for node %d: %w", nodeID, err)
 	}
-	b.reconcileMu.RLock()
-	evictHook := b.faultBeforeEvictCheckpoint
-	b.reconcileMu.RUnlock()
-	if evictHook != nil {
+	if evictHook := b.faultBeforeEvictCheckpoint; evictHook != nil {
 		if err := evictHook(nodeID); err != nil {
 			return 0, false, err
 		}
