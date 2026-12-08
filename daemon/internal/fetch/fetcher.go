@@ -179,6 +179,16 @@ func (f *Fetcher) ReadAt(ctx context.Context, node store.Node, dst []byte, offse
 	if node.IsWorkspaceStub {
 		return f.readStub(node, dst, offset)
 	}
+	if node.Dirty || node.DriveID == nil {
+		if offset >= node.Size {
+			return 0, io.EOF
+		}
+		n, err := f.blobs.ReadLocalDirtyAt(ctx, node.NodeID, dst, offset)
+		if n > 0 {
+			f.store.TouchAccess(node.NodeID, time.Now().UnixNano())
+		}
+		return n, err
+	}
 	if !node.CanDownload {
 		return 0, fmt.Errorf("download disabled for node %d: %w", node.NodeID, syscall.EACCES)
 	}
@@ -239,6 +249,16 @@ func (f *Fetcher) ReadAt(ctx context.Context, node store.Node, dst []byte, offse
 // invokes preChunkCheck before each missing chunk, and verifies full-file MD5
 // when node.RemoteMD5 is non-empty (INV-DATA-04, INV-STORE-01).
 func (f *Fetcher) HydrateFile(ctx context.Context, node store.Node, preChunkCheck func() error) error {
+	return f.hydrateFile(ctx, node, PriorityBackground, preChunkCheck)
+}
+
+// HydrateForWrite downloads all missing 4 MiB chunks of node at PriorityInteractive
+// before allowing partial local modification of a Drive-backed file.
+func (f *Fetcher) HydrateForWrite(ctx context.Context, node store.Node) error {
+	return f.hydrateFile(ctx, node, PriorityInteractive, nil)
+}
+
+func (f *Fetcher) hydrateFile(ctx context.Context, node store.Node, prio DownloadPriority, preChunkCheck func() error) error {
 	if ctx == nil {
 		return fmt.Errorf("hydrate file: context must not be nil: %w", syscall.EINVAL)
 	}
@@ -273,7 +293,7 @@ func (f *Fetcher) HydrateFile(ctx context.Context, node store.Node, preChunkChec
 		}
 		chunkStart := chunkIdx * store.ChunkSize
 		expectedChunkLen := min(store.ChunkSize, node.Size-chunkStart)
-		if _, err := f.fetchChunkSlice(ctx, node, chunkIdx, expectedChunkLen, 0, 0, PriorityBackground); err != nil {
+		if _, err := f.fetchChunkSlice(ctx, node, chunkIdx, expectedChunkLen, 0, 0, prio); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}

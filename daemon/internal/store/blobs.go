@@ -518,6 +518,519 @@ func (b *BlobStore) writeChunk(ctx context.Context, nodeID, chunkIndex int64, da
 	return nil
 }
 
+// CreateEmptyDirtyBlob creates or truncates a local 0600 regular blob file for a
+// newly created editable local file and durably fsyncs it before returning.
+func (b *BlobStore) CreateEmptyDirtyBlob(ctx context.Context, nodeID int64) error {
+	if err := validateLocalBlobContext(ctx, nodeID); err != nil {
+		return err
+	}
+	unlock := b.lockNode(nodeID)
+	defer unlock()
+
+	if err := b.store.pinGate.acquireShared(ctx); err != nil {
+		return err
+	}
+	defer b.store.pinGate.releaseShared()
+
+	node, err := getNodeWith(ctx, b.store.writer, nodeID)
+	if err != nil {
+		return err
+	}
+	if err := validateEditableFileNode(node); err != nil {
+		return err
+	}
+
+	path, f, newlyCreated, err := b.openLocalBlobLocked(nodeID, true)
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer b.cleanupUncommittedNewBlob(&f, path, nodeID, newlyCreated, &committed)
+
+	if node.MTime > 0 {
+		if err := setFileMTimeNoFollow(path, node.MTime); err != nil {
+			return err
+		}
+	}
+	if err := b.syncAndCloseLocalBlob(&f, nodeID, newlyCreated); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+// TruncateLocal resizes an editable file locally and marks it dirty.
+// Truncating to 0 performs zero remote downloads; truncating a clean
+// Drive-backed file with missing chunks to > 0 returns ErrIncompleteHydration.
+func (b *BlobStore) TruncateLocal(ctx context.Context, nodeID, newSize, mtimeNano int64) (Node, error) {
+	if err := validateLocalBlobContext(ctx, nodeID); err != nil {
+		return Node{}, err
+	}
+	if newSize < 0 {
+		return Node{}, fmt.Errorf("truncate local node %d: invalid negative size %d: %w", nodeID, newSize, syscall.EINVAL)
+	}
+
+	unlock := b.lockNode(nodeID)
+	defer unlock()
+
+	if err := b.store.pinGate.acquireShared(ctx); err != nil {
+		return Node{}, err
+	}
+	defer b.store.pinGate.releaseShared()
+
+	node, path, f, newlyCreated, err := b.prepareLocalBlobMutationLocked(ctx, nodeID, newSize > 0, newSize == 0)
+	if err != nil {
+		return Node{}, err
+	}
+	committed := false
+	defer b.cleanupUncommittedNewBlob(&f, path, nodeID, newlyCreated, &committed)
+
+	if err := f.Truncate(newSize); err != nil {
+		return Node{}, fmt.Errorf("truncate local blob for node %d to %d: %w", nodeID, newSize, err)
+	}
+	if mtimeNano <= 0 {
+		mtimeNano = time.Now().UnixNano()
+	}
+	if err := setFileMTimeNoFollow(path, mtimeNano); err != nil {
+		return Node{}, err
+	}
+	if err := b.syncAndCloseLocalBlob(&f, nodeID, newlyCreated); err != nil {
+		return Node{}, err
+	}
+
+	updated, err := b.commitLocalBlobMutationTx(ctx, node.NodeID, newSize, mtimeNano)
+	if err != nil {
+		return Node{}, err
+	}
+	committed = true
+	return updated, nil
+}
+
+// WriteLocalAt writes data at offset into the local blob for nodeID and marks
+// the node dirty. Clean Drive-backed files with uncached chunks return
+// ErrIncompleteHydration so callers hydrate the full file first.
+func (b *BlobStore) WriteLocalAt(ctx context.Context, nodeID int64, data []byte, offset, mtimeNano int64) (int, Node, error) {
+	if err := validateLocalBlobContext(ctx, nodeID); err != nil {
+		return 0, Node{}, err
+	}
+	if offset < 0 {
+		return 0, Node{}, fmt.Errorf("write local node %d: invalid negative offset %d: %w", nodeID, offset, syscall.EINVAL)
+	}
+
+	unlock := b.lockNode(nodeID)
+	defer unlock()
+
+	if err := b.store.pinGate.acquireShared(ctx); err != nil {
+		return 0, Node{}, err
+	}
+	defer b.store.pinGate.releaseShared()
+
+	node, path, f, newlyCreated, err := b.prepareLocalBlobMutationLocked(ctx, nodeID, true, false)
+	if err != nil {
+		return 0, Node{}, err
+	}
+	committed := false
+	defer b.cleanupUncommittedNewBlob(&f, path, nodeID, newlyCreated, &committed)
+
+	if len(data) > 0 {
+		if err := writeAtFull(f, data, offset); err != nil {
+			return 0, Node{}, fmt.Errorf("write local blob for node %d at %d: %w", nodeID, offset, err)
+		}
+	}
+	newSize := node.Size
+	if len(data) > 0 && offset+int64(len(data)) > newSize {
+		newSize = offset + int64(len(data))
+	}
+	if mtimeNano <= 0 {
+		mtimeNano = time.Now().UnixNano()
+	}
+	if err := setFileMTimeNoFollow(path, mtimeNano); err != nil {
+		return 0, Node{}, err
+	}
+	if err := b.syncAndCloseLocalBlob(&f, nodeID, newlyCreated); err != nil {
+		return 0, Node{}, err
+	}
+
+	updated, err := b.commitLocalBlobMutationTx(ctx, node.NodeID, newSize, mtimeNano)
+	if err != nil {
+		return 0, Node{}, err
+	}
+	committed = true
+	return len(data), updated, nil
+}
+
+// ReadLocalDirtyAt reads directly from the local blob of a dirty or local-only
+// node without hitting Drive.
+func (b *BlobStore) ReadLocalDirtyAt(ctx context.Context, nodeID int64, dst []byte, offset int64) (int, error) {
+	if err := validateLocalBlobContext(ctx, nodeID); err != nil {
+		return 0, err
+	}
+	if offset < 0 {
+		return 0, fmt.Errorf("read local dirty node %d: invalid negative offset %d: %w", nodeID, offset, syscall.EINVAL)
+	}
+
+	unlock := b.lockNode(nodeID)
+	defer unlock()
+
+	node, err := getNodeWith(ctx, b.store.writer, nodeID)
+	if err != nil {
+		return 0, err
+	}
+	if node.Trashed {
+		return 0, fmt.Errorf("%w: node %d", ErrNotFound, nodeID)
+	}
+	if node.IsDir {
+		return 0, fmt.Errorf("%w: node %d", ErrIsDir, nodeID)
+	}
+	if node.IsWorkspaceStub {
+		return 0, fmt.Errorf("%w: workspace stub node %d", ErrPermission, nodeID)
+	}
+	if !node.Dirty && node.DriveID != nil && *node.DriveID != "" {
+		return 0, fmt.Errorf("read local dirty node %d: clean Drive-backed node: %w", nodeID, syscall.EINVAL)
+	}
+	if offset >= node.Size {
+		return 0, io.EOF
+	}
+	if len(dst) == 0 {
+		return 0, nil
+	}
+
+	maxRead := len(dst)
+	if remaining := node.Size - offset; remaining < int64(maxRead) {
+		maxRead = int(remaining)
+	}
+
+	path, err := b.blobPath(nodeID)
+	if err != nil {
+		return 0, err
+	}
+	f, _, err := openBlobFile(path, os.O_RDONLY, 0)
+	if err != nil {
+		return 0, fmt.Errorf("open local dirty blob for node %d: %w", nodeID, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	n, readErr := f.ReadAt(dst[:maxRead], offset)
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return n, fmt.Errorf("read local dirty blob for node %d: %w", nodeID, readErr)
+	}
+	if n < len(dst) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+// SyncLocalBlob fsyncs an existing regular local blob file under lockNode.
+func (b *BlobStore) SyncLocalBlob(ctx context.Context, nodeID int64) error {
+	if err := validateLocalBlobContext(ctx, nodeID); err != nil {
+		return err
+	}
+	unlock := b.lockNode(nodeID)
+	defer unlock()
+
+	path, err := b.blobPath(nodeID)
+	if err != nil {
+		return err
+	}
+	f, _, err := openBlobFile(path, os.O_RDONLY, 0)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("open local blob for sync (node %d): %w", nodeID, err)
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if syncErr != nil {
+		return fmt.Errorf("fsync local blob for node %d: %w", nodeID, syncErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close local blob after sync for node %d: %w", nodeID, closeErr)
+	}
+	return nil
+}
+
+// StatLocalBlob returns the live local blob size and mtime, rejecting symlinks
+// and non-regular files with ErrBlobSymlink (INV-STORE-03).
+func (b *BlobStore) StatLocalBlob(nodeID int64) (size int64, mtimeNano int64, exists bool, err error) {
+	if nodeID <= 0 {
+		return 0, 0, false, fmt.Errorf("invalid node_id %d: %w", nodeID, syscall.EINVAL)
+	}
+	unlock := b.lockNode(nodeID)
+	defer unlock()
+
+	path, err := b.blobPath(nodeID)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	info, exists, err := lstatRegularBlob(path)
+	if err != nil || !exists {
+		return 0, 0, exists, err
+	}
+	return info.Size(), info.ModTime().UnixNano(), true, nil
+}
+
+// SetLocalBlobMTime updates an existing local blob's mtime without following symlinks.
+func (b *BlobStore) SetLocalBlobMTime(ctx context.Context, nodeID, mtimeNano int64) error {
+	if err := validateLocalBlobContext(ctx, nodeID); err != nil {
+		return err
+	}
+	unlock := b.lockNode(nodeID)
+	defer unlock()
+
+	path, err := b.blobPath(nodeID)
+	if err != nil {
+		return err
+	}
+	_, exists, err := lstatRegularBlob(path)
+	if err != nil || !exists {
+		return err
+	}
+	return setFileMTimeNoFollow(path, mtimeNano)
+}
+
+// OpenLocalBlobForUpload opens an existing local blob O_RDONLY|O_NOFOLLOW|O_CLOEXEC
+// and returns the regular file handle alongside its verified size.
+func (b *BlobStore) OpenLocalBlobForUpload(ctx context.Context, nodeID int64) (*os.File, int64, error) {
+	if err := validateLocalBlobContext(ctx, nodeID); err != nil {
+		return nil, 0, err
+	}
+	unlock := b.lockNode(nodeID)
+	defer unlock()
+
+	node, err := getNodeWith(ctx, b.store.writer, nodeID)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := validateEditableFileNode(node); err != nil && !errors.Is(err, ErrPermission) {
+		return nil, 0, err
+	}
+	if node.IsWorkspaceStub {
+		return nil, 0, fmt.Errorf("%w: workspace stub node %d", ErrPermission, nodeID)
+	}
+
+	path, err := b.blobPath(nodeID)
+	if err != nil {
+		return nil, 0, err
+	}
+	f, info, err := openBlobFile(path, os.O_RDONLY, 0)
+	if err != nil {
+		return nil, 0, fmt.Errorf("open local blob for upload (node %d): %w", nodeID, err)
+	}
+	if info.Size() != node.Size {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("local blob size mismatch for node %d: disk=%d db=%d", nodeID, info.Size(), node.Size)
+	}
+	return f, info.Size(), nil
+}
+
+func validateLocalBlobContext(ctx context.Context, nodeID int64) error {
+	if ctx == nil {
+		return fmt.Errorf("local blob op: context must not be nil: %w", syscall.EINVAL)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if nodeID <= 0 {
+		return fmt.Errorf("invalid node_id %d: %w", nodeID, syscall.EINVAL)
+	}
+	return nil
+}
+
+func validateEditableFileNode(node Node) error {
+	if node.Trashed {
+		return fmt.Errorf("%w: node %d", ErrNotFound, node.NodeID)
+	}
+	if node.IsDir {
+		return fmt.Errorf("%w: node %d", ErrIsDir, node.NodeID)
+	}
+	if node.IsWorkspaceStub || !node.CanEdit {
+		return fmt.Errorf("%w: node %d not editable", ErrPermission, node.NodeID)
+	}
+	return nil
+}
+
+func lstatRegularBlob(path string) (os.FileInfo, bool, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("%w: %s", ErrBlobSymlink, path)
+	}
+	return info, true, nil
+}
+
+func (b *BlobStore) openLocalBlobLocked(nodeID int64, truncateToZero bool) (string, *os.File, bool, error) {
+	if err := b.ensureDirChainDurable(); err != nil {
+		return "", nil, false, err
+	}
+	path, err := b.blobPath(nodeID)
+	if err != nil {
+		return "", nil, false, err
+	}
+	_, lerr := os.Lstat(path)
+	newlyCreated := os.IsNotExist(lerr)
+	if lerr != nil && !newlyCreated {
+		return "", nil, false, lerr
+	}
+
+	flags := os.O_CREATE | os.O_RDWR
+	if truncateToZero {
+		flags |= os.O_TRUNC
+	}
+	f, _, err := openBlobFile(path, flags, 0o600)
+	if err != nil {
+		return "", nil, false, err
+	}
+	return path, f, newlyCreated, nil
+}
+
+func (b *BlobStore) prepareLocalBlobMutationLocked(ctx context.Context, nodeID int64, checkHydrated, truncateToZero bool) (Node, string, *os.File, bool, error) {
+	node, err := getNodeWith(ctx, b.store.writer, nodeID)
+	if err != nil {
+		return Node{}, "", nil, false, err
+	}
+	if err := validateEditableFileNode(node); err != nil {
+		return Node{}, "", nil, false, err
+	}
+	if checkHydrated {
+		if err := b.ensureHydratedForLocalWrite(ctx, node); err != nil {
+			return Node{}, "", nil, false, err
+		}
+	}
+	if err := b.invalidateCleanChunksForMutation(ctx, node); err != nil {
+		return Node{}, "", nil, false, err
+	}
+	path, f, newlyCreated, err := b.openLocalBlobLocked(nodeID, truncateToZero)
+	if err != nil {
+		return Node{}, "", nil, false, err
+	}
+	return node, path, f, newlyCreated, nil
+}
+
+func (b *BlobStore) ensureHydratedForLocalWrite(ctx context.Context, node Node) error {
+	if node.Dirty || node.DriveID == nil || *node.DriveID == "" || node.Size <= 0 {
+		return nil
+	}
+	expectedChunks := (node.Size + ChunkSize - 1) / ChunkSize
+	var cachedCount, totalBytes int64
+	if err := b.store.writer.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*), COALESCE(SUM(byte_len), 0) FROM chunks WHERE node_id = ? AND chunk_index >= 0 AND chunk_index < ?`,
+		node.NodeID, expectedChunks,
+	).Scan(&cachedCount, &totalBytes); err != nil {
+		return fmt.Errorf("check cached chunks for node %d: %w", node.NodeID, err)
+	}
+	if cachedCount < expectedChunks || totalBytes != node.Size {
+		return fmt.Errorf("%w: node %d has %d/%d chunks", ErrIncompleteHydration, node.NodeID, cachedCount, expectedChunks)
+	}
+	path, err := b.blobPath(node.NodeID)
+	if err != nil {
+		return err
+	}
+	_, exists, err := lstatRegularBlob(path)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("%w: blob missing for node %d", ErrIncompleteHydration, node.NodeID)
+	}
+	return nil
+}
+
+func (b *BlobStore) invalidateCleanChunksForMutation(ctx context.Context, node Node) error {
+	if node.Dirty {
+		return nil
+	}
+	res, err := b.store.writer.ExecContext(ctx, `DELETE FROM chunks WHERE node_id = ?`, node.NodeID)
+	if err != nil {
+		return fmt.Errorf("invalidate clean chunks for node %d: %w", node.NodeID, err)
+	}
+	affected, err := res.RowsAffected()
+	if err == nil && affected > 0 {
+		if err := checkpointWALFull(ctx, b.store.writer); err != nil {
+			return fmt.Errorf("checkpoint invalidated chunks for node %d: %w", node.NodeID, err)
+		}
+	}
+	return nil
+}
+
+func (b *BlobStore) syncAndCloseLocalBlob(fPtr **os.File, nodeID int64, newlyCreated bool) error {
+	f := *fPtr
+	if f == nil {
+		return nil
+	}
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("fsync local blob for node %d: %w", nodeID, err)
+	}
+	*fPtr = nil
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close local blob for node %d: %w", nodeID, err)
+	}
+	if newlyCreated || !b.isBlobDurable(nodeID) {
+		if err := b.syncDir(b.dir); err != nil {
+			return err
+		}
+		b.markBlobDurable(nodeID)
+	}
+	return nil
+}
+
+func (b *BlobStore) cleanupUncommittedNewBlob(fPtr **os.File, path string, nodeID int64, newlyCreated bool, committed *bool) {
+	if *fPtr != nil {
+		_ = (*fPtr).Close()
+		*fPtr = nil
+	}
+	if !*committed && newlyCreated {
+		_ = os.Remove(path)
+		b.clearBlobDurable(nodeID)
+	}
+}
+
+func (b *BlobStore) commitLocalBlobMutationTx(ctx context.Context, nodeID, newSize, mtimeNano int64) (Node, error) {
+	tx, err := b.store.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return Node{}, fmt.Errorf("begin local blob tx for node %d: %w", nodeID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(
+		ctx,
+		`UPDATE nodes
+		SET dirty = 1,
+		    size = ?,
+		    mtime = ?,
+		    generation = generation + 1
+		WHERE node_id = ? AND trashed = 0`,
+		newSize, mtimeNano, nodeID,
+	)
+	if err != nil {
+		return Node{}, fmt.Errorf("update dirty node %d: %w", nodeID, err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return Node{}, fmt.Errorf("update dirty node %d rows: %w", nodeID, err)
+	}
+	if rows == 0 {
+		return Node{}, fmt.Errorf("%w: node %d", ErrNotFound, nodeID)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM chunks WHERE node_id = ?`, nodeID); err != nil {
+		return Node{}, fmt.Errorf("delete chunks for dirty node %d: %w", nodeID, err)
+	}
+	updated, err := getNodeWith(ctx, tx, nodeID)
+	if err != nil {
+		return Node{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Node{}, fmt.Errorf("commit local blob tx for node %d: %w", nodeID, err)
+	}
+	return updated, nil
+}
+
 // ReadChunkRange reads up to min(length, byte_len-offsetInChunk) bytes starting
 // at chunkIndex*ChunkSize + offsetInChunk for a cached chunk recorded in SQLite,
 // rejecting symlinks and truncated blobs below chunkIndex*ChunkSize + byte_len.

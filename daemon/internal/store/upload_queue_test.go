@@ -1,0 +1,315 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+)
+
+func seedQueueTestFolderAndFile(t *testing.T, st *Store, ctx context.Context, name string, size int64) Node {
+	t.Helper()
+	n, err := st.CreateLocalNode(ctx, RootNodeID, name, false, 1000, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode(%q): %v", name, err)
+	}
+	if size > 0 {
+		if _, err := st.writer.ExecContext(ctx, `UPDATE nodes SET size = ? WHERE node_id = ?`, size, n.NodeID); err != nil {
+			t.Fatalf("seed size: %v", err)
+		}
+		n.Size = size
+	}
+	return n
+}
+
+func mustGetNode(t *testing.T, st *Store, ctx context.Context, nodeID int64) Node {
+	t.Helper()
+	n, err := getNodeWith(ctx, st.writer, nodeID)
+	if err != nil {
+		t.Fatalf("getNodeWith(%d): %v", nodeID, err)
+	}
+	return n
+}
+
+func assertPendingCount(t *testing.T, st *Store, ctx context.Context, want int) {
+	t.Helper()
+	got, err := st.CountPendingUploads(ctx)
+	if err != nil {
+		t.Fatalf("CountPendingUploads: %v", err)
+	}
+	if got != want {
+		t.Fatalf("CountPendingUploads = %d, want %d", got, want)
+	}
+}
+
+func TestCreateLocalNodeAndUpdateMTime(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	folder, err := st.CreateLocalNode(ctx, RootNodeID, "docs", true, 5000, true)
+	if err != nil {
+		t.Fatalf("CreateLocalNode folder: %v", err)
+	}
+	if !folder.IsDir || folder.Dirty || folder.Generation != 1 || !folder.CanEdit || !folder.CanDownload || !folder.CanTrash {
+		t.Fatalf("unexpected folder attrs: %+v", folder)
+	}
+	assertPendingCount(t, st, ctx, 1)
+
+	if _, err := st.CreateLocalNode(ctx, RootNodeID, "docs", false, 6000, false); !errors.Is(err, ErrAlreadyExists) {
+		t.Fatalf("duplicate CreateLocalNode err = %v, want ErrAlreadyExists", err)
+	}
+
+	roParent, err := st.UpsertNode(ctx, Node{
+		ParentID:  intPtr(RootNodeID),
+		DriveID:   strPtr("ro-dir"),
+		DriveName: "readonly",
+		IsDir:     true,
+		CanEdit:   false,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode roParent: %v", err)
+	}
+	if _, err := st.CreateLocalNode(ctx, roParent.NodeID, "x.txt", false, 10, false); !errors.Is(err, ErrPermission) {
+		t.Fatalf("ro parent err = %v, want ErrPermission", err)
+	}
+
+	fileNode := seedQueueTestFolderAndFile(t, st, ctx, "note.txt", 12)
+	if _, err := st.CreateLocalNode(ctx, fileNode.NodeID, "child", false, 10, false); !errors.Is(err, ErrNotDir) {
+		t.Fatalf("non-dir parent err = %v, want ErrNotDir", err)
+	}
+
+	// Dirty local-only file should update mtime without queueing utimens.
+	if _, err := st.UpdateNodeMTime(ctx, fileNode.NodeID, 9000, true); err != nil {
+		t.Fatalf("UpdateNodeMTime dirty: %v", err)
+	}
+	assertPendingCount(t, st, ctx, 1)
+
+	cleanNode, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(RootNodeID),
+		DriveID:     strPtr("drv-clean"),
+		DriveName:   "clean.txt",
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+		MTime:       100,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode cleanNode: %v", err)
+	}
+	updatedClean, err := st.UpdateNodeMTime(ctx, cleanNode.NodeID, 2000, true)
+	if err != nil {
+		t.Fatalf("UpdateNodeMTime clean: %v", err)
+	}
+	if updatedClean.MTime != 2000 {
+		t.Fatalf("MTime = %d, want 2000", updatedClean.MTime)
+	}
+	assertPendingCount(t, st, ctx, 2)
+
+	// Second UpdateNodeMTime updates existing utimens op rather than adding duplicates.
+	if _, err := st.UpdateNodeMTime(ctx, cleanNode.NodeID, 3000, true); err != nil {
+		t.Fatalf("UpdateNodeMTime second: %v", err)
+	}
+	assertPendingCount(t, st, ctx, 2)
+
+	stub, err := st.UpsertNode(ctx, Node{
+		ParentID:        intPtr(RootNodeID),
+		DriveID:         strPtr("drv-stub"),
+		DriveName:       "doc.gdoc",
+		IsWorkspaceStub: true,
+		CanEdit:         true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode stub: %v", err)
+	}
+	if _, err := st.UpdateNodeMTime(ctx, stub.NodeID, 4000, true); !errors.Is(err, ErrPermission) {
+		t.Fatalf("stub UpdateNodeMTime err = %v, want ErrPermission", err)
+	}
+}
+
+func TestUploadQueueCoalesceAndParentOrdering(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	if _, err := st.EnqueueUploadOp(ctx, UploadOp{OpType: "bogus"}); err == nil {
+		t.Fatal("expected error for invalid op type")
+	}
+
+	parentDir, err := st.CreateLocalNode(ctx, RootNodeID, "sub", true, 1000, true)
+	if err != nil {
+		t.Fatalf("CreateLocalNode parentDir: %v", err)
+	}
+	childFile, err := st.CreateLocalNode(ctx, parentDir.NodeID, "child.txt", false, 1100, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode childFile: %v", err)
+	}
+
+	op1, err := st.EnqueueOrCoalesceContentUpload(ctx, childFile.NodeID, 0)
+	if err != nil {
+		t.Fatalf("EnqueueOrCoalesceContentUpload op1: %v", err)
+	}
+	if err := st.UpdateUploadResumableURI(ctx, op1, "https://www.googleapis.com/upload/drive/v3/files?upload_id=u1"); err != nil {
+		t.Fatalf("UpdateUploadResumableURI: %v", err)
+	}
+
+	// Same generation coalesces and keeps resumable URI.
+	op2, err := st.EnqueueOrCoalesceContentUpload(ctx, childFile.NodeID, 0)
+	if err != nil {
+		t.Fatalf("EnqueueOrCoalesceContentUpload op2: %v", err)
+	}
+	pending, err := st.ListPendingUploadOps(ctx)
+	if err != nil {
+		t.Fatalf("ListPendingUploadOps: %v", err)
+	}
+	if len(pending) != 2 {
+		t.Fatalf("pending len = %d, want 2", len(pending))
+	}
+	if pending[1].OpID != op2 || pending[1].ResumableURI == "" {
+		t.Fatalf("expected preserved resumable URI on same generation, got %+v", pending[1])
+	}
+
+	// Bump generation and coalesce -> resumable URI must be cleared.
+	if _, err := st.writer.ExecContext(ctx, `UPDATE nodes SET generation = generation + 1 WHERE node_id = ?`, childFile.NodeID); err != nil {
+		t.Fatalf("bump gen: %v", err)
+	}
+	op3, err := st.EnqueueOrCoalesceContentUpload(ctx, childFile.NodeID, 0)
+	if err != nil {
+		t.Fatalf("EnqueueOrCoalesceContentUpload op3: %v", err)
+	}
+
+	// Ready ops should only contain parentDir create (child is blocked until parent has drive_id).
+	nowNano := time.Now().Add(time.Minute).UnixNano()
+	ready, err := st.ListReadyUploadOps(ctx, nowNano, 10)
+	if err != nil {
+		t.Fatalf("ListReadyUploadOps: %v", err)
+	}
+	if len(ready) != 1 || ready[0].NodeID == nil || *ready[0].NodeID != parentDir.NodeID {
+		t.Fatalf("ready ops = %+v, want only parentDir %d", ready, parentDir.NodeID)
+	}
+
+	// Complete parent folder creation -> child becomes ready with cleared resumable URI.
+	superseded, err := st.ApplyUploadCreateResult(ctx, parentDir.NodeID, ready[0].OpID, parentDir.Generation, "drv-parent", "", "", "https://drive.google.com/parent", 0, 1000, true)
+	if err != nil || superseded {
+		t.Fatalf("ApplyUploadCreateResult parent: superseded=%v err=%v", superseded, err)
+	}
+	ready, err = st.ListReadyUploadOps(ctx, nowNano, 10)
+	if err != nil {
+		t.Fatalf("ListReadyUploadOps after parent: %v", err)
+	}
+	if len(ready) != 1 || ready[0].OpID != op3 || ready[0].ResumableURI != "" || ready[0].OpType != UploadOpCreate {
+		t.Fatalf("ready child = %+v, want op3 with cleared resumable URI", ready)
+	}
+}
+
+func TestApplyUploadResultsAndSupersede(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	// Case 1: Normal file create sets chunks and clears dirty.
+	f1 := seedQueueTestFolderAndFile(t, st, ctx, "f1.bin", 5*1024*1024)
+	op1, err := st.EnqueueOrCoalesceContentUpload(ctx, f1.NodeID, 0)
+	if err != nil {
+		t.Fatalf("enqueue f1: %v", err)
+	}
+	superseded, err := st.ApplyUploadCreateResult(ctx, f1.NodeID, op1, f1.Generation, "drv-f1", "rev1", "md5f1", "https://drive.google.com/f1", 5*1024*1024, 2222, false)
+	if err != nil || superseded {
+		t.Fatalf("ApplyUploadCreateResult f1: superseded=%v err=%v", superseded, err)
+	}
+	gotF1 := mustGetNode(t, st, ctx, f1.NodeID)
+	if gotF1.Dirty || gotF1.DriveID == nil || *gotF1.DriveID != "drv-f1" || gotF1.RemoteRevisionID != "rev1" {
+		t.Fatalf("unexpected f1 after create: %+v", gotF1)
+	}
+	var chunkCount, chunkBytes int64
+	if err := st.writer.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(byte_len),0) FROM chunks WHERE node_id = ?`, f1.NodeID).Scan(&chunkCount, &chunkBytes); err != nil {
+		t.Fatalf("query chunks f1: %v", err)
+	}
+	if chunkCount != 2 || chunkBytes != 5*1024*1024 {
+		t.Fatalf("chunks after create: count=%d bytes=%d, want 2 and %d", chunkCount, chunkBytes, 5*1024*1024)
+	}
+	assertPendingCount(t, st, ctx, 0)
+
+	// Case 2: Update flow + stale generation update leaves dirty=1 and keeps/ensures retry op.
+	if _, err := st.writer.ExecContext(ctx, `UPDATE nodes SET dirty = 1, generation = generation + 1, size = 4096 WHERE node_id = ?`, f1.NodeID); err != nil {
+		t.Fatalf("dirty f1: %v", err)
+	}
+	upOp, err := st.EnqueueOrCoalesceContentUpload(ctx, f1.NodeID, 0)
+	if err != nil {
+		t.Fatalf("enqueue update: %v", err)
+	}
+	if err := st.UpdateUploadResumableURI(ctx, upOp, "https://www.googleapis.com/upload/drive/v3/files/drv-f1?upload_id=abc"); err != nil {
+		t.Fatalf("set resumable URI: %v", err)
+	}
+	// Concurrent local write increments generation while upload was in flight.
+	if _, err := st.writer.ExecContext(ctx, `UPDATE nodes SET generation = generation + 1 WHERE node_id = ?`, f1.NodeID); err != nil {
+		t.Fatalf("concurrent gen bump: %v", err)
+	}
+	stale, err := st.ApplyUploadUpdateResult(ctx, f1.NodeID, upOp, 2, "rev2", "md5rev2", 4096, 3333)
+	if err != nil || !stale {
+		t.Fatalf("ApplyUploadUpdateResult stale=%v err=%v, want stale=true", stale, err)
+	}
+	gotF1 = mustGetNode(t, st, ctx, f1.NodeID)
+	if !gotF1.Dirty || gotF1.Generation != 3 {
+		t.Fatalf("f1 after stale update = %+v, want dirty=true gen=3", gotF1)
+	}
+	pending, err := st.ListPendingUploadOps(ctx)
+	if err != nil || len(pending) != 1 || pending[0].OpGeneration != 3 || pending[0].ResumableURI != "" {
+		t.Fatalf("pending after stale update = %+v, want refreshed gen=3 op with cleared URI", pending)
+	}
+	// Complete matching generation update.
+	stale, err = st.ApplyUploadUpdateResult(ctx, f1.NodeID, pending[0].OpID, 3, "rev3", "md5rev3", 1024, 4444)
+	if err != nil || stale {
+		t.Fatalf("ApplyUploadUpdateResult matching: stale=%v err=%v", stale, err)
+	}
+	gotF1 = mustGetNode(t, st, ctx, f1.NodeID)
+	if gotF1.Dirty || gotF1.RemoteRevisionID != "rev3" || gotF1.Size != 1024 {
+		t.Fatalf("f1 after matching update = %+v", gotF1)
+	}
+
+	// Case 3: Superseded create with existing drive_id emits detached trash op without overwriting drive_id.
+	f2 := seedQueueTestFolderAndFile(t, st, ctx, "f2.txt", 10)
+	op2, err := st.EnqueueOrCoalesceContentUpload(ctx, f2.NodeID, 0)
+	if err != nil {
+		t.Fatalf("enqueue f2: %v", err)
+	}
+	if _, err := st.writer.ExecContext(ctx, `UPDATE nodes SET drive_id = 'existing-drv' WHERE node_id = ?`, f2.NodeID); err != nil {
+		t.Fatalf("assign drive_id: %v", err)
+	}
+	superseded, err = st.ApplyUploadCreateResult(ctx, f2.NodeID, op2, f2.Generation, "orphan-created-id", "r", "m", "", 10, 5555, false)
+	if err != nil || !superseded {
+		t.Fatalf("ApplyUploadCreateResult superseded=%v err=%v", superseded, err)
+	}
+	gotF2 := mustGetNode(t, st, ctx, f2.NodeID)
+	if gotF2.DriveID == nil || *gotF2.DriveID != "existing-drv" {
+		t.Fatalf("existing drive_id overwritten: %+v", gotF2.DriveID)
+	}
+	pending, _ = st.ListPendingUploadOps(ctx)
+	if len(pending) != 1 || pending[0].OpType != UploadOpTrash || pending[0].NodeID != nil || pending[0].TargetDriveID == nil || *pending[0].TargetDriveID != "orphan-created-id" {
+		t.Fatalf("expected detached trash op for orphan create, got %+v", pending)
+	}
+
+	// Test retry/failure/cancel helpers.
+	futureRetry := time.Now().Add(time.Hour).UnixNano()
+	if err := st.RecordUploadFailure(ctx, pending[0].OpID, futureRetry, "boom"); err != nil {
+		t.Fatalf("RecordUploadFailure: %v", err)
+	}
+	nextAt, hasNext, err := st.NextUploadRetryAt(ctx)
+	if err != nil || !hasNext || nextAt != futureRetry {
+		t.Fatalf("NextUploadRetryAt = (%d, %v, %v), want (%d, true)", nextAt, hasNext, err, futureRetry)
+	}
+	if err := st.ApplyUtimensResult(ctx, pending[0].OpID); err != nil {
+		t.Fatalf("ApplyUtimensResult: %v", err)
+	}
+	assertPendingCount(t, st, ctx, 0)
+
+	// CancelPendingUploadOpsForNode filtered vs all.
+	opC1, _ := st.EnqueueUploadOp(ctx, UploadOp{OpType: UploadOpUtimens, NodeID: intPtr(f1.NodeID)})
+	_, _ = st.EnqueueUploadOp(ctx, UploadOp{OpType: UploadOpRename, NodeID: intPtr(f1.NodeID)})
+	cancelled, err := st.CancelPendingUploadOpsForNode(ctx, f1.NodeID, UploadOpUtimens)
+	if err != nil || cancelled != 1 {
+		t.Fatalf("CancelPendingUploadOpsForNode filtered = (%d, %v), want 1", cancelled, err)
+	}
+	_ = opC1
+	cancelledAll, err := st.CancelPendingUploadOpsForNode(ctx, f1.NodeID)
+	if err != nil || cancelledAll != 1 {
+		t.Fatalf("CancelPendingUploadOpsForNode all = (%d, %v), want 1", cancelledAll, err)
+	}
+}

@@ -1115,3 +1115,63 @@ func TestFetcher_HydrateFileAndErrorPropagation(t *testing.T) {
 		t.Fatalf("HydrateFile ENOSPC err = %v, want syscall.ENOSPC", err)
 	}
 }
+
+func TestReadAtDirtyAndLocalOnlyOfflineAndHydrateForWrite(t *testing.T) {
+	ctx := context.Background()
+	const fileSize = store.ChunkSize + 123
+	remoteData := deterministicBytes(7, 0, fileSize)
+	sum := md5.Sum(remoteData)
+	remoteMD5 := hex.EncodeToString(sum[:])
+
+	var dlCalls atomic.Int32
+	dl := stubRangeDownloader(func(ctx context.Context, driveID string, start, end int64) ([]byte, error) {
+		dlCalls.Add(1)
+		if driveID != "drv-hydrate" {
+			return nil, fmt.Errorf("unexpected download for %s", driveID)
+		}
+		return append([]byte(nil), remoteData[start:end+1]...), nil
+	})
+	st, blobs, f := setupFetcherEnv(t, dl, 2)
+
+	// 1. Local-only file reads directly from local blob with zero downloads.
+	localFile, err := st.CreateLocalNode(ctx, store.RootNodeID, "local.txt", false, 100, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode: %v", err)
+	}
+	_, localFile, err = blobs.WriteLocalAt(ctx, localFile.NodeID, []byte("offline-local"), 0, 200)
+	if err != nil {
+		t.Fatalf("WriteLocalAt local: %v", err)
+	}
+	buf := make([]byte, 32)
+	n, err := f.ReadAt(ctx, localFile, buf, 0)
+	if !errors.Is(err, io.EOF) || n != len("offline-local") || string(buf[:n]) != "offline-local" {
+		t.Fatalf("ReadAt local = (%d, %q, %v)", n, buf[:n], err)
+	}
+	if dlCalls.Load() != 0 {
+		t.Fatalf("expected 0 download calls for local file, got %d", dlCalls.Load())
+	}
+
+	// 2. HydrateForWrite downloads full multi-chunk file and verifies MD5.
+	remoteNode := upsertRevisionedFile(t, st, "drv-hydrate", "remote.bin", fileSize, "rev-h", remoteMD5)
+	if err := f.HydrateForWrite(ctx, remoteNode); err != nil {
+		t.Fatalf("HydrateForWrite: %v", err)
+	}
+	if dlCalls.Load() != 2 {
+		t.Fatalf("download calls during HydrateForWrite = %d, want 2", dlCalls.Load())
+	}
+
+	// 3. After modifying hydrated file locally (dirty=true), ReadAt reads modified local bytes without hitting downloader.
+	_, dirtyNode, err := blobs.WriteLocalAt(ctx, remoteNode.NodeID, []byte("EDITED"), 10, 300)
+	if err != nil {
+		t.Fatalf("WriteLocalAt remoteNode: %v", err)
+	}
+	beforeCalls := dlCalls.Load()
+	got := make([]byte, 6)
+	n, err = f.ReadAt(ctx, dirtyNode, got, 10)
+	if err != nil || n != 6 || string(got) != "EDITED" {
+		t.Fatalf("ReadAt dirty = (%d, %q, %v)", n, got, err)
+	}
+	if dlCalls.Load() != beforeCalls {
+		t.Fatalf("ReadAt dirty triggered network download (%d -> %d)", beforeCalls, dlCalls.Load())
+	}
+}

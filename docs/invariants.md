@@ -29,7 +29,7 @@ Enforcement stages follow a promotion ladder: `prose` -> `checklist` -> `guard` 
 | --- | --- | --- | --- | --- |
 | `INV-STORE-01` | Crash write order is always: write blob bytes -> `fsync` blob -> commit SQLite transaction. Startup reconciles orphan blobs and stale chunk rows. | `design.md` §2 | checklist | `crashtest` build-tag fault-injection tests killing between steps |
 | `INV-STORE-02` | Open SQLite exclusively through the store constructor that sets DSN PRAGMAs (`busy_timeout(5000)`, `journal_mode(WAL)`, `synchronous(NORMAL)`, `foreign_keys(1)`, plus `query_only(1)` on the reader pool) so every pooled connection inherits them. | `design.md` §2 | guard | `forbidigo` banning raw `sql\.Open\(` outside `store/db.go` + pooled concurrency test |
-| `INV-STORE-03` | Cache accounting uses allocated sparse disk blocks (`st_blocks * 512`), never logical file size; FUSE `GetAttr` reports `ceil(size/512)` blocks for online-only files and live local size/mtime for dirty or open-write nodes. | `design.md` §2, §4 | checklist | Sparse-file accounting unit tests + FUSE `GetAttr` tests |
+| `INV-STORE-03` | Cache accounting uses allocated sparse disk blocks (`st_blocks * 512`), never logical file size; FUSE `GetAttr` reports `ceil(size/512)` blocks for online-only files and live local size/mtime for dirty or open-write nodes. | `design.md` §2, §4 | guard | `TestFUSE_INV_STORE_03_DirtyAndOpenWriteLiveGetAttr` + sparse-block accounting tests (`internal/store/blobs_test.go`, `internal/fs/fuse_test.go`) |
 
 ## Security and system isolation
 

@@ -1,0 +1,711 @@
+package syncer
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"sync"
+	"time"
+
+	"github.com/devmarkpro/omagrive/daemon/internal/auth"
+	"github.com/devmarkpro/omagrive/daemon/internal/cache"
+	"github.com/devmarkpro/omagrive/daemon/internal/config"
+	"github.com/devmarkpro/omagrive/daemon/internal/drive"
+	"github.com/devmarkpro/omagrive/daemon/internal/store"
+)
+
+const (
+	defaultBatchLimit  = 16
+	defaultBaseBackoff = 2 * time.Second
+	defaultMaxBackoff  = 5 * time.Minute
+)
+
+// DriveWriter is the narrow Google Drive write API surface used by Uploader.
+type DriveWriter interface {
+	CreateFolder(ctx context.Context, parentDriveID, name string, modifiedTimeNano int64) (drive.FileMeta, error)
+	CreateFileResumable(ctx context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error)
+	UpdateFileResumable(ctx context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error)
+	PatchFileMetadata(ctx context.Context, driveID string, patch drive.MetadataPatch) (drive.FileMeta, error)
+	GetFileMeta(ctx context.Context, driveID string) (drive.FileMeta, error)
+	HasNonTrashedChildren(ctx context.Context, folderDriveID string) (bool, error)
+}
+
+// EvictTrigger notifies the sliding-window cache evictor after dirty files upload cleanly.
+type EvictTrigger interface {
+	Trigger(protect ...cache.ChunkRef)
+}
+
+// UploaderOptions configures the event-driven durable upload queue worker.
+type UploaderOptions struct {
+	Store       *store.Store
+	Blobs       *store.BlobStore
+	Drive       DriveWriter
+	Evictor     EvictTrigger
+	Offline     *drive.OfflineTracker
+	OnAuthError func(err error)
+	BatchLimit  int
+	BaseBackoff time.Duration
+	MaxBackoff  time.Duration
+	Now         func() time.Time
+	Logger      *slog.Logger
+}
+
+// UploadStatus summarizes the uploader worker's current runtime state.
+type UploadStatus struct {
+	Running       bool
+	Paused        bool
+	AuthBlocked   bool
+	PendingCount  int
+	LastError     string
+	LastSuccessAt time.Time
+}
+
+type utimensOpPayload struct {
+	MTime int64 `json:"mtime"`
+}
+
+type metadataOpPayload struct {
+	Name            *string  `json:"name,omitempty"`
+	AddParents      []string `json:"add_parents,omitempty"`
+	RemoveParents   []string `json:"remove_parents,omitempty"`
+	NewParentNodeID *int64   `json:"new_parent_node_id,omitempty"`
+	OldParentNodeID *int64   `json:"old_parent_node_id,omitempty"`
+}
+
+// Uploader drains SQLite's durable upload_queue in an event-driven background loop
+// without polling and without holding node locks across remote Drive HTTP calls.
+type Uploader struct {
+	store       *store.Store
+	blobs       *store.BlobStore
+	drive       DriveWriter
+	evictor     EvictTrigger
+	offline     *drive.OfflineTracker
+	onAuthError func(err error)
+	batchLimit  int
+	baseBackoff time.Duration
+	maxBackoff  time.Duration
+	now         func() time.Time
+	logger      *slog.Logger
+
+	wakeCh chan struct{}
+
+	mu            sync.Mutex
+	running       bool
+	paused        bool
+	authBlocked   bool
+	lastError     string
+	lastSuccessAt time.Time
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
+}
+
+// NewUploader validates required dependencies and constructs an Uploader.
+func NewUploader(opts UploaderOptions) (*Uploader, error) {
+	if opts.Store == nil {
+		return nil, errors.New("syncer.NewUploader requires non-nil Store")
+	}
+	if opts.Blobs == nil {
+		return nil, errors.New("syncer.NewUploader requires non-nil Blobs")
+	}
+	if opts.Drive == nil {
+		return nil, errors.New("syncer.NewUploader requires non-nil Drive")
+	}
+
+	batchLimit := opts.BatchLimit
+	if batchLimit <= 0 {
+		batchLimit = defaultBatchLimit
+	}
+	baseBackoff := opts.BaseBackoff
+	if baseBackoff <= 0 {
+		baseBackoff = defaultBaseBackoff
+	}
+	maxBackoff := opts.MaxBackoff
+	if maxBackoff <= 0 {
+		maxBackoff = defaultMaxBackoff
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, config.NewLoggerOptions(slog.LevelInfo)))
+	}
+
+	return &Uploader{
+		store:       opts.Store,
+		blobs:       opts.Blobs,
+		drive:       opts.Drive,
+		evictor:     opts.Evictor,
+		offline:     opts.Offline,
+		onAuthError: opts.OnAuthError,
+		batchLimit:  batchLimit,
+		baseBackoff: baseBackoff,
+		maxBackoff:  maxBackoff,
+		now:         nowFn,
+		logger:      logger,
+		wakeCh:      make(chan struct{}, 1),
+	}, nil
+}
+
+// Start launches the event-driven upload worker loop bound to ctx.
+func (u *Uploader) Start(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("uploader.Start: context must not be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	u.mu.Lock()
+	if u.running {
+		u.mu.Unlock()
+		return errors.New("uploader already running")
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	u.running = true
+	u.cancel = cancel
+	u.wg.Add(1)
+	u.mu.Unlock()
+
+	go u.runLoop(runCtx)
+	u.Notify()
+	return nil
+}
+
+// Stop cancels the upload worker loop and waits for any in-flight upload step to finish.
+func (u *Uploader) Stop() {
+	u.mu.Lock()
+	cancel := u.cancel
+	u.cancel = nil
+	u.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	u.wg.Wait()
+}
+
+// Notify wakes the upload worker cleanly without blocking.
+func (u *Uploader) Notify() {
+	select {
+	case u.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+// ScheduleNode coalesces/enqueues a content upload for nodeID after delay and wakes
+// the upload worker so retry timers adjust without polling.
+func (u *Uploader) ScheduleNode(ctx context.Context, nodeID int64, delay time.Duration) error {
+	if _, err := u.store.EnqueueOrCoalesceContentUpload(ctx, nodeID, delay); err != nil {
+		return err
+	}
+	u.Notify()
+	return nil
+}
+
+// SetPaused pauses or resumes upload processing. Resuming also clears authBlocked
+// after a user re-authenticates and wakes the worker.
+func (u *Uploader) SetPaused(paused bool) {
+	u.mu.Lock()
+	u.paused = paused
+	if !paused {
+		u.authBlocked = false
+	}
+	u.mu.Unlock()
+	if !paused {
+		u.Notify()
+	}
+}
+
+// Status returns a snapshot of worker state and pending upload queue count.
+func (u *Uploader) Status(ctx context.Context) UploadStatus {
+	u.mu.Lock()
+	st := UploadStatus{
+		Running:       u.running,
+		Paused:        u.paused,
+		AuthBlocked:   u.authBlocked,
+		LastError:     u.lastError,
+		LastSuccessAt: u.lastSuccessAt,
+	}
+	u.mu.Unlock()
+
+	if ctx != nil {
+		if count, err := u.store.CountPendingUploads(ctx); err == nil {
+			st.PendingCount = count
+		}
+	}
+	return st
+}
+
+func (u *Uploader) runLoop(ctx context.Context) {
+	defer func() {
+		u.mu.Lock()
+		u.running = false
+		u.cancel = nil
+		u.mu.Unlock()
+		u.wg.Done()
+	}()
+
+	var timer *time.Timer
+	stopTimer := func() {
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer = nil
+		}
+	}
+	defer stopTimer()
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+
+		waitDur, waitNeeded := u.step(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		if !waitNeeded {
+			continue
+		}
+
+		var timerCh <-chan time.Time
+		if waitDur > 0 {
+			stopTimer()
+			timer = time.NewTimer(waitDur)
+			timerCh = timer.C
+		} else {
+			stopTimer()
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-u.wakeCh:
+			stopTimer()
+		case <-timerCh:
+		}
+	}
+}
+
+func (u *Uploader) isBlocked() bool {
+	u.mu.Lock()
+	blocked := u.paused || u.authBlocked
+	u.mu.Unlock()
+	return blocked
+}
+
+func (u *Uploader) step(ctx context.Context) (time.Duration, bool) {
+	if u.isBlocked() {
+		return 0, true
+	}
+
+	ops, err := u.store.ListReadyUploadOps(ctx, u.now().UnixNano(), u.batchLimit)
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, true
+		}
+		u.setLastError(err.Error())
+		return u.baseBackoff, true
+	}
+
+	if len(ops) == 0 {
+		nextAt, hasNext, nextErr := u.store.NextUploadRetryAt(ctx)
+		if nextErr != nil || !hasNext || nextAt == math.MaxInt64 {
+			return 0, true
+		}
+		delay := time.Duration(nextAt - u.now().UnixNano())
+		if delay <= 0 {
+			delay = time.Millisecond
+		}
+		return delay, true
+	}
+
+	if u.offline != nil {
+		if allow, retryIn := u.offline.Allow(); !allow {
+			if retryIn <= 0 {
+				retryIn = time.Millisecond
+			}
+			return retryIn, true
+		}
+	}
+
+	for _, op := range ops {
+		if ctx.Err() != nil || u.isBlocked() {
+			return 0, true
+		}
+		if err := u.processOp(ctx, op); err != nil {
+			stopBatch, waitDur := u.handleOpError(ctx, op, err)
+			if stopBatch {
+				return waitDur, true
+			}
+		} else {
+			u.mu.Lock()
+			u.lastError = ""
+			u.lastSuccessAt = u.now()
+			u.mu.Unlock()
+		}
+	}
+
+	return 0, false
+}
+
+func (u *Uploader) handleOpError(ctx context.Context, op store.UploadOp, err error) (bool, time.Duration) {
+	if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+		return true, 0
+	}
+	u.setLastError(err.Error())
+
+	if errors.Is(err, auth.ErrAuthRequired) || errors.Is(err, auth.ErrAccountMismatch) {
+		u.mu.Lock()
+		u.authBlocked = true
+		cb := u.onAuthError
+		u.mu.Unlock()
+		if cb != nil {
+			cb(err)
+		}
+		u.logger.Warn("upload paused pending re-authentication", "op_id", op.OpID, "op_type", op.OpType, "error", err)
+		return true, 0
+	}
+
+	if drive.IsTerminalDriveError(err) {
+		_ = u.store.RecordUploadFailure(ctx, op.OpID, math.MaxInt64, err.Error())
+		u.logger.Error("terminal drive upload error", "op_id", op.OpID, "op_type", op.OpType, "error", err)
+		return false, 0
+	}
+
+	backoff := u.retryBackoff(op.Attempts)
+	nextRetry := u.now().Add(backoff).UnixNano()
+	_ = u.store.RecordUploadFailure(ctx, op.OpID, nextRetry, err.Error())
+	u.logger.Warn("upload attempt failed, scheduling retry", "op_id", op.OpID, "op_type", op.OpType, "retry_in", backoff, "error", err)
+
+	if errors.Is(err, drive.ErrOffline) && u.offline != nil {
+		if allow, retryIn := u.offline.Allow(); !allow && retryIn > 0 {
+			return true, retryIn
+		}
+		return true, backoff
+	}
+	return false, 0
+}
+
+func (u *Uploader) retryBackoff(attempts int) time.Duration {
+	shift := attempts
+	if shift < 0 {
+		shift = 0
+	}
+	if shift > 10 {
+		shift = 10
+	}
+	d := u.baseBackoff << shift
+	if d <= 0 || d > u.maxBackoff {
+		return u.maxBackoff
+	}
+	return d
+}
+
+func (u *Uploader) setLastError(msg string) {
+	u.mu.Lock()
+	u.lastError = msg
+	u.mu.Unlock()
+}
+
+func (u *Uploader) processOp(ctx context.Context, op store.UploadOp) error {
+	switch op.OpType {
+	case store.UploadOpCreate:
+		return u.processCreateOp(ctx, op)
+	case store.UploadOpUpdate:
+		return u.processUpdateOp(ctx, op)
+	case store.UploadOpUtimens:
+		return u.processUtimensOp(ctx, op)
+	case store.UploadOpTrash:
+		return u.processTrashOp(ctx, op)
+	case store.UploadOpRename:
+		return u.processRenameOrMoveOp(ctx, op, true)
+	case store.UploadOpMove:
+		return u.processRenameOrMoveOp(ctx, op, false)
+	default:
+		return u.store.CompleteUploadOp(ctx, op.OpID)
+	}
+}
+
+func (u *Uploader) processCreateOp(ctx context.Context, op store.UploadOp) error {
+	if op.NodeID == nil {
+		return u.store.CompleteUploadOp(ctx, op.OpID)
+	}
+	node, err := u.store.GetNode(ctx, *op.NodeID)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && node.Trashed) {
+		return u.store.CompleteUploadOp(ctx, op.OpID)
+	}
+	if err != nil {
+		return err
+	}
+	if node.DriveID != nil && *node.DriveID != "" {
+		return u.store.CompleteUploadOp(ctx, op.OpID)
+	}
+	if !node.IsDir && node.Generation != op.OpGeneration {
+		_, err := u.store.EnqueueOrCoalesceContentUpload(ctx, node.NodeID, 0)
+		return err
+	}
+
+	parentDriveID, parentMissing, err := u.resolveParentDriveID(ctx, node.ParentID)
+	if err != nil {
+		return err
+	}
+	if parentMissing {
+		return u.store.CompleteUploadOp(ctx, op.OpID)
+	}
+	if parentDriveID == "" {
+		return errors.New("parent folder missing remote drive_id")
+	}
+
+	name := effectiveNodeName(node)
+	if node.IsDir {
+		meta, err := u.drive.CreateFolder(ctx, parentDriveID, name, node.MTime)
+		if err != nil {
+			return err
+		}
+		_, err = u.store.ApplyUploadCreateResult(
+			ctx, node.NodeID, op.OpID, op.OpGeneration,
+			meta.ID, meta.HeadRevisionID, meta.MD5Checksum, meta.WebViewLink,
+			0, meta.ModifiedTimeUnixNano, true,
+		)
+		return err
+	}
+
+	return u.uploadContentOp(ctx, op, node, parentDriveID, name, true)
+}
+
+func (u *Uploader) processUpdateOp(ctx context.Context, op store.UploadOp) error {
+	if op.NodeID == nil {
+		return u.store.CompleteUploadOp(ctx, op.OpID)
+	}
+	node, err := u.store.GetNode(ctx, *op.NodeID)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && (node.Trashed || node.IsDir)) {
+		return u.store.CompleteUploadOp(ctx, op.OpID)
+	}
+	if err != nil {
+		return err
+	}
+	if node.DriveID == nil || *node.DriveID == "" {
+		_, err := u.store.EnqueueOrCoalesceContentUpload(ctx, node.NodeID, 0)
+		return err
+	}
+	if node.Generation != op.OpGeneration {
+		_, err := u.store.EnqueueOrCoalesceContentUpload(ctx, node.NodeID, 0)
+		return err
+	}
+	return u.uploadContentOp(ctx, op, node, "", effectiveNodeName(node), false)
+}
+
+func (u *Uploader) uploadContentOp(
+	ctx context.Context,
+	op store.UploadOp,
+	node store.Node,
+	parentDriveID string,
+	name string,
+	isCreate bool,
+) error {
+	f, size, err := u.blobs.OpenLocalBlobForUpload(ctx, node.NodeID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return u.store.CompleteUploadOp(ctx, op.OpID)
+		}
+		return err
+	}
+	defer func() { _ = f.Close() }()
+
+	driveID := ""
+	if node.DriveID != nil {
+		driveID = *node.DriveID
+	}
+	req := drive.ResumableUploadRequest{
+		ParentDriveID: parentDriveID,
+		DriveID:       driveID,
+		Name:          name,
+		MimeType:      node.MimeType,
+		ModifiedTime:  node.MTime,
+		Content:       f,
+		Size:          size,
+		ExistingURI:   op.ResumableURI,
+		OnURI: func(uri string) error {
+			return u.store.UpdateUploadResumableURI(ctx, op.OpID, uri)
+		},
+	}
+
+	var meta drive.FileMeta
+	if isCreate {
+		meta, err = u.drive.CreateFileResumable(ctx, req)
+	} else {
+		meta, err = u.drive.UpdateFileResumable(ctx, req)
+	}
+	_ = f.Close()
+	if err != nil {
+		return err
+	}
+
+	var staleOrSuperseded bool
+	if isCreate {
+		staleOrSuperseded, err = u.store.ApplyUploadCreateResult(
+			ctx, node.NodeID, op.OpID, op.OpGeneration,
+			meta.ID, meta.HeadRevisionID, meta.MD5Checksum, meta.WebViewLink,
+			meta.Size, meta.ModifiedTimeUnixNano, false,
+		)
+	} else {
+		staleOrSuperseded, err = u.store.ApplyUploadUpdateResult(
+			ctx, node.NodeID, op.OpID, op.OpGeneration,
+			meta.HeadRevisionID, meta.MD5Checksum, meta.Size, meta.ModifiedTimeUnixNano,
+		)
+	}
+	if err != nil {
+		return err
+	}
+	if !staleOrSuperseded && u.evictor != nil {
+		u.evictor.Trigger()
+	}
+	return nil
+}
+
+func (u *Uploader) processUtimensOp(ctx context.Context, op store.UploadOp) error {
+	if op.NodeID == nil {
+		return u.store.CompleteUploadOp(ctx, op.OpID)
+	}
+	node, err := u.store.GetNode(ctx, *op.NodeID)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && node.Trashed) {
+		return u.store.CompleteUploadOp(ctx, op.OpID)
+	}
+	if err != nil {
+		return err
+	}
+	if node.Dirty || node.DriveID == nil || *node.DriveID == "" {
+		return u.store.CompleteUploadOp(ctx, op.OpID)
+	}
+
+	mtime := node.MTime
+	if op.PayloadJSON != "" && op.PayloadJSON != "{}" {
+		var payload utimensOpPayload
+		if jsonErr := json.Unmarshal([]byte(op.PayloadJSON), &payload); jsonErr == nil && payload.MTime > 0 {
+			mtime = payload.MTime
+		}
+	}
+	if _, err := u.drive.PatchFileMetadata(ctx, *node.DriveID, drive.MetadataPatch{ModifiedTime: &mtime}); err != nil {
+		return err
+	}
+	return u.store.ApplyUtimensResult(ctx, op.OpID)
+}
+
+func (u *Uploader) processTrashOp(ctx context.Context, op store.UploadOp) error {
+	targetID := ""
+	if op.TargetDriveID != nil && *op.TargetDriveID != "" {
+		targetID = *op.TargetDriveID
+	} else if op.NodeID != nil {
+		node, err := u.store.GetNode(ctx, *op.NodeID)
+		if errors.Is(err, store.ErrNotFound) {
+			return u.store.CompleteUploadOp(ctx, op.OpID)
+		}
+		if err != nil {
+			return err
+		}
+		if node.DriveID != nil {
+			targetID = *node.DriveID
+		}
+	}
+	if targetID == "" {
+		return u.store.CompleteUploadOp(ctx, op.OpID)
+	}
+
+	trashed := true
+	if _, err := u.drive.PatchFileMetadata(ctx, targetID, drive.MetadataPatch{Trashed: &trashed}); err != nil {
+		return err
+	}
+	return u.store.CompleteUploadOp(ctx, op.OpID)
+}
+
+func (u *Uploader) processRenameOrMoveOp(ctx context.Context, op store.UploadOp, isRename bool) error {
+	if op.NodeID == nil {
+		return u.store.CompleteUploadOp(ctx, op.OpID)
+	}
+	node, err := u.store.GetNode(ctx, *op.NodeID)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && node.Trashed) {
+		return u.store.CompleteUploadOp(ctx, op.OpID)
+	}
+	if err != nil {
+		return err
+	}
+	if node.DriveID == nil || *node.DriveID == "" {
+		return u.store.CompleteUploadOp(ctx, op.OpID)
+	}
+
+	var payload metadataOpPayload
+	if op.PayloadJSON != "" && op.PayloadJSON != "{}" {
+		if err := json.Unmarshal([]byte(op.PayloadJSON), &payload); err != nil {
+			return fmt.Errorf("decode %s payload for op %d: %w", op.OpType, op.OpID, err)
+		}
+	}
+
+	var patch drive.MetadataPatch
+	if isRename {
+		name := effectiveNodeName(node)
+		if payload.Name != nil && *payload.Name != "" {
+			name = *payload.Name
+		}
+		patch.Name = &name
+	} else {
+		patch.AddParents = payload.AddParents
+		patch.RemoveParents = payload.RemoveParents
+		if len(patch.AddParents) == 0 && payload.NewParentNodeID != nil {
+			if pDriveID, missing, pErr := u.resolveParentDriveID(ctx, payload.NewParentNodeID); pErr != nil {
+				return pErr
+			} else if !missing && pDriveID != "" {
+				patch.AddParents = []string{pDriveID}
+			}
+		}
+		if len(patch.RemoveParents) == 0 && payload.OldParentNodeID != nil {
+			if pDriveID, missing, pErr := u.resolveParentDriveID(ctx, payload.OldParentNodeID); pErr != nil {
+				return pErr
+			} else if !missing && pDriveID != "" {
+				patch.RemoveParents = []string{pDriveID}
+			}
+		}
+	}
+
+	if _, err := u.drive.PatchFileMetadata(ctx, *node.DriveID, patch); err != nil {
+		return err
+	}
+	return u.store.CompleteUploadOp(ctx, op.OpID)
+}
+
+func (u *Uploader) resolveParentDriveID(ctx context.Context, parentID *int64) (driveID string, missing bool, err error) {
+	if parentID == nil || *parentID <= store.RootNodeID {
+		rootNode, getErr := u.store.GetNode(ctx, store.RootNodeID)
+		if getErr == nil && rootNode.DriveID != nil && *rootNode.DriveID != "" {
+			return *rootNode.DriveID, false, nil
+		}
+		return "root", false, nil
+	}
+	parent, getErr := u.store.GetNode(ctx, *parentID)
+	if errors.Is(getErr, store.ErrNotFound) || (getErr == nil && parent.Trashed) {
+		return "", true, nil
+	}
+	if getErr != nil {
+		return "", false, getErr
+	}
+	if parent.DriveID == nil || *parent.DriveID == "" {
+		return "", false, nil
+	}
+	return *parent.DriveID, false, nil
+}
+
+func effectiveNodeName(n store.Node) string {
+	if n.LocalName != "" {
+		return n.LocalName
+	}
+	return n.DriveName
+}

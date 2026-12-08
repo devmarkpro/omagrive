@@ -23,8 +23,20 @@ const (
 	RootNodeID int64 = 1
 )
 
-// ErrNotFound is returned when a requested node or sync_state row does not exist.
-var ErrNotFound = errors.New("store: not found")
+var (
+	// ErrNotFound is returned when a requested node or sync_state row does not exist.
+	ErrNotFound = errors.New("store: not found")
+	// ErrAlreadyExists is returned when creating a child whose active local_name already exists.
+	ErrAlreadyExists = errors.New("store: already exists")
+	// ErrNotEmpty is returned when removing or overwriting a non-empty directory.
+	ErrNotEmpty = errors.New("store: directory not empty")
+	// ErrPermission is returned when a local write violates Drive edit/stub permissions.
+	ErrPermission = errors.New("store: permission denied")
+	// ErrNotDir is returned when a directory operation targets a non-directory node.
+	ErrNotDir = errors.New("store: not a directory")
+	// ErrIsDir is returned when a regular-file operation targets a directory node.
+	ErrIsDir = errors.New("store: is a directory")
+)
 
 // Node represents a row in the SQLite nodes table.
 type Node struct {
@@ -734,6 +746,210 @@ func (s *Store) InsertLocalNode(ctx context.Context, n Node) (Node, error) {
 		return Node{}, fmt.Errorf("commit local node: %w", err)
 	}
 	return inserted, nil
+}
+
+// CreateLocalNode atomically validates parent editability and active name
+// uniqueness, inserts a local-only file or folder row (drive_id = NULL,
+// dirty = !isDir, generation = 1), and optionally enqueues an immediate "create"
+// op in upload_queue within the same writer transaction.
+func (s *Store) CreateLocalNode(ctx context.Context, parentID int64, name string, isDir bool, mtimeNano int64, queueImmediate bool) (Node, error) {
+	if ctx == nil {
+		return Node{}, errors.New("CreateLocalNode: context must not be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return Node{}, err
+	}
+	if parentID < RootNodeID {
+		return Node{}, fmt.Errorf("CreateLocalNode requires parent_id >= %d", RootNodeID)
+	}
+	if !IsValidPOSIXName(name) {
+		return Node{}, fmt.Errorf("invalid POSIX local_name %q", name)
+	}
+
+	if err := s.pinGate.acquireExclusive(ctx); err != nil {
+		return Node{}, err
+	}
+	defer s.pinGate.releaseExclusive()
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return Node{}, fmt.Errorf("begin create local node tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	parent, err := getNodeWith(ctx, tx, parentID)
+	if err != nil {
+		return Node{}, err
+	}
+	if parent.Trashed {
+		return Node{}, fmt.Errorf("%w: parent node_id %d trashed", ErrNotFound, parentID)
+	}
+	if !parent.IsDir {
+		return Node{}, fmt.Errorf("%w: parent node_id %d is not a directory", ErrNotDir, parentID)
+	}
+	if !parent.CanEdit {
+		return Node{}, fmt.Errorf("%w: parent node_id %d is read-only", ErrPermission, parentID)
+	}
+
+	var existingID int64
+	collErr := tx.QueryRowContext(
+		ctx,
+		`SELECT node_id FROM nodes WHERE parent_id = ? AND local_name = ? AND trashed = 0 LIMIT 1`,
+		parentID, name,
+	).Scan(&existingID)
+	if collErr == nil {
+		return Node{}, fmt.Errorf("%w: %q already exists under parent %d", ErrAlreadyExists, name, parentID)
+	}
+	if !errors.Is(collErr, sql.ErrNoRows) {
+		return Node{}, fmt.Errorf("check sibling collision under %d: %w", parentID, collErr)
+	}
+
+	mimeType := ""
+	if isDir {
+		mimeType = "application/vnd.google-apps.folder"
+	}
+	n := Node{
+		ParentID:    &parentID,
+		DriveName:   name,
+		LocalName:   name,
+		MimeType:    mimeType,
+		MTime:       mtimeNano,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+		IsDir:       isDir,
+		Dirty:       !isDir,
+		Generation:  1,
+	}
+	id, err := insertNodeRowTx(ctx, tx, n, nil, name, 1)
+	if err != nil {
+		return Node{}, fmt.Errorf("insert local node %q: %w", name, err)
+	}
+
+	if queueImmediate {
+		nowNano := time.Now().UnixNano()
+		if _, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO upload_queue (
+				op_type, node_id, target_drive_id, resumable_uri,
+				op_generation, payload_json, created_at, retry_after, attempts, last_error
+			) VALUES ('create', ?, NULL, '', 1, '{}', ?, ?, 0, '')`,
+			id, nowNano, nowNano,
+		); err != nil {
+			return Node{}, fmt.Errorf("enqueue immediate create for node %d: %w", id, err)
+		}
+	}
+
+	inserted, err := getNodeWith(ctx, tx, id)
+	if err != nil {
+		return Node{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Node{}, fmt.Errorf("commit local node %q: %w", name, err)
+	}
+	return inserted, nil
+}
+
+// DeleteLocalNodeIfUnuploaded removes a freshly created local-only node row
+// when post-insert blob allocation fails before exposing the inode to FUSE.
+func (s *Store) DeleteLocalNodeIfUnuploaded(ctx context.Context, nodeID int64) error {
+	if ctx == nil {
+		return errors.New("DeleteLocalNodeIfUnuploaded: context must not be nil")
+	}
+	if nodeID <= RootNodeID {
+		return nil
+	}
+	unlock := s.LockNode(nodeID)
+	defer unlock()
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin rollback local node %d: %w", nodeID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM upload_queue WHERE node_id = ?`, nodeID); err != nil {
+		return fmt.Errorf("clear upload_queue for rollback node %d: %w", nodeID, err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM nodes WHERE node_id = ? AND drive_id IS NULL`, nodeID); err != nil {
+		return fmt.Errorf("delete unuploaded local node %d: %w", nodeID, err)
+	}
+	return tx.Commit()
+}
+
+// UpdateNodeMTime updates mtime on an editable non-stub active node and, when
+// enqueueUtimens && node.DriveID != nil && !node.Dirty, coalesces a "utimens"
+// operation in upload_queue within the same writer transaction.
+func (s *Store) UpdateNodeMTime(ctx context.Context, nodeID, mtimeNano int64, enqueueUtimens bool) (Node, error) {
+	if ctx == nil {
+		return Node{}, errors.New("UpdateNodeMTime: context must not be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return Node{}, err
+	}
+	if nodeID < RootNodeID {
+		return Node{}, fmt.Errorf("invalid node_id %d", nodeID)
+	}
+
+	unlock := s.LockNode(nodeID)
+	defer unlock()
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return Node{}, fmt.Errorf("begin UpdateNodeMTime tx for node %d: %w", nodeID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	node, err := getNodeWith(ctx, tx, nodeID)
+	if err != nil {
+		return Node{}, err
+	}
+	if node.Trashed {
+		return Node{}, fmt.Errorf("%w: node_id %d trashed", ErrNotFound, nodeID)
+	}
+	if !node.CanEdit || node.IsWorkspaceStub {
+		return Node{}, fmt.Errorf("%w: node_id %d is not editable", ErrPermission, nodeID)
+	}
+
+	if _, err := tx.ExecContext(ctx, `UPDATE nodes SET mtime = ? WHERE node_id = ?`, mtimeNano, nodeID); err != nil {
+		return Node{}, fmt.Errorf("update mtime for node %d: %w", nodeID, err)
+	}
+
+	if enqueueUtimens && node.DriveID != nil && *node.DriveID != "" && !node.Dirty {
+		nowNano := time.Now().UnixNano()
+		res, err := tx.ExecContext(
+			ctx,
+			`UPDATE upload_queue
+			SET op_generation = ?, retry_after = ?, attempts = 0, last_error = ''
+			WHERE node_id = ? AND op_type = 'utimens'`,
+			node.Generation, nowNano, nodeID,
+		)
+		if err != nil {
+			return Node{}, fmt.Errorf("coalesce utimens op for node %d: %w", nodeID, err)
+		}
+		rows, raErr := res.RowsAffected()
+		if raErr != nil || rows == 0 {
+			if _, insErr := tx.ExecContext(
+				ctx,
+				`INSERT INTO upload_queue (
+					op_type, node_id, target_drive_id, resumable_uri,
+					op_generation, payload_json, created_at, retry_after, attempts, last_error
+				) VALUES ('utimens', ?, NULL, '', ?, '{}', ?, ?, 0, '')`,
+				nodeID, node.Generation, nowNano, nowNano,
+			); insErr != nil {
+				return Node{}, fmt.Errorf("enqueue utimens op for node %d: %w", nodeID, insErr)
+			}
+		}
+	}
+
+	updated, err := getNodeWith(ctx, tx, nodeID)
+	if err != nil {
+		return Node{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Node{}, fmt.Errorf("commit UpdateNodeMTime for node %d: %w", nodeID, err)
+	}
+	return updated, nil
 }
 
 func insertNodeRowTx(ctx context.Context, tx *sql.Tx, n Node, driveID any, localName string, gen int64) (int64, error) {

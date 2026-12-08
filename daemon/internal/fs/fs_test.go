@@ -420,3 +420,141 @@ func TestSplitUnixNanoAndFillAttrPre1970(t *testing.T) {
 		})
 	}
 }
+
+type stubWriteHydrator struct {
+	calls int
+	fn    func(ctx context.Context, node store.Node) error
+}
+
+func (s *stubWriteHydrator) HydrateForWrite(ctx context.Context, node store.Node) error {
+	s.calls++
+	if s.fn != nil {
+		return s.fn(ctx, node)
+	}
+	return nil
+}
+
+type stubUploadNotifier struct {
+	count int
+}
+
+func (s *stubUploadNotifier) Notify() { s.count++ }
+
+func TestWriteErrnoNameValidationAndSpikeS04Open(t *testing.T) {
+	ctx := context.Background()
+
+	// Validate POSIX name boundaries.
+	if got := validateFSPOSIXName("ok-file.txt"); got != 0 {
+		t.Fatalf("valid name got errno %v", got)
+	}
+	if got := validateFSPOSIXName(strings.Repeat("a", store.MaxPOSIXNameBytes+1)); got != syscall.ENAMETOOLONG {
+		t.Fatalf("long name got %v, want ENAMETOOLONG", got)
+	}
+	for _, bad := range []string{"", ".", "..", "a/b", "x\x00y"} {
+		if got := validateFSPOSIXName(bad); got != syscall.EINVAL {
+			t.Fatalf("bad name %q got %v, want EINVAL", bad, got)
+		}
+	}
+
+	// Validate errno mapping.
+	errCases := []struct {
+		err  error
+		want syscall.Errno
+	}{
+		{store.ErrAlreadyExists, syscall.EEXIST},
+		{store.ErrNotDir, syscall.ENOTDIR},
+		{store.ErrIsDir, syscall.EISDIR},
+		{store.ErrPermission, syscall.EACCES},
+		{store.ErrNotFound, syscall.ENOENT},
+		{store.ErrNotEmpty, syscall.ENOTEMPTY},
+		{store.ErrIncompleteHydration, syscall.EIO},
+		{store.ErrBlobSymlink, syscall.EIO},
+		{syscall.ENOSPC, syscall.ENOSPC},
+		{syscall.EROFS, syscall.EROFS},
+	}
+	for _, tc := range errCases {
+		if got := mapWriteErrno(ctx, tc.err); got != tc.want {
+			t.Fatalf("mapWriteErrno(%v) = %v, want %v", tc.err, got, tc.want)
+		}
+	}
+
+	// Unit test Spike S04 & hydration gate on DriveNode directly.
+	baseDir := t.TempDir()
+	st, stErr := store.Open(filepath.Join(baseDir, "index.db"))
+	blobs, blobErr := store.NewBlobStore(filepath.Join(baseDir, "blobs"), st)
+	if stErr != nil || blobErr != nil {
+		t.Fatalf("open test storage: store=%v blobs=%v", stErr, blobErr)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	drvID := "drv-s04"
+	rootID := store.RootNodeID
+	cleanNode, err := st.UpsertNode(ctx, store.Node{
+		ParentID:    &rootID,
+		DriveID:     &drvID,
+		DriveName:   "probe.txt",
+		Size:        12,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+		MTime:       1000,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+
+	hyd := &stubWriteHydrator{fn: func(ctx context.Context, node store.Node) error {
+		return blobs.WriteChunk(ctx, node.NodeID, 0, []byte("0123456789ab"))
+	}}
+	notif := &stubUploadNotifier{}
+	state := newMountState(MountOptions{
+		Store:          st,
+		Blobs:          blobs,
+		Hydrator:       hyd,
+		UploadNotifier: notif,
+		UploadDebounce: -1,
+	}, nil)
+	d := newDriveNode(cleanNode.NodeID, state)
+
+	// Open(O_WRONLY) without O_TRUNC must NOT hydrate, dirty, or enqueue on Release.
+	fh, flags, errno := d.Open(ctx, syscall.O_WRONLY)
+	if errno != 0 || flags != 0 {
+		t.Fatalf("Open(O_WRONLY) = (%v, %d, %v)", fh, flags, errno)
+	}
+	if hyd.calls != 0 || notif.count != 0 {
+		t.Fatalf("Spike S04 violated on Open: hyd=%d notif=%d", hyd.calls, notif.count)
+	}
+	if errno := d.Release(ctx, fh); errno != 0 {
+		t.Fatalf("Release err = %v", errno)
+	}
+	afterProbe, _ := st.GetNode(ctx, cleanNode.NodeID)
+	if afterProbe.Dirty || notif.count != 0 {
+		t.Fatalf("Spike S04 violated after Release: dirty=%v notif=%d", afterProbe.Dirty, notif.count)
+	}
+
+	// Partial Write triggers HydrateForWrite once, writes, and overlays Getattr (INV-STORE-03).
+	fh2, _, errno := d.Open(ctx, syscall.O_WRONLY)
+	if errno != 0 {
+		t.Fatalf("second Open(O_WRONLY) errno = %v", errno)
+	}
+	if written, wErrno := d.Write(ctx, fh2, []byte("XY"), 2); wErrno != 0 || written != 2 {
+		t.Fatalf("Write = (%d, %v)", written, wErrno)
+	}
+	if hyd.calls != 1 {
+		t.Fatalf("HydrateForWrite calls = %d, want 1", hyd.calls)
+	}
+	var attrOut fuse.AttrOut
+	if gErrno := d.Getattr(ctx, fh2, &attrOut); gErrno != 0 || attrOut.Size != 12 || attrOut.Blocks != 1 {
+		t.Fatalf("Getattr live = (%v, size=%d blocks=%d)", gErrno, attrOut.Size, attrOut.Blocks)
+	}
+	_ = d.Release(ctx, fh2)
+	if notif.count != 1 {
+		t.Fatalf("UploadNotifier count after Release = %d, want 1", notif.count)
+	}
+
+	// Blobs == nil keeps mount strictly EROFS.
+	roNode := newDriveNode(cleanNode.NodeID, newMountState(MountOptions{Store: st}, nil))
+	if _, _, roErrno := roNode.Open(ctx, syscall.O_WRONLY); roErrno != syscall.EROFS {
+		t.Fatalf("RO Open(O_WRONLY) = %v, want EROFS", roErrno)
+	}
+}

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"log/slog"
 	"math"
 	"os"
 	"sync/atomic"
@@ -19,14 +18,11 @@ import (
 )
 
 // DriveNode backs every FUSE inode in OmaGDrive by querying SQLite metadata
-// and routing content reads through ContentReader (INV-FUSE-01..03).
+// and routing content reads/writes through store/BlobStore/ContentReader (INV-FUSE-01..03).
 type DriveNode struct {
 	gofusefs.Inode
-	nodeID  int64
-	store   *store.Store
-	reader  ContentReader
-	tracker OpenHandleTracker
-	logger  *slog.Logger
+	nodeID int64
+	state  *mountState
 }
 
 var (
@@ -37,6 +33,7 @@ var (
 	_ gofusefs.NodeOpener        = (*DriveNode)(nil)
 	_ gofusefs.NodeReader        = (*DriveNode)(nil)
 	_ gofusefs.NodeFlusher       = (*DriveNode)(nil)
+	_ gofusefs.NodeFsyncer       = (*DriveNode)(nil)
 	_ gofusefs.NodeReleaser      = (*DriveNode)(nil)
 	_ gofusefs.NodeGetxattrer    = (*DriveNode)(nil)
 	_ gofusefs.NodeSetxattrer    = (*DriveNode)(nil)
@@ -54,13 +51,10 @@ var (
 	_ gofusefs.NodeMknoder       = (*DriveNode)(nil)
 )
 
-func newDriveNode(nodeID int64, st *store.Store, reader ContentReader, tracker OpenHandleTracker, logger *slog.Logger) *DriveNode {
+func newDriveNode(nodeID int64, state *mountState) *DriveNode {
 	return &DriveNode{
-		nodeID:  nodeID,
-		store:   st,
-		reader:  reader,
-		tracker: tracker,
-		logger:  logger,
+		nodeID: nodeID,
+		state:  state,
 	}
 }
 
@@ -157,7 +151,7 @@ func (d *DriveNode) loadActiveNode(ctx context.Context) (store.Node, syscall.Err
 	if ctx == nil {
 		return store.Node{}, syscall.EINVAL
 	}
-	n, err := d.store.GetNode(ctx, d.nodeID)
+	n, err := d.state.store.GetNode(ctx, d.nodeID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return store.Node{}, syscall.ENOENT
@@ -170,14 +164,14 @@ func (d *DriveNode) loadActiveNode(ctx context.Context) (store.Node, syscall.Err
 	return n, 0
 }
 
-// Getattr returns metadata attributes for the node from SQLite.
+// Getattr returns metadata attributes for the node from SQLite, overlaying live
+// local blob size and mtime when dirty, un-uploaded, or opened for write (INV-STORE-03).
 func (d *DriveNode) Getattr(ctx context.Context, _ gofusefs.FileHandle, out *fuse.AttrOut) syscall.Errno {
 	n, errno := d.loadActiveNode(ctx)
 	if errno != 0 {
 		return errno
 	}
-	fillAttr(n, &out.Attr)
-	return 0
+	return d.fillNodeAttr(n, &out.Attr)
 }
 
 // Lookup resolves a child entry from SQLite and binds its inode with StableAttr.Ino = node_id (INV-FUSE-02).
@@ -185,7 +179,7 @@ func (d *DriveNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut)
 	if ctx == nil {
 		return nil, syscall.EINVAL
 	}
-	child, err := d.store.LookupChild(ctx, d.nodeID, name)
+	child, err := d.state.store.LookupChild(ctx, d.nodeID, name)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return nil, syscall.ENOENT
@@ -195,8 +189,10 @@ func (d *DriveNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut)
 	if child.NodeID <= store.RootNodeID {
 		return nil, syscall.EIO
 	}
-	fillAttr(child, &out.Attr)
-	childOps := newDriveNode(child.NodeID, d.store, d.reader, d.tracker, d.logger)
+	if errno := d.fillNodeAttr(child, &out.Attr); errno != 0 {
+		return nil, errno
+	}
+	childOps := newDriveNode(child.NodeID, d.state)
 	inode := d.NewInode(ctx, childOps, gofusefs.StableAttr{
 		Mode: childStableMode(child),
 		Ino:  uint64(child.NodeID),
@@ -225,7 +221,7 @@ func (d *DriveNode) Readdir(ctx context.Context) (gofusefs.DirStream, syscall.Er
 	if !n.IsDir {
 		return nil, syscall.ENOTDIR
 	}
-	children, err := d.store.ListChildren(ctx, d.nodeID)
+	children, err := d.state.store.ListChildren(ctx, d.nodeID)
 	if err != nil {
 		return nil, mapStoreErrno(ctx, err)
 	}
@@ -244,37 +240,78 @@ func (d *DriveNode) Readdir(ctx context.Context) (gofusefs.DirStream, syscall.Er
 }
 
 type driveFileHandle struct {
-	node     *DriveNode
-	released atomic.Bool
+	node      *DriveNode
+	writeMode bool
+	wrote     atomic.Bool
+	released  atomic.Bool
 }
 
 var (
-	_ gofusefs.FileHandle   = (*driveFileHandle)(nil)
-	_ gofusefs.FileReader   = (*driveFileHandle)(nil)
-	_ gofusefs.FileFlusher  = (*driveFileHandle)(nil)
-	_ gofusefs.FileReleaser = (*driveFileHandle)(nil)
+	_ gofusefs.FileHandle    = (*driveFileHandle)(nil)
+	_ gofusefs.FileReader    = (*driveFileHandle)(nil)
+	_ gofusefs.FileWriter    = (*driveFileHandle)(nil)
+	_ gofusefs.FileFlusher   = (*driveFileHandle)(nil)
+	_ gofusefs.FileFsyncer   = (*driveFileHandle)(nil)
+	_ gofusefs.FileReleaser  = (*driveFileHandle)(nil)
+	_ gofusefs.FileGetattrer = (*driveFileHandle)(nil)
+	_ gofusefs.FileSetattrer = (*driveFileHandle)(nil)
 )
 
 func (h *driveFileHandle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
 	return h.node.Read(ctx, h, dest, off)
 }
 
+func (h *driveFileHandle) Write(ctx context.Context, data []byte, off int64) (uint32, syscall.Errno) {
+	return h.node.Write(ctx, h, data, off)
+}
+
+func (h *driveFileHandle) Getattr(ctx context.Context, out *fuse.AttrOut) syscall.Errno {
+	return h.node.Getattr(ctx, h, out)
+}
+
+func (h *driveFileHandle) Setattr(ctx context.Context, in *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
+	return h.node.Setattr(ctx, h, in, out)
+}
+
 func (h *driveFileHandle) Flush(ctx context.Context) syscall.Errno {
 	if ctx == nil {
 		return syscall.EINVAL
 	}
-	return 0
-}
-
-func (h *driveFileHandle) Release(_ context.Context) syscall.Errno {
-	if h.released.CompareAndSwap(false, true) && h.node != nil && h.node.tracker != nil {
-		h.node.tracker.OnRelease(h.node.nodeID)
+	if h.writeMode && h.node != nil && h.node.state != nil && h.node.state.blobs != nil {
+		if err := h.node.state.blobs.SyncLocalBlob(ctx, h.node.nodeID); err != nil {
+			return mapWriteErrno(ctx, err)
+		}
 	}
 	return 0
 }
 
-// Open permits read-only opens with page caching enabled, notifies HandleTracker,
-// and rejects write flags.
+func (h *driveFileHandle) Fsync(ctx context.Context, flags uint32) syscall.Errno {
+	return h.node.Fsync(ctx, h, flags)
+}
+
+func (h *driveFileHandle) Release(ctx context.Context) syscall.Errno {
+	if !h.released.CompareAndSwap(false, true) || h.node == nil || h.node.state == nil {
+		return 0
+	}
+	st := h.node.state
+	if h.writeMode {
+		st.decOpenWrite(h.node.nodeID)
+		if h.wrote.Load() {
+			rCtx, cancel := releaseContext(ctx)
+			st.scheduleNodeUpload(rCtx, h.node.nodeID)
+			cancel()
+		}
+	}
+	if st.handles != nil {
+		st.handles.OnRelease(h.node.nodeID)
+	}
+	return 0
+}
+
+// Open permits read-only opens (with page caching for clean files) and writable
+// opens when mount blobs are configured. Following Spike S04, Open(O_WRONLY)
+// without O_TRUNC performs zero hydration and does not dirty SQLite/blobs until
+// data is written or truncated.
 func (d *DriveNode) Open(ctx context.Context, flags uint32) (gofusefs.FileHandle, uint32, syscall.Errno) {
 	n, errno := d.loadActiveNode(ctx)
 	if errno != 0 {
@@ -283,12 +320,28 @@ func (d *DriveNode) Open(ctx context.Context, flags uint32) (gofusefs.FileHandle
 	if n.IsDir {
 		return nil, 0, syscall.EISDIR
 	}
-	if flags&(syscall.O_WRONLY|syscall.O_RDWR|syscall.O_APPEND|syscall.O_TRUNC) != 0 {
-		return nil, 0, writeErrno(n)
+	writeMode := flags&(syscall.O_WRONLY|syscall.O_RDWR|syscall.O_APPEND|syscall.O_TRUNC) != 0
+	if writeMode {
+		if d.state.blobs == nil || !n.CanEdit || n.IsWorkspaceStub {
+			return nil, 0, writeErrno(n)
+		}
 	}
-	fh := &driveFileHandle{node: d}
-	if d.tracker != nil {
-		d.tracker.OnOpen(d.nodeID)
+
+	fh := &driveFileHandle{node: d, writeMode: writeMode}
+	if writeMode && flags&syscall.O_TRUNC != 0 {
+		if _, err := d.state.blobs.TruncateLocal(ctx, d.nodeID, 0, time.Now().UnixNano()); err != nil {
+			return nil, 0, mapWriteErrno(ctx, err)
+		}
+		fh.wrote.Store(true)
+	}
+	if writeMode {
+		d.state.incOpenWrite(d.nodeID)
+	}
+	if d.state.handles != nil {
+		d.state.handles.OnOpen(d.nodeID)
+	}
+	if writeMode || n.Dirty || n.DriveID == nil {
+		return fh, 0, 0
 	}
 	return fh, fuse.FOPEN_KEEP_CACHE, 0
 }
@@ -302,7 +355,7 @@ func (d *DriveNode) Read(ctx context.Context, _ gofusefs.FileHandle, dest []byte
 	if n.IsDir {
 		return nil, syscall.EISDIR
 	}
-	nr, err := d.reader.ReadAt(ctx, n, dest, off)
+	nr, err := d.state.reader.ReadAt(ctx, n, dest, off)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, mapReadErrno(ctx, err)
 	}
@@ -312,7 +365,7 @@ func (d *DriveNode) Read(ctx context.Context, _ gofusefs.FileHandle, dest []byte
 	return fuse.ReadResultData(dest[:nr]), 0
 }
 
-// Flush delegates to FileFlusher on fh for open read-only handles.
+// Flush delegates to FileFlusher on fh.
 func (d *DriveNode) Flush(ctx context.Context, fh gofusefs.FileHandle) syscall.Errno {
 	if ctx == nil {
 		return syscall.EINVAL
@@ -323,7 +376,8 @@ func (d *DriveNode) Flush(ctx context.Context, fh gofusefs.FileHandle) syscall.E
 	return 0
 }
 
-// Release delegates to FileReleaser on fh so HandleTracker decrements once per handle.
+// Release delegates to FileReleaser on fh so write handles schedule debounced
+// uploads and HandleTracker decrements once per handle.
 func (d *DriveNode) Release(ctx context.Context, fh gofusefs.FileHandle) syscall.Errno {
 	if fr, ok := fh.(gofusefs.FileReleaser); ok {
 		return fr.Release(ctx)
@@ -351,30 +405,12 @@ func (d *DriveNode) Removexattr(_ context.Context, _ string) syscall.Errno {
 	return syscall.ENOTSUP
 }
 
-func (d *DriveNode) mutatorErrno(ctx context.Context) syscall.Errno {
-	n, errno := d.loadActiveNode(ctx)
-	if errno != 0 {
-		return errno
-	}
-	return writeErrno(n)
-}
-
-// Create rejects file creation on the M1 read-only mount.
-func (d *DriveNode) Create(ctx context.Context, _ string, _ uint32, _ uint32, _ *fuse.EntryOut) (*gofusefs.Inode, gofusefs.FileHandle, uint32, syscall.Errno) {
-	return nil, nil, 0, d.mutatorErrno(ctx)
-}
-
-// Mkdir rejects directory creation on the M1 read-only mount.
-func (d *DriveNode) Mkdir(ctx context.Context, _ string, _ uint32, _ *fuse.EntryOut) (*gofusefs.Inode, syscall.Errno) {
-	return nil, d.mutatorErrno(ctx)
-}
-
-// Unlink rejects unlinking on the M1 read-only mount.
+// Unlink rejects unlinking until PR 3.2/3.3.
 func (d *DriveNode) Unlink(ctx context.Context, name string) syscall.Errno {
 	return d.removeChildErrno(ctx, name)
 }
 
-// Rmdir rejects directory removal on the M1 read-only mount.
+// Rmdir rejects directory removal until PR 3.2/3.3.
 func (d *DriveNode) Rmdir(ctx context.Context, name string) syscall.Errno {
 	return d.removeChildErrno(ctx, name)
 }
@@ -387,7 +423,7 @@ func (d *DriveNode) removeChildErrno(ctx context.Context, name string) syscall.E
 	if errno != 0 {
 		return errno
 	}
-	child, err := d.store.LookupChild(ctx, d.nodeID, name)
+	child, err := d.state.store.LookupChild(ctx, d.nodeID, name)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return syscall.ENOENT
@@ -400,7 +436,7 @@ func (d *DriveNode) removeChildErrno(ctx context.Context, name string) syscall.E
 	return syscall.EROFS
 }
 
-// Rename rejects renames on the M1 read-only mount.
+// Rename rejects renames until PR 3.2/3.3.
 func (d *DriveNode) Rename(ctx context.Context, name string, newParent gofusefs.InodeEmbedder, newName string, flags uint32) syscall.Errno {
 	if ctx == nil {
 		return syscall.EINVAL
@@ -412,7 +448,7 @@ func (d *DriveNode) Rename(ctx context.Context, name string, newParent gofusefs.
 	if errno != 0 {
 		return errno
 	}
-	src, err := d.store.LookupChild(ctx, d.nodeID, name)
+	src, err := d.state.store.LookupChild(ctx, d.nodeID, name)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return syscall.ENOENT
@@ -430,7 +466,7 @@ func (d *DriveNode) Rename(ctx context.Context, name string, newParent gofusefs.
 		if !dstParent.CanEdit {
 			return syscall.EACCES
 		}
-		if dst, dstErr := np.store.LookupChild(ctx, np.nodeID, newName); dstErr == nil {
+		if dst, dstErr := np.state.store.LookupChild(ctx, np.nodeID, newName); dstErr == nil {
 			if flags&unix.RENAME_NOREPLACE != 0 {
 				return syscall.EEXIST
 			}
@@ -440,16 +476,6 @@ func (d *DriveNode) Rename(ctx context.Context, name string, newParent gofusefs.
 		}
 	}
 	return syscall.EROFS
-}
-
-// Setattr rejects attribute/size mutations on the M1 read-only mount.
-func (d *DriveNode) Setattr(ctx context.Context, _ gofusefs.FileHandle, _ *fuse.SetAttrIn, _ *fuse.AttrOut) syscall.Errno {
-	return d.mutatorErrno(ctx)
-}
-
-// Write rejects writes on the M1 read-only mount.
-func (d *DriveNode) Write(ctx context.Context, _ gofusefs.FileHandle, _ []byte, _ int64) (uint32, syscall.Errno) {
-	return 0, d.mutatorErrno(ctx)
 }
 
 // Symlink rejects symlink creation with EPERM.

@@ -45,12 +45,16 @@ type OpenHandleTracker interface {
 	OnRelease(nodeID int64)
 }
 
-// MountOptions configures mounting OmaGDrive via FUSE3.
+// MountOptions configures a live FUSE3 mount for OmaGDrive.
 type MountOptions struct {
 	Mountpoint          string
 	Store               *store.Store
 	Reader              ContentReader
+	Blobs               *store.BlobStore
+	Hydrator            WriteHydrator
 	HandleTracker       OpenHandleTracker
+	UploadNotifier      UploadNotifier
+	UploadDebounce      time.Duration
 	AccessFlushInterval time.Duration
 	Logger              *slog.Logger
 	DebugFUSE           bool
@@ -202,7 +206,7 @@ func Mount(ctx context.Context, opts MountOptions) (*MountedFS, error) {
 	if _, err := opts.Store.GetNode(ctx, store.RootNodeID); err != nil {
 		return nil, fmt.Errorf("load root node: %w", err)
 	}
-	rootNode := newDriveNode(store.RootNodeID, opts.Store, opts.Reader, opts.HandleTracker, logger)
+	rootNode := newDriveNode(store.RootNodeID, newMountState(opts, logger))
 	uid, gid := currentUIDGID()
 	entryTimeout := time.Second
 	attrTimeout := time.Second

@@ -324,18 +324,22 @@ func (c *Client) GetRootID(ctx context.Context) (string, error) {
 
 // GetFileMetadata fetches minimal version, size, and trashed metadata for one Drive file.
 func (c *Client) GetFileMetadata(ctx context.Context, driveID string) (RemoteFile, error) {
+	return c.getFileWithFields(ctx, "get file metadata", driveID, "id,size,md5Checksum,headRevisionId,trashed")
+}
+
+func (c *Client) getFileWithFields(ctx context.Context, opName, driveID, fields string) (RemoteFile, error) {
 	if ctx == nil {
-		return RemoteFile{}, errors.New("get file metadata: context must not be nil")
+		return RemoteFile{}, fmt.Errorf("%s: context must not be nil", opName)
 	}
 	cleanID := strings.TrimSpace(driveID)
 	if cleanID == "" || cleanID == "." || cleanID == ".." || strings.ContainsRune(cleanID, '/') {
-		return RemoteFile{}, fmt.Errorf("get file metadata: invalid driveID %q", driveID)
+		return RemoteFile{}, fmt.Errorf("%s: invalid driveID %q", opName, driveID)
 	}
 
 	var df *drive.File
 	if err := c.doAPI(ctx, func(callCtx context.Context) error {
 		resp, err := c.svc.Files.Get(cleanID).
-			Fields("id,size,md5Checksum,headRevisionId,trashed").
+			Fields(googleapi.Field(fields)).
 			SupportsAllDrives(false).
 			Context(callCtx).
 			Do()

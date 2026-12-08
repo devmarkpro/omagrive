@@ -737,3 +737,238 @@ func TestFUSE_OpenHandleTrackerLifecycle(t *testing.T) {
 		t.Fatalf("final tracker totals: opens=%d releases=%d, want 2/2", opens, releases)
 	}
 }
+
+type fuseTestUploadNotifier struct {
+	count atomic.Int32
+}
+
+func (n *fuseTestUploadNotifier) Notify() { n.count.Add(1) }
+
+func mountWritableTestFS(t *testing.T, dl fetch.RangeDownloader, notif UploadNotifier) (string, *store.Store, *store.BlobStore) {
+	t.Helper()
+	requireFUSE(t)
+	_, _, st, blobs := setupFuseStorage(t)
+	fetcher, err := fetch.NewFetcher(fetch.Options{
+		Store:                  st,
+		Blobs:                  blobs,
+		Downloader:             dl,
+		MaxConcurrentDownloads: 2,
+	})
+	if err != nil {
+		t.Fatalf("NewFetcher: %v", err)
+	}
+	t.Cleanup(fetcher.Close)
+
+	mnt := filepath.Join(t.TempDir(), "mnt")
+	if err := os.MkdirAll(mnt, 0o755); err != nil {
+		t.Fatalf("MkdirAll mountpoint: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var mfs *MountedFS
+	registerMountCleanup(t, mnt, &mfs)
+
+	mfs, err = Mount(ctx, MountOptions{
+		Mountpoint:          mnt,
+		Store:               st,
+		Reader:              fetcher,
+		Blobs:               blobs,
+		Hydrator:            fetcher,
+		UploadNotifier:      notif,
+		UploadDebounce:      20 * time.Millisecond,
+		AccessFlushInterval: 100 * time.Millisecond,
+	})
+	if err != nil {
+		if os.Getenv("OMAGDRIVE_REQUIRE_FUSE") == "1" {
+			t.Fatalf("OMAGDRIVE_REQUIRE_FUSE=1: Mount(%s): %v", mnt, err)
+		}
+		t.Skipf("live FUSE Mount unavailable: %v", err)
+	}
+	return mnt, st, blobs
+}
+
+func TestFUSE_WriteCreateMkdirTruncateAndSpikeS04(t *testing.T) {
+	ctx := context.Background()
+	var dlCalls atomic.Int32
+	offlineErr := errors.New("offline")
+	dl := fakeRangeFunc(func(_ context.Context, driveID string, start, end int64) ([]byte, error) {
+		dlCalls.Add(1)
+		switch driveID {
+		case "drv-remote":
+			payload := []byte("0123456789ABCDEF")
+			return append([]byte(nil), payload[start:end+1]...), nil
+		case "drv-offline":
+			return nil, offlineErr
+		default:
+			return nil, errors.New("unexpected download for " + driveID)
+		}
+	})
+	notif := &fuseTestUploadNotifier{}
+	mnt, st, _ := mountWritableTestFS(t, dl, notif)
+
+	remoteNode := insertNode(t, st, store.RootNodeID, "drv-remote", "remote.txt", "", "text/plain", 16, false, false, true, true, true, "", "")
+	_ = insertNode(t, st, store.RootNodeID, "drv-trunc", "trunc.txt", "", "text/plain", 100, false, false, true, true, true, "", "")
+	_ = insertNode(t, st, store.RootNodeID, "drv-offline", "offline.txt", "", "text/plain", 32, false, false, true, true, true, "", "")
+	_ = insertNode(t, st, store.RootNodeID, "drv-ro", "readonly.txt", "", "text/plain", 8, false, false, false, true, false, "", "")
+	stubNode := insertNode(t, st, store.RootNodeID, "drv-stub", "doc", "", "application/vnd.google-apps.document", 32, false, true, true, false, true, "https://docs.google.com/document/d/drv-stub/edit", "")
+
+	// 1. Mkdir + Create + Write + Fsync + Release debounced upload + Chmod no-op.
+	subDir := filepath.Join(mnt, "work")
+	if err := os.Mkdir(subDir, 0o755); err != nil {
+		t.Fatalf("Mkdir work: %v", err)
+	}
+	createdPath := filepath.Join(subDir, "draft.txt")
+	cf, err := os.OpenFile(createdPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatalf("Create draft.txt: %v", err)
+	}
+	if _, err := cf.WriteString("hello "); err != nil {
+		_ = cf.Close()
+		t.Fatalf("WriteString 1: %v", err)
+	}
+	if _, err := cf.WriteString("world"); err != nil {
+		_ = cf.Close()
+		t.Fatalf("WriteString 2: %v", err)
+	}
+	if err := cf.Sync(); err != nil {
+		_ = cf.Close()
+		t.Fatalf("Sync draft.txt: %v", err)
+	}
+	if err := cf.Close(); err != nil {
+		t.Fatalf("Close draft.txt: %v", err)
+	}
+	if err := os.Chmod(createdPath, 0o755); err != nil {
+		t.Fatalf("Chmod no-op failed: %v", err)
+	}
+	gotDraft, err := os.ReadFile(createdPath)
+	if err != nil || string(gotDraft) != "hello world" {
+		t.Fatalf("ReadFile draft.txt = (%q, %v)", gotDraft, err)
+	}
+	if pending, err := st.CountPendingUploads(ctx); err != nil || pending < 2 {
+		t.Fatalf("expected mkdir+create queued, got pending=%d err=%v", pending, err)
+	}
+
+	// 2. Spike S04: O_WRONLY without O_TRUNC on remote.txt does zero download or dirtying.
+	probeF, err := os.OpenFile(filepath.Join(mnt, "remote.txt"), os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("Spike S04 Open(O_WRONLY): %v", err)
+	}
+	if err := probeF.Close(); err != nil {
+		t.Fatalf("Close probeF: %v", err)
+	}
+	afterProbe, _ := st.GetNode(ctx, remoteNode.NodeID)
+	if dlCalls.Load() != 0 || afterProbe.Dirty {
+		t.Fatalf("Spike S04 violated: dlCalls=%d dirty=%v", dlCalls.Load(), afterProbe.Dirty)
+	}
+
+	// 3. Partial write hydrates remote.txt first, then writes cleanly.
+	rf, err := os.OpenFile(filepath.Join(mnt, "remote.txt"), os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("Open(O_WRONLY) remote.txt: %v", err)
+	}
+	if _, err := rf.WriteAt([]byte("ZZ"), 4); err != nil {
+		_ = rf.Close()
+		t.Fatalf("WriteAt remote.txt: %v", err)
+	}
+	_ = rf.Close()
+	if dlCalls.Load() != 1 {
+		t.Fatalf("expected 1 hydration download for partial write, got %d", dlCalls.Load())
+	}
+	gotRemote, err := os.ReadFile(filepath.Join(mnt, "remote.txt"))
+	if err != nil || string(gotRemote) != "0123ZZ6789ABCDEF" {
+		t.Fatalf("ReadFile patched remote.txt = (%q, %v)", gotRemote, err)
+	}
+
+	// 4. O_TRUNC on uncached file truncates to 0 with ZERO remote download.
+	beforeTruncCalls := dlCalls.Load()
+	tf, err := os.OpenFile(filepath.Join(mnt, "trunc.txt"), os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		t.Fatalf("Open(O_WRONLY|O_TRUNC) trunc.txt: %v", err)
+	}
+	if _, err := tf.WriteString("tiny"); err != nil {
+		_ = tf.Close()
+		t.Fatalf("WriteString trunc.txt: %v", err)
+	}
+	_ = tf.Close()
+	if dlCalls.Load() != beforeTruncCalls {
+		t.Fatalf("O_TRUNC triggered remote download (%d -> %d)", beforeTruncCalls, dlCalls.Load())
+	}
+	gotTrunc, err := os.ReadFile(filepath.Join(mnt, "trunc.txt"))
+	if err != nil || string(gotTrunc) != "tiny" {
+		t.Fatalf("ReadFile trunc.txt = (%q, %v)", gotTrunc, err)
+	}
+
+	// 5. Offline hydration failure on partial truncate/write surfaces EIO.
+	if err := os.Truncate(filepath.Join(mnt, "offline.txt"), 10); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("offline non-zero truncate err = %v, want EIO", err)
+	}
+
+	// 6. Read-only & Workspace stub edits rejected with EACCES.
+	for _, p := range []string{filepath.Join(mnt, "readonly.txt"), filepath.Join(mnt, stubNode.LocalName)} {
+		if _, err := os.OpenFile(p, os.O_WRONLY, 0); !errors.Is(err, syscall.EACCES) {
+			t.Fatalf("Open(O_WRONLY) %s err = %v, want EACCES", p, err)
+		}
+	}
+
+	// 7. utimens updates mtime live via FUSE.
+	customTime := time.Date(2024, 5, 6, 7, 8, 9, 0, time.UTC)
+	if err := os.Chtimes(createdPath, customTime, customTime); err != nil {
+		t.Fatalf("Chtimes draft.txt: %v", err)
+	}
+	stInfo, err := os.Stat(createdPath)
+	if err != nil || !stInfo.ModTime().Equal(customTime) {
+		t.Fatalf("Stat after Chtimes = (%v, %v), want %v", stInfo, err, customTime)
+	}
+}
+
+func TestFUSE_INV_STORE_03_DirtyAndOpenWriteLiveGetAttr(t *testing.T) {
+	ctx := context.Background()
+	dl := fakeRangeFunc(func(context.Context, string, int64, int64) ([]byte, error) {
+		return nil, errors.New("unexpected download")
+	})
+	mnt, st, _ := mountWritableTestFS(t, dl, nil)
+
+	rootID := store.RootNodeID
+	drvID := "drv-online-only"
+	if _, err := st.UpsertNode(ctx, store.Node{
+		ParentID:    &rootID,
+		DriveID:     &drvID,
+		DriveName:   "online.bin",
+		Size:        1025,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+		MTime:       1700000000_000000000,
+	}); err != nil {
+		t.Fatalf("UpsertNode online.bin: %v", err)
+	}
+
+	// Online-only uncached file reports ceil(1025/512) = 3 blocks via Getattr.
+	var onlineStat unix.Stat_t
+	if err := unix.Stat(filepath.Join(mnt, "online.bin"), &onlineStat); err != nil {
+		t.Fatalf("unix.Stat online.bin: %v", err)
+	}
+	if onlineStat.Size != 1025 || onlineStat.Blocks != 3 {
+		t.Fatalf("online-only stat = (size=%d blocks=%d), want (1025, 3)", onlineStat.Size, onlineStat.Blocks)
+	}
+
+	// Open-write file reflects live size & ceil(size/512) blocks even before close(2).
+	livePath := filepath.Join(mnt, "live.bin")
+	f, err := os.OpenFile(livePath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("Create live.bin: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	if _, err := f.Write(bytes.Repeat([]byte("A"), 1500)); err != nil {
+		t.Fatalf("Write live.bin: %v", err)
+	}
+	var liveStat unix.Stat_t
+	if err := unix.Stat(livePath, &liveStat); err != nil {
+		t.Fatalf("unix.Stat open-write live.bin: %v", err)
+	}
+	if liveStat.Size != 1500 || liveStat.Blocks != 3 {
+		t.Fatalf("live open-write stat = (size=%d blocks=%d), want (1500, 3)", liveStat.Size, liveStat.Blocks)
+	}
+}

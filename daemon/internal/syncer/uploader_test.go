@@ -1,0 +1,346 @@
+package syncer
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/devmarkpro/omagrive/daemon/internal/auth"
+	"github.com/devmarkpro/omagrive/daemon/internal/cache"
+	"github.com/devmarkpro/omagrive/daemon/internal/drive"
+	"github.com/devmarkpro/omagrive/daemon/internal/store"
+)
+
+type mockDriveWriter struct {
+	mu          sync.Mutex
+	calls       []string
+	createDirFn func(ctx context.Context, parentDriveID, name string, mtime int64) (drive.FileMeta, error)
+	createFn    func(ctx context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error)
+	updateFn    func(ctx context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error)
+	patchFn     func(ctx context.Context, driveID string, patch drive.MetadataPatch) (drive.FileMeta, error)
+}
+
+func (m *mockDriveWriter) record(s string) {
+	m.mu.Lock()
+	m.calls = append(m.calls, s)
+	m.mu.Unlock()
+}
+
+func (m *mockDriveWriter) CreateFolder(ctx context.Context, parentDriveID, name string, modifiedTimeNano int64) (drive.FileMeta, error) {
+	m.record("mkdir:" + parentDriveID + ":" + name)
+	if m.createDirFn != nil {
+		return m.createDirFn(ctx, parentDriveID, name, modifiedTimeNano)
+	}
+	return drive.FileMeta{
+		ID:                   "drv-dir-" + name,
+		Name:                 name,
+		MimeType:             drive.MimeTypeFolder,
+		ModifiedTimeUnixNano: modifiedTimeNano,
+	}, nil
+}
+
+func (m *mockDriveWriter) CreateFileResumable(ctx context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error) {
+	m.record("create:" + req.ParentDriveID + ":" + req.Name)
+	if m.createFn != nil {
+		return m.createFn(ctx, req)
+	}
+	return drive.FileMeta{
+		ID:                   "drv-file-" + req.Name,
+		Name:                 req.Name,
+		Size:                 req.Size,
+		HeadRevisionID:       "rev-1",
+		MD5Checksum:          "md5-1",
+		ModifiedTimeUnixNano: req.ModifiedTime,
+	}, nil
+}
+
+func (m *mockDriveWriter) UpdateFileResumable(ctx context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error) {
+	m.record("update:" + req.DriveID + ":" + req.ExistingURI)
+	if m.updateFn != nil {
+		return m.updateFn(ctx, req)
+	}
+	return drive.FileMeta{
+		ID:                   req.DriveID,
+		Size:                 req.Size,
+		HeadRevisionID:       "rev-updated",
+		MD5Checksum:          "md5-updated",
+		ModifiedTimeUnixNano: req.ModifiedTime,
+	}, nil
+}
+
+func (m *mockDriveWriter) PatchFileMetadata(ctx context.Context, driveID string, patch drive.MetadataPatch) (drive.FileMeta, error) {
+	m.record("patch:" + driveID)
+	if m.patchFn != nil {
+		return m.patchFn(ctx, driveID, patch)
+	}
+	return drive.FileMeta{ID: driveID}, nil
+}
+
+func (m *mockDriveWriter) GetFileMeta(context.Context, string) (drive.FileMeta, error) {
+	return drive.FileMeta{}, nil
+}
+
+func (m *mockDriveWriter) HasNonTrashedChildren(context.Context, string) (bool, error) {
+	return false, nil
+}
+
+type mockEvictor struct {
+	count atomic.Int32
+}
+
+func (e *mockEvictor) Trigger(...cache.ChunkRef) {
+	e.count.Add(1)
+}
+
+func setupUploaderHarness(t *testing.T, writer DriveWriter, opts ...func(*UploaderOptions)) (*store.Store, *store.BlobStore, *Uploader, *mockEvictor) {
+	t.Helper()
+	base := t.TempDir()
+	st, stErr := store.Open(filepath.Join(base, "index.db"))
+	blobs, blobErr := store.NewBlobStore(filepath.Join(base, "blobs"), st)
+	if stErr != nil || blobErr != nil {
+		t.Fatalf("init uploader harness storage: store=%v blobs=%v", stErr, blobErr)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ev := &mockEvictor{}
+	uOpts := UploaderOptions{
+		Store:       st,
+		Blobs:       blobs,
+		Drive:       writer,
+		Evictor:     ev,
+		BaseBackoff: 5 * time.Millisecond,
+		MaxBackoff:  25 * time.Millisecond,
+	}
+	for _, fn := range opts {
+		fn(&uOpts)
+	}
+	u, err := NewUploader(uOpts)
+	if err != nil {
+		t.Fatalf("NewUploader: %v", err)
+	}
+	return st, blobs, u, ev
+}
+
+func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, desc string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(3 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func TestUploaderParentBeforeChildAndDebouncedUpdate(t *testing.T) {
+	ctx := context.Background()
+	dw := &mockDriveWriter{}
+	st, blobs, u, ev := setupUploaderHarness(t, dw)
+
+	var updateAttempts atomic.Int32
+	dw.updateFn = func(ctx context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error) {
+		attempt := updateAttempts.Add(1)
+		if attempt == 1 {
+			if err := req.OnURI("https://www.googleapis.com/upload/session-u1"); err != nil {
+				return drive.FileMeta{}, err
+			}
+			return drive.FileMeta{}, errors.New("transient 503")
+		}
+		body, _ := io.ReadAll(req.Content)
+		if string(body) != "updated-v2" {
+			return drive.FileMeta{}, fmt.Errorf("unexpected upload body %q", body)
+		}
+		return drive.FileMeta{
+			ID:                   req.DriveID,
+			Size:                 int64(len(body)),
+			HeadRevisionID:       "rev-2",
+			MD5Checksum:          "md5-2",
+			ModifiedTimeUnixNano: req.ModifiedTime,
+		}, nil
+	}
+
+	if err := u.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer u.Stop()
+
+	// Create folder + child file -> parent folder must upload before child file.
+	dirNode, err := st.CreateLocalNode(ctx, store.RootNodeID, "proj", true, 1000, true)
+	if err != nil {
+		t.Fatalf("CreateLocalNode dir: %v", err)
+	}
+	fileNode, err := st.CreateLocalNode(ctx, dirNode.NodeID, "notes.txt", false, 1100, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode file: %v", err)
+	}
+	_, fileNode, err = blobs.WriteLocalAt(ctx, fileNode.NodeID, []byte("initial"), 0, 1200)
+	if err != nil {
+		t.Fatalf("WriteLocalAt: %v", err)
+	}
+	if err := u.ScheduleNode(ctx, fileNode.NodeID, 0); err != nil {
+		t.Fatalf("ScheduleNode create: %v", err)
+	}
+
+	waitUntil(t, 3*time.Second, func() bool {
+		cnt, err := st.CountPendingUploads(ctx)
+		return err == nil && cnt == 0 && ev.count.Load() >= 1
+	}, "initial folder+file upload")
+
+	dw.mu.Lock()
+	calls := append([]string(nil), dw.calls...)
+	dw.mu.Unlock()
+	if len(calls) != 2 || calls[0] != "mkdir:root:proj" || calls[1] != "create:drv-dir-proj:notes.txt" {
+		t.Fatalf("unexpected call order: %v", calls)
+	}
+
+	// Update file with debounce delay, simulate one transient failure preserving ExistingURI then succeed.
+	_, fileNode, err = blobs.WriteLocalAt(ctx, fileNode.NodeID, []byte("updated-v2"), 0, 2000)
+	if err != nil {
+		t.Fatalf("WriteLocalAt update: %v", err)
+	}
+	if err := u.ScheduleNode(ctx, fileNode.NodeID, 15*time.Millisecond); err != nil {
+		t.Fatalf("ScheduleNode update: %v", err)
+	}
+
+	waitUntil(t, 3*time.Second, func() bool {
+		cnt, err := st.CountPendingUploads(ctx)
+		return err == nil && cnt == 0 && ev.count.Load() >= 2
+	}, "resumable update retry with preserved URI")
+
+	dw.mu.Lock()
+	lastCall := dw.calls[len(dw.calls)-1]
+	dw.mu.Unlock()
+	if lastCall != "update:drv-file-notes.txt:https://www.googleapis.com/upload/session-u1" {
+		t.Fatalf("expected second update attempt to reuse saved ExistingURI, got %q", lastCall)
+	}
+	got, err := st.GetNode(ctx, fileNode.NodeID)
+	if err != nil || got.Dirty || got.RemoteRevisionID != "rev-2" {
+		t.Fatalf("node after update = (%+v, %v)", got, err)
+	}
+}
+
+func TestUploaderAuthPauseTerminal403UtimensTrashAndRenameMove(t *testing.T) {
+	ctx := context.Background()
+	dw := &mockDriveWriter{}
+	var authCalls atomic.Int32
+	st, blobs, u, _ := setupUploaderHarness(t, dw, func(o *UploaderOptions) {
+		o.OnAuthError = func(error) { authCalls.Add(1) }
+	})
+
+	// Seed Drive-backed clean file for utimens, rename, move, and trash.
+	drvID := "drv-meta"
+	rootID := store.RootNodeID
+	cleanFile, err := st.UpsertNode(ctx, store.Node{
+		ParentID:    &rootID,
+		DriveID:     &drvID,
+		DriveName:   "a.txt",
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+		MTime:       100,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+	if _, err := st.UpdateNodeMTime(ctx, cleanFile.NodeID, 5555, true); err != nil {
+		t.Fatalf("UpdateNodeMTime: %v", err)
+	}
+
+	var authBlockedOnce atomic.Bool
+	authBlockedOnce.Store(true)
+	var sawTrash, sawRename, sawMove atomic.Bool
+	dw.patchFn = func(ctx context.Context, driveID string, patch drive.MetadataPatch) (drive.FileMeta, error) {
+		if authBlockedOnce.Swap(false) {
+			return drive.FileMeta{}, auth.ErrAuthRequired
+		}
+		if patch.Trashed != nil && *patch.Trashed && driveID == "drv-orphan" {
+			sawTrash.Store(true)
+		}
+		if patch.Name != nil && *patch.Name == "b.txt" {
+			sawRename.Store(true)
+		}
+		if len(patch.AddParents) == 1 && patch.AddParents[0] == "drv-dst" &&
+			len(patch.RemoveParents) == 1 && patch.RemoveParents[0] == "root" {
+			sawMove.Store(true)
+		}
+		return drive.FileMeta{ID: driveID}, nil
+	}
+
+	if err := u.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer u.Stop()
+
+	waitUntil(t, 2*time.Second, func() bool {
+		return u.Status(ctx).AuthBlocked && authCalls.Load() == 1
+	}, "auth block pause")
+
+	// Enqueue detached trash, rename, move, and a terminal storageQuotaExceeded create.
+	orphan := "drv-orphan"
+	if _, err := st.EnqueueUploadOp(ctx, store.UploadOp{OpType: store.UploadOpTrash, TargetDriveID: &orphan}); err != nil {
+		t.Fatalf("EnqueueUploadOp trash: %v", err)
+	}
+	newName := "b.txt"
+	payloadBytes, _ := json.Marshal(metadataOpPayload{Name: &newName})
+	if _, err := st.EnqueueUploadOp(ctx, store.UploadOp{OpType: store.UploadOpRename, NodeID: &cleanFile.NodeID, PayloadJSON: string(payloadBytes)}); err != nil {
+		t.Fatalf("EnqueueUploadOp rename: %v", err)
+	}
+	dstFolder, err := st.UpsertNode(ctx, store.Node{
+		ParentID:  &rootID,
+		DriveID:   strPtr("drv-dst"),
+		DriveName: "dst",
+		IsDir:     true,
+		CanEdit:   true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode dstFolder: %v", err)
+	}
+	movePayload, _ := json.Marshal(metadataOpPayload{
+		NewParentNodeID: &dstFolder.NodeID,
+		OldParentNodeID: &rootID,
+	})
+	if _, err := st.EnqueueUploadOp(ctx, store.UploadOp{OpType: store.UploadOpMove, NodeID: &cleanFile.NodeID, PayloadJSON: string(movePayload)}); err != nil {
+		t.Fatalf("EnqueueUploadOp move: %v", err)
+	}
+
+	badFile, err := st.CreateLocalNode(ctx, store.RootNodeID, "quota.bin", false, 100, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode badFile: %v", err)
+	}
+	if err := blobs.CreateEmptyDirtyBlob(ctx, badFile.NodeID); err != nil {
+		t.Fatalf("CreateEmptyDirtyBlob: %v", err)
+	}
+	dw.createFn = func(context.Context, drive.ResumableUploadRequest) (drive.FileMeta, error) {
+		return drive.FileMeta{}, drive.ErrStorageQuotaExceeded
+	}
+	if err := u.ScheduleNode(ctx, badFile.NodeID, 0); err != nil {
+		t.Fatalf("ScheduleNode badFile: %v", err)
+	}
+
+	// Still blocked until SetPaused(false).
+	if sawTrash.Load() || sawRename.Load() || sawMove.Load() {
+		t.Fatal("expected ops to remain paused while AuthBlocked")
+	}
+
+	u.SetPaused(false)
+
+	// Valid utimens, detached trash, rename, and move drain while terminal quota error parks cleanly (PendingCount == 1).
+	waitUntil(t, 3*time.Second, func() bool {
+		ops, err := st.ListPendingUploadOps(ctx)
+		return err == nil && len(ops) == 1 && ops[0].Attempts == 1 && sawTrash.Load() && sawRename.Load() && sawMove.Load()
+	}, "valid ops drain and terminal quota op parks")
+
+	ops, err := st.ListPendingUploadOps(ctx)
+	if err != nil || len(ops) != 1 || ops[0].RetryAfter < 1<<62 {
+		t.Fatalf("expected parked terminal op with MaxInt64 retry_after, got %+v (err=%v)", ops, err)
+	}
+}
+
+func strPtr(s string) *string { return &s }
