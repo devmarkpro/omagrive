@@ -2824,4 +2824,45 @@ func TestBlobStore_ReclaimCleanZeroChunkBlob(t *testing.T) {
 	if freed2, ok2, rErr2 := bs.ReclaimCleanZeroChunkBlob(ctx, leftover.NodeID); rErr2 != nil || ok2 || freed2 != 0 {
 		t.Fatalf("second ReclaimCleanZeroChunkBlob(leftover) = (%d, %v, %v), want (0, false, nil)", freed2, ok2, rErr2)
 	}
+
+	// INV-STORE-01: ReclaimCleanZeroChunkBlob checkpoints WAL before truncating and aborts cleanly if WAL checkpoint is busy.
+	if _, err := st.Writer().ExecContext(ctx, `PRAGMA busy_timeout = 10`); err != nil {
+		t.Fatalf("PRAGMA busy_timeout=10: %v", err)
+	}
+	defer func() { _, _ = st.Writer().ExecContext(context.Background(), `PRAGMA busy_timeout = 5000`) }()
+
+	rtx, err := st.Reader().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("Reader().BeginTx: %v", err)
+	}
+	defer func() { _ = rtx.Rollback() }()
+	var snapCount int
+	if err := rtx.QueryRowContext(ctx, `SELECT COUNT(*) FROM chunks`).Scan(&snapCount); err != nil {
+		t.Fatalf("snapshot query: %v", err)
+	}
+
+	walNode := seedEvictTestFile(t, st, bs, RootNodeID, "rec-wal", "wal-leftover.bin", 4096, false)
+	if _, err := st.Writer().ExecContext(ctx, `DELETE FROM chunks WHERE node_id = ?`, walNode.NodeID); err != nil {
+		t.Fatalf("delete chunks(walNode): %v", err)
+	}
+	walAllocBefore, err := bs.AllocatedBytes(walNode.NodeID)
+	if err != nil || walAllocBefore <= 0 {
+		t.Fatalf("AllocatedBytes(walNode) = (%d, %v)", walAllocBefore, err)
+	}
+	if _, reclaimed, cpErr := bs.ReclaimCleanZeroChunkBlob(ctx, walNode.NodeID); cpErr == nil || reclaimed {
+		t.Fatalf("ReclaimCleanZeroChunkBlob under pinned WAL snapshot = (reclaimed=%v, err=%v), want checkpoint busy error", reclaimed, cpErr)
+	}
+	if intactAlloc, _ := bs.AllocatedBytes(walNode.NodeID); intactAlloc != walAllocBefore {
+		t.Fatalf("walNode blob truncated despite failed WAL checkpoint: got %d, want %d", intactAlloc, walAllocBefore)
+	}
+
+	_ = rtx.Rollback()
+	freedWAL, okWAL, errWAL := bs.ReclaimCleanZeroChunkBlob(ctx, walNode.NodeID)
+	if errWAL != nil || !okWAL || freedWAL != walAllocBefore {
+		t.Fatalf("retry ReclaimCleanZeroChunkBlob(walNode) = (%d, %v, %v), want (%d, true, nil)", freedWAL, okWAL, errWAL, walAllocBefore)
+	}
+	var busy, logFrames, checkpointed int
+	if err := st.Writer().QueryRowContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`).Scan(&busy, &logFrames, &checkpointed); err != nil || busy != 0 || checkpointed != logFrames {
+		t.Fatalf("post-reclaim WAL checkpoint state = (busy=%d log=%d checkpointed=%d, err=%v), want all frames checkpointed", busy, logFrames, checkpointed, err)
+	}
 }

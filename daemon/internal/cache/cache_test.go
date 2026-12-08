@@ -1202,7 +1202,6 @@ func TestEvictor_BackgroundWorkerRetriesAfterError(t *testing.T) {
 	}
 	defer ev.Stop()
 
-	ev.Trigger()
 	waitUntil(t, 5*time.Second, "background evictor auto-retries and reclaims blob", func() bool {
 		cur, cErr := ev.CleanUnpinnedAllocatedBytes(ctx)
 		return cErr == nil && cur == 0

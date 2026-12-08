@@ -922,18 +922,50 @@ func (b *BlobStore) EvictCleanBlobIf(ctx context.Context, nodeID int64, allowEvi
 	})
 }
 
+func verifyZeroChunkEvictableTx(ctx context.Context, tx *sql.Tx, nodeID int64, checkFlags bool) (bool, error) {
+	if checkFlags {
+		flags, found, qErr := queryNodeEvictFlagsTx(ctx, tx, nodeID)
+		if qErr != nil {
+			return false, qErr
+		}
+		if !found || flags.dirty || flags.isDir || flags.isStub || flags.pinned || flags.hasPendingNonTrash {
+			return false, nil
+		}
+	}
+	var chunkCount int64
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM chunks WHERE node_id = ?`, nodeID).Scan(&chunkCount); err != nil {
+		return false, fmt.Errorf("count chunks for leftover blob %d: %w", nodeID, err)
+	}
+	return chunkCount == 0, nil
+}
+
 // ReclaimCleanZeroChunkBlob truncates allocated disk blocks of a clean,
-// unpinned leftover blob that has zero SQLite chunks rows while holding locks
-// and the writer transaction across check and truncate so open handles stay
-// valid and protected nodes remain immune (INV-DATA-02, INV-STORE-03).
+// unpinned leftover blob that has zero SQLite chunks rows after ensuring the
+// WAL is checkpointed (INV-STORE-01) and while holding locks and the writer
+// transaction across check and truncate so open handles stay valid and protected
+// nodes remain immune (INV-DATA-02, INV-STORE-03).
 func (b *BlobStore) ReclaimCleanZeroChunkBlob(ctx context.Context, nodeID int64) (freedBytes int64, reclaimed bool, err error) {
 	return b.withCleanUnpinnedEvictTx(ctx, "reclaim zero-chunk blob", nodeID, true, func(tx *sql.Tx, path string, beforeBytes int64) (int64, bool, error) {
-		var chunkCount int64
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM chunks WHERE node_id = ?`, nodeID).Scan(&chunkCount); err != nil {
-			return 0, false, fmt.Errorf("count chunks for leftover blob %d: %w", nodeID, err)
+		ok, err := verifyZeroChunkEvictableTx(ctx, tx, nodeID, false)
+		if err != nil || !ok {
+			return 0, false, err
 		}
-		if chunkCount > 0 {
-			return 0, false, nil
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			return 0, false, fmt.Errorf("rollback check tx for leftover blob %d: %w", nodeID, rbErr)
+		}
+		if err := checkpointWALFull(ctx, b.store.Writer()); err != nil {
+			return 0, false, err
+		}
+
+		tx2, err := b.store.Writer().BeginTx(ctx, nil)
+		if err != nil {
+			return 0, false, fmt.Errorf("begin truncate tx for leftover blob %d: %w", nodeID, err)
+		}
+		defer func() { _ = tx2.Rollback() }()
+
+		ok, err = verifyZeroChunkEvictableTx(ctx, tx2, nodeID, true)
+		if err != nil || !ok {
+			return 0, false, err
 		}
 
 		f, _, err := openBlobFile(path, unix.O_RDWR, 0o600)
