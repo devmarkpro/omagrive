@@ -663,27 +663,9 @@ func TestFlowManager_PreflightConfigAndPersistenceRollback(t *testing.T) {
 	})
 
 	t.Run("save_config_failure_rolls_back_credentials_and_token", func(t *testing.T) {
-		runRollbackCase := func(t *testing.T, withPrior bool) {
+		runRollbackCase := func(t *testing.T, withPrior bool, hookStage string) {
 			t.Helper()
-			base := t.TempDir()
-			realConfigDir := filepath.Join(base, "real-config")
-			if err := os.MkdirAll(realConfigDir, 0o700); err != nil {
-				t.Fatalf("MkdirAll realConfigDir: %v", err)
-			}
-			paths := config.Paths{
-				ConfigDir:  filepath.Join(base, "config-link"),
-				StateDir:   filepath.Join(base, "state"),
-				DataDir:    filepath.Join(base, "data"),
-				RuntimeDir: filepath.Join(base, "runtime"),
-				MountDir:   filepath.Join(base, "mount"),
-			}
-			if err := os.Symlink(realConfigDir, paths.ConfigDir); err != nil {
-				t.Fatalf("Symlink ConfigDir: %v", err)
-			}
-			mgr := config.NewManager(paths)
-			if err := mgr.SaveConfig(config.DefaultConfig()); err != nil {
-				t.Fatalf("SaveConfig initial: %v", err)
-			}
+			mgr, paths := newTestConfigManager(t)
 
 			priorCreds := config.Credentials{ClientID: "prior-cid", ClientSecret: "GOCSPX-prior-secret"}
 			priorTok := config.Token{
@@ -694,7 +676,14 @@ func TestFlowManager_PreflightConfigAndPersistenceRollback(t *testing.T) {
 				AccountID:    "acct-prior",
 				AccountEmail: "prior@example.com",
 			}
+			priorCfg := config.DefaultConfig()
+			priorCfg.AccountID = priorTok.AccountID
+			priorCfg.AccountEmail = priorTok.AccountEmail
+
 			if withPrior {
+				if err := mgr.SaveConfig(priorCfg); err != nil {
+					t.Fatalf("SaveConfig prior: %v", err)
+				}
 				if err := mgr.SaveCredentials(priorCreds); err != nil {
 					t.Fatalf("SaveCredentials prior: %v", err)
 				}
@@ -719,8 +708,6 @@ func TestFlowManager_PreflightConfigAndPersistenceRollback(t *testing.T) {
 				})
 			}))
 			defer tokenSrv.Close()
-
-			defer func() { _ = os.Chmod(realConfigDir, 0o700) }()
 
 			fm, err := NewFlowManager(FlowOptions{
 				ConfigManager: mgr,
@@ -747,10 +734,6 @@ func TestFlowManager_PreflightConfigAndPersistenceRollback(t *testing.T) {
 					return nil
 				},
 				AccountResolver: func(context.Context, oauth2.TokenSource) (AccountInfo, error) {
-					// Make realConfigDir read+exec only so LoadConfig succeeds via symlink while SaveConfig fails with EACCES.
-					if chErr := os.Chmod(realConfigDir, 0o500); chErr != nil {
-						return AccountInfo{}, chErr
-					}
 					return AccountInfo{AccountID: "acct-new", Email: "new@example.com"}, nil
 				},
 			})
@@ -758,9 +741,23 @@ func TestFlowManager_PreflightConfigAndPersistenceRollback(t *testing.T) {
 				t.Fatalf("NewFlowManager: %v", err)
 			}
 
+			wantSaveErr := errors.New("injected config save failure")
+			switch hookStage {
+			case "before_config":
+				fm.beforeSaveConfigHookForTest = func() error { return wantSaveErr }
+			case "after_creds":
+				fm.afterSaveCredentialsHookForTest = func() error { return wantSaveErr }
+			case "after_token":
+				fm.afterSaveTokenHookForTest = func() error { return wantSaveErr }
+			case "after_config":
+				fm.afterSaveConfigHookForTest = func() error { return wantSaveErr }
+			default:
+				t.Fatalf("unknown hookStage %q", hookStage)
+			}
+
 			_, startErr := fm.Start(context.Background())
-			if startErr == nil {
-				t.Fatal("Start succeeded despite realConfigDir 0500 SaveConfig failure")
+			if !errors.Is(startErr, wantSaveErr) {
+				t.Fatalf("Start err = %v, want errors.Is(_, %v)", startErr, wantSaveErr)
 			}
 			for _, secret := range []string{newCreds.ClientSecret, newAccess, newRefresh, priorCreds.ClientSecret, priorTok.AccessToken, priorTok.RefreshToken} {
 				if strings.Contains(startErr.Error(), secret) {
@@ -777,22 +774,138 @@ func TestFlowManager_PreflightConfigAndPersistenceRollback(t *testing.T) {
 				if tErr != nil || gotTok.RefreshToken != priorTok.RefreshToken || gotTok.AccessToken != priorTok.AccessToken {
 					t.Fatalf("rolled back token = (%+v, %v), want %+v", gotTok, tErr, priorTok)
 				}
+				gotCfg, cfgErr := mgr.LoadConfig()
+				if cfgErr != nil || gotCfg.AccountID != priorCfg.AccountID || gotCfg.AccountEmail != priorCfg.AccountEmail {
+					t.Fatalf("rolled back config = (%+v, %v), want %+v", gotCfg, cfgErr, priorCfg)
+				}
 			} else {
-				if _, cErr := mgr.LoadCredentials(); !errors.Is(cErr, os.ErrNotExist) {
+				if _, cErr := os.Lstat(paths.CredentialsFilePath()); !errors.Is(cErr, os.ErrNotExist) {
 					t.Fatalf("fresh install rollback left credentials.json: err=%v", cErr)
 				}
-				if _, tErr := mgr.LoadToken(); !errors.Is(tErr, os.ErrNotExist) {
+				if _, tErr := os.Lstat(paths.TokenFilePath()); !errors.Is(tErr, os.ErrNotExist) {
 					t.Fatalf("fresh install rollback left token.json: err=%v", tErr)
+				}
+				if _, cfgErr := os.Lstat(paths.ConfigFilePath()); !errors.Is(cfgErr, os.ErrNotExist) {
+					t.Fatalf("fresh install rollback left config.json: err=%v", cfgErr)
 				}
 			}
 		}
 
 		t.Run("with_prior_credentials_and_token", func(t *testing.T) {
-			runRollbackCase(t, true)
+			runRollbackCase(t, true, "before_config")
 		})
 		t.Run("fresh_install_without_prior_files", func(t *testing.T) {
-			runRollbackCase(t, false)
+			runRollbackCase(t, false, "before_config")
 		})
+		t.Run("post_rename_credentials_failure_with_prior", func(t *testing.T) {
+			runRollbackCase(t, true, "after_creds")
+		})
+		t.Run("post_rename_credentials_failure_fresh", func(t *testing.T) {
+			runRollbackCase(t, false, "after_creds")
+		})
+		t.Run("post_rename_token_failure_with_prior", func(t *testing.T) {
+			runRollbackCase(t, true, "after_token")
+		})
+		t.Run("post_rename_token_failure_fresh", func(t *testing.T) {
+			runRollbackCase(t, false, "after_token")
+		})
+		t.Run("post_rename_config_failure_with_prior", func(t *testing.T) {
+			runRollbackCase(t, true, "after_config")
+		})
+		t.Run("post_rename_config_failure_fresh", func(t *testing.T) {
+			runRollbackCase(t, false, "after_config")
+		})
+	})
+
+	t.Run("corrupt_regular_auth_files_replaced_on_login_and_restored_on_rollback", func(t *testing.T) {
+		mgr, paths := newTestConfigManager(t)
+		if err := os.MkdirAll(paths.StateDir, 0o700); err != nil {
+			t.Fatalf("MkdirAll StateDir: %v", err)
+		}
+		corruptCreds := []byte("{corrupt-creds")
+		corruptTok := []byte("{truncated-token")
+		if err := os.WriteFile(paths.CredentialsFilePath(), corruptCreds, 0o600); err != nil {
+			t.Fatalf("WriteFile corrupt creds: %v", err)
+		}
+		if err := os.WriteFile(paths.TokenFilePath(), corruptTok, 0o600); err != nil {
+			t.Fatalf("WriteFile corrupt token: %v", err)
+		}
+
+		newCreds := config.Credentials{ClientID: "valid-cid", ClientSecret: "GOCSPX-valid-secret"}
+		tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "ya29.replaced-access",
+				"token_type":    "Bearer",
+				"refresh_token": "1//replaced-refresh",
+				"expires_in":    3600,
+			})
+		}))
+		defer tokenSrv.Close()
+
+		newFlow := func(beforeCfgErr error) *FlowManager {
+			fm, err := NewFlowManager(FlowOptions{
+				ConfigManager: mgr,
+				Credentials:   &newCreds,
+				Endpoint: oauth2.Endpoint{
+					AuthURL:  "https://accounts.google.com/o/oauth2/v2/auth",
+					TokenURL: tokenSrv.URL + "/token",
+				},
+				HTTPClient: tokenSrv.Client(),
+				BrowserOpener: func(ctx context.Context, rawAuthURL string) error {
+					parsed, _ := url.Parse(rawAuthURL)
+					q := parsed.Query()
+					redir, _ := url.Parse(q.Get("redirect_uri"))
+					cbq := redir.Query()
+					cbq.Set("state", q.Get("state"))
+					cbq.Set("code", "4/0A-replace-corrupt")
+					redir.RawQuery = cbq.Encode()
+					req, _ := http.NewRequestWithContext(ctx, http.MethodGet, redir.String(), nil)
+					resp, reqErr := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+					if reqErr != nil {
+						return reqErr
+					}
+					_ = resp.Body.Close()
+					return nil
+				},
+				AccountResolver: func(context.Context, oauth2.TokenSource) (AccountInfo, error) {
+					return AccountInfo{AccountID: "acct-repaired", Email: "repaired@example.com"}, nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewFlowManager: %v", err)
+			}
+			if beforeCfgErr != nil {
+				fm.beforeSaveConfigHookForTest = func() error { return beforeCfgErr }
+			}
+			return fm
+		}
+
+		// 1. Injected post-token rollback restores the exact raw pre-existing files.
+		wantErr := errors.New("injected rollback on corrupt prior")
+		if _, err := newFlow(wantErr).Start(context.Background()); !errors.Is(err, wantErr) {
+			t.Fatalf("Start err = %v, want %v", err, wantErr)
+		}
+		if raw, err := os.ReadFile(paths.CredentialsFilePath()); err != nil || !bytes.Equal(raw, corruptCreds) {
+			t.Fatalf("credentials rollback mismatch: (%q, %v)", string(raw), err)
+		}
+		if raw, err := os.ReadFile(paths.TokenFilePath()); err != nil || !bytes.Equal(raw, corruptTok) {
+			t.Fatalf("token rollback mismatch: (%q, %v)", string(raw), err)
+		}
+
+		// 2. Clean login replaces corrupt regular credentials.json and token.json cleanly.
+		acct, err := newFlow(nil).Start(context.Background())
+		if err != nil || acct.AccountID != "acct-repaired" {
+			t.Fatalf("Start replace corrupt = (%+v, %v)", acct, err)
+		}
+		gotTok, err := mgr.LoadToken()
+		if err != nil || gotTok.RefreshToken != "1//replaced-refresh" {
+			t.Fatalf("replaced token = (%+v, %v)", gotTok, err)
+		}
+		gotCreds, err := mgr.LoadCredentials()
+		if err != nil || gotCreds != newCreds {
+			t.Fatalf("replaced creds = (%+v, %v)", gotCreds, err)
+		}
 	})
 }
 
@@ -1091,6 +1204,11 @@ func TestPersistentTokenSource_ContextTimeoutWhileGateHeld(t *testing.T) {
 
 	started := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseFn := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+
 	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		close(started)
 		<-release
@@ -1101,7 +1219,8 @@ func TestPersistentTokenSource_ContextTimeoutWhileGateHeld(t *testing.T) {
 			"expires_in":   3600,
 		})
 	}))
-	defer tokenSrv.Close()
+	t.Cleanup(tokenSrv.Close)
+	t.Cleanup(releaseFn)
 
 	pts, err := NewPersistentTokenSource(TokenSourceOptions{
 		ConfigManager: mgr,
@@ -1134,18 +1253,22 @@ func TestPersistentTokenSource_ContextTimeoutWhileGateHeld(t *testing.T) {
 
 	waitCtx, waitCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer waitCancel()
-	start := time.Now()
-	_, waitErr := pts.TokenWithContext(waitCtx)
-	if !errors.Is(waitErr, context.DeadlineExceeded) {
-		close(release)
-		t.Fatalf("second TokenWithContext err = %v, want context.DeadlineExceeded", waitErr)
-	}
-	if time.Since(start) > time.Second {
-		close(release)
-		t.Fatalf("second TokenWithContext blocked %v waiting on gate", time.Since(start))
+	err2Ch := make(chan error, 1)
+	go func() {
+		_, waitErr := pts.TokenWithContext(waitCtx)
+		err2Ch <- waitErr
+	}()
+
+	select {
+	case waitErr := <-err2Ch:
+		if !errors.Is(waitErr, context.DeadlineExceeded) {
+			t.Fatalf("second TokenWithContext err = %v, want context.DeadlineExceeded", waitErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("second TokenWithContext blocked >1s waiting on gate")
 	}
 
-	close(release)
+	releaseFn()
 	if firstErr := <-firstDone; firstErr != nil {
 		t.Fatalf("first TokenWithContext failed: %v", firstErr)
 	}

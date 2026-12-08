@@ -957,14 +957,14 @@ func TestINV_FUSE_03_StickyOfflineBackoffAndConnectTimeout(t *testing.T) {
 		if allowRepeated, _ := offline.Allow(); !allowRepeated {
 			t.Fatal("Allow() mutated probeInFlight instead of remaining side-effect-free")
 		}
-		allowProbe, _, _, releaseProbe := offline.AcquireProbe()
+		allowProbe, _, _, _, releaseProbe := offline.AcquireProbe()
 		if !allowProbe {
 			t.Fatal("expected single probe acquired after 10s window")
 		}
 		if allow2, _ := offline.Allow(); allow2 {
 			t.Fatal("expected Allow()==false while probe in flight")
 		}
-		if allow3, _, _, _ := offline.AcquireProbe(); allow3 {
+		if allow3, _, _, _, _ := offline.AcquireProbe(); allow3 {
 			t.Fatal("expected second concurrent AcquireProbe rejected while probe in flight")
 		}
 		// Canceling probe restores probe slot without advancing backoff.
@@ -1092,7 +1092,7 @@ func TestINV_FUSE_03_StickyOfflineBackoffAndConnectTimeout(t *testing.T) {
 			Now:  nowFn,
 		})
 
-		allow1, _, gen1, rel1 := offline.AcquireProbe()
+		allow1, _, gen1, _, rel1 := offline.AcquireProbe()
 		if !allow1 {
 			t.Fatal("expected initial online AcquireProbe allowed")
 		}
@@ -1114,7 +1114,7 @@ func TestINV_FUSE_03_StickyOfflineBackoffAndConnectTimeout(t *testing.T) {
 		nowMu.Lock()
 		curTime = curTime.Add(6 * time.Second)
 		nowMu.Unlock()
-		allow2, _, gen2, rel2 := offline.AcquireProbe()
+		allow2, _, gen2, _, rel2 := offline.AcquireProbe()
 		if !allow2 {
 			t.Fatal("expected probe allowed after backoff window")
 		}
@@ -1129,6 +1129,308 @@ func TestINV_FUSE_03_StickyOfflineBackoffAndConnectTimeout(t *testing.T) {
 		offline.Reset()
 		if allow, _ := offline.Allow(); !allow {
 			t.Fatal("Reset() did not clear offline backoff")
+		}
+	})
+
+	t.Run("record_network_failure_preserves_in_flight_probe_slot", func(t *testing.T) {
+		var nowMu sync.Mutex
+		curTime := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+		nowFn := func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return curTime
+		}
+		offline := NewOfflineTracker(OfflineOptions{
+			Base: 5 * time.Second,
+			Max:  30 * time.Second,
+			Now:  nowFn,
+		})
+
+		// Initial failure enters 5s backoff.
+		if d := offline.RecordNetworkFailure(); d != 5*time.Second {
+			t.Fatalf("first RecordNetworkFailure = %v, want 5s", d)
+		}
+		nowMu.Lock()
+		curTime = curTime.Add(6 * time.Second)
+		nowMu.Unlock()
+
+		// Probe #1 acquires the single recovery probe slot.
+		allow1, _, _, tok1, rel1 := offline.AcquireProbe()
+		if !allow1 || tok1 == 0 {
+			t.Fatalf("AcquireProbe probe #1 = (%v, tok=%d), want allowed non-zero token", allow1, tok1)
+		}
+
+		// Concurrent failing request calls RecordNetworkFailure while probe #1 is still running.
+		if d := offline.RecordNetworkFailure(); d != 10*time.Second {
+			t.Fatalf("second RecordNetworkFailure = %v, want 10s", d)
+		}
+
+		// Advance past the new 10s window while probe #1 still holds its slot:
+		// a second concurrent recovery probe must NOT be admitted until rel1 runs.
+		nowMu.Lock()
+		curTime = curTime.Add(11 * time.Second)
+		nowMu.Unlock()
+		if allow, _ := offline.Allow(); allow {
+			t.Fatal("Allow() permitted second concurrent probe while probe #1 still in flight")
+		}
+		if allow2, _, _, _, _ := offline.AcquireProbe(); allow2 {
+			t.Fatal("AcquireProbe() admitted second concurrent probe while probe #1 still in flight")
+		}
+
+		// Releasing probe #1 restores single-probe eligibility cleanly.
+		rel1()
+		if allow, _ := offline.Allow(); !allow {
+			t.Fatal("Allow() did not restore probe eligibility after rel1")
+		}
+		allow3, _, _, tok3, rel3 := offline.AcquireProbe()
+		if !allow3 || tok3 == 0 {
+			t.Fatalf("AcquireProbe after rel1 = (%v, tok=%d)", allow3, tok3)
+		}
+		rel3()
+	})
+
+	t.Run("check_admitted_aborts_after_pacer_wait_when_offline_and_allows_own_probe", func(t *testing.T) {
+		var nowMu sync.Mutex
+		curTime := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+		nowFn := func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return curTime
+		}
+		offline := NewOfflineTracker(OfflineOptions{
+			Base: 5 * time.Second,
+			Max:  30 * time.Second,
+			Now:  nowFn,
+		})
+
+		// Unit checks of CheckAdmitted across online, backoff, foreign probe, and own probe states.
+		if ok, _ := offline.CheckAdmitted(0); !ok {
+			t.Fatal("CheckAdmitted(0) while online must succeed")
+		}
+		offline.RecordNetworkFailure()
+		if ok, _ := offline.CheckAdmitted(0); ok {
+			t.Fatal("CheckAdmitted(0) during backoff must fail")
+		}
+		nowMu.Lock()
+		curTime = curTime.Add(6 * time.Second)
+		nowMu.Unlock()
+		allowProbe, _, genProbe, probeTok, relProbe := offline.AcquireProbe()
+		if !allowProbe || probeTok == 0 {
+			t.Fatal("expected recovery probe admission")
+		}
+		if ok, _ := offline.CheckAdmitted(0); ok {
+			t.Fatal("CheckAdmitted(0) must not bypass active recovery probe")
+		}
+		if ok, _ := offline.CheckAdmitted(probeTok); !ok {
+			t.Fatal("CheckAdmitted(probeTok) must allow probe holder itself")
+		}
+
+		// End-to-end: request admitted online hits drained rate limiter, trips offline
+		// while waiting on pacer, and aborts via CheckAdmitted without hitting server.
+		offline.RecordSuccess(genProbe)
+		relProbe()
+
+		var serverHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			serverHits.Add(1)
+			w.Header().Set("Content-Range", "bytes 0-1/2")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("OK"))
+		}))
+		defer srv.Close()
+
+		slowTokenPacer := NewPacer(PacerOptions{
+			RequestsPerSecond: 10, // 100ms refill once burst=1 token is consumed
+			Burst:             1,
+			BaseBackoff:       time.Millisecond,
+			MaxBackoff:        5 * time.Millisecond,
+			MaxRetries:        1,
+		})
+		// Drain the single burst token before starting DownloadRange.
+		if err := slowTokenPacer.Wait(context.Background()); err != nil {
+			t.Fatalf("drain burst token: %v", err)
+		}
+
+		cl, err := NewClient(context.Background(), ClientOptions{
+			HTTPClient: srv.Client(),
+			Endpoint:   srv.URL,
+			Pacer:      slowTokenPacer,
+			Offline:    offline,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, dlErr := cl.DownloadRange(context.Background(), "pacer-offline", 0, 1)
+			errCh <- dlErr
+		}()
+		// Give DownloadRange a brief moment to enter pacer.Wait after online AcquireProbe,
+		// then open an offline backoff window before the 100ms pacer token becomes ready.
+		time.Sleep(15 * time.Millisecond)
+		offline.RecordNetworkFailure()
+
+		if dlErr := <-errCh; !errors.Is(dlErr, ErrOffline) {
+			t.Fatalf("DownloadRange post-pacer CheckAdmitted err = %v, want ErrOffline", dlErr)
+		}
+		if serverHits.Load() != 0 {
+			t.Fatalf("serverHits = %d, want 0 when offline window opened during pacer.Wait", serverHits.Load())
+		}
+
+		// Recovery probe after backoff expiry still passes CheckAdmitted(probeToken) and succeeds.
+		nowMu.Lock()
+		curTime = curTime.Add(6 * time.Second)
+		nowMu.Unlock()
+		data, err := cl.DownloadRange(context.Background(), "pacer-recover", 0, 1)
+		if err != nil || string(data) != "OK" {
+			t.Fatalf("recovery probe DownloadRange = (%q, %v), want OK", string(data), err)
+		}
+		if serverHits.Load() != 1 {
+			t.Fatalf("serverHits after recovery = %d, want 1", serverHits.Load())
+		}
+	})
+
+	t.Run("context_token_source_honors_range_attempt_timeout", func(t *testing.T) {
+		base := t.TempDir()
+		mgr := config.NewManager(config.Paths{
+			ConfigDir:  filepath.Join(base, "config"),
+			StateDir:   filepath.Join(base, "state"),
+			DataDir:    filepath.Join(base, "data"),
+			RuntimeDir: filepath.Join(base, "runtime"),
+			MountDir:   filepath.Join(base, "mount"),
+		})
+		if err := mgr.SaveCredentials(config.Credentials{
+			ClientID:     "cid-slow-tok",
+			ClientSecret: "GOCSPX-slow-tok-secret",
+		}); err != nil {
+			t.Fatalf("SaveCredentials: %v", err)
+		}
+		if err := mgr.SaveToken(config.Token{
+			AccessToken:  "ya29.expired-slow-tok",
+			TokenType:    "Bearer",
+			RefreshToken: "1//slow-tok-refresh",
+			Expiry:       time.Now().Add(-time.Hour),
+			AccountID:    "acct-slow-tok",
+			AccountEmail: "slow@example.com",
+		}); err != nil {
+			t.Fatalf("SaveToken: %v", err)
+		}
+
+		stopTok := make(chan struct{})
+		var stopOnce sync.Once
+		releaseTok := func() { stopOnce.Do(func() { close(stopTok) }) }
+
+		tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			<-stopTok
+		}))
+		t.Cleanup(tokenSrv.Close)
+		t.Cleanup(releaseTok)
+
+		pts, err := auth.NewPersistentTokenSource(auth.TokenSourceOptions{
+			ConfigManager: mgr,
+			Endpoint: oauth2.Endpoint{
+				AuthURL:  "https://accounts.google.com/o/oauth2/v2/auth",
+				TokenURL: tokenSrv.URL + "/token",
+			},
+			HTTPClient: tokenSrv.Client(),
+		})
+		if err != nil {
+			t.Fatalf("NewPersistentTokenSource: %v", err)
+		}
+
+		offline := NewOfflineTracker(OfflineOptions{Base: 5 * time.Second, Max: 30 * time.Second})
+		cl, err := NewClient(context.Background(), ClientOptions{
+			HTTPClient:          NewHTTPClient(pts, NewDriveTransport()),
+			Endpoint:            "https://127.0.0.1:1",
+			Pacer:               fastTestPacer(),
+			Offline:             offline,
+			RangeAttemptTimeout: 40 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		start := time.Now()
+		_, dlErr := cl.DownloadRange(context.Background(), "slow-refresh", 0, 10)
+		elapsed := time.Since(start)
+		if !errors.Is(dlErr, ErrOffline) {
+			t.Fatalf("slow refresh err = %v, want ErrOffline", dlErr)
+		}
+		if elapsed > time.Second {
+			t.Fatalf("slow refresh took %v, expected prompt RangeAttemptTimeout ~40ms instead of 30s", elapsed)
+		}
+		if allow, _ := offline.Allow(); allow {
+			t.Fatal("slow refresh timeout did not trip OfflineTracker")
+		}
+	})
+
+	t.Run("http_403_error_body_read_failure_trips_offline_instead_of_clearing", func(t *testing.T) {
+		var nowMu sync.Mutex
+		curTime := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+		nowFn := func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return curTime
+		}
+		offline := NewOfflineTracker(OfflineOptions{
+			Base: 5 * time.Second,
+			Max:  30 * time.Second,
+			Now:  nowFn,
+		})
+		// Begin in offline backoff (failures=1 -> 5s), then advance to permit probe.
+		offline.RecordNetworkFailure()
+		nowMu.Lock()
+		curTime = curTime.Add(6 * time.Second)
+		nowMu.Unlock()
+
+		var serverHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			serverHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", "128")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("{"))
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				return
+			}
+			conn, _, hjErr := hj.Hijack()
+			if hjErr == nil {
+				_ = conn.Close()
+			}
+		}))
+		defer srv.Close()
+
+		cl, err := NewClient(context.Background(), ClientOptions{
+			HTTPClient: srv.Client(),
+			Endpoint:   srv.URL,
+			Pacer:      fastTestPacer(),
+			Offline:    offline,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		_, dlErr := cl.DownloadRange(context.Background(), "trunc-403", 0, 10)
+		if !errors.Is(dlErr, ErrOffline) {
+			t.Fatalf("truncated 403 error body err = %v, want ErrOffline", dlErr)
+		}
+		// Must enter 10s doubled backoff (not cleared back to online!).
+		allow, retryIn := offline.Allow()
+		if allow || retryIn < 9*time.Second {
+			t.Fatalf("OfflineTracker.Allow() after truncated 403 = (%v, %v), want false with doubled ~10s backoff", allow, retryIn)
+		}
+
+		// Consecutive call fails fast without dialing server.
+		if _, dlErr2 := cl.DownloadRange(context.Background(), "trunc-403", 0, 10); !errors.Is(dlErr2, ErrOffline) {
+			t.Fatalf("second DownloadRange err = %v, want ErrOffline", dlErr2)
+		}
+		if serverHits.Load() != 1 {
+			t.Fatalf("serverHits = %d, want 1", serverHits.Load())
 		}
 	})
 

@@ -1830,11 +1830,15 @@ func TestINV_DATA_03_ApplyInitialCrawlAtomicAndReconciliation(t *testing.T) {
 	}
 
 	// Reconcile with pass 2 containing only replaced-new (same name Report.txt) + fresh.txt.
-	if _, err := st.ApplyInitialCrawl(ctx, "root-tx", "tok-2", []CrawlEntry{
+	res2, err := st.ApplyInitialCrawl(ctx, "root-tx", "tok-2", []CrawlEntry{
 		{ParentDriveID: "root-tx", Node: Node{DriveID: strPtr("replaced-new"), DriveName: "Report.txt", Size: 99}},
 		{ParentDriveID: "root-tx", Node: Node{DriveID: strPtr("fresh-id"), DriveName: "Fresh.txt", Size: 10}},
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("ApplyInitialCrawl pass 2: %v", err)
+	}
+	if !res2.Committed || res2.Applied != 2 || res2.CheckpointErr != nil {
+		t.Fatalf("ApplyInitialCrawl pass 2 res = %+v, want Committed=true Applied=2 CheckpointErr=nil", res2)
 	}
 
 	// Stale clean nested folders + leaf + clean child under pinned folder must be deleted.
@@ -1860,5 +1864,66 @@ func TestINV_DATA_03_ApplyInitialCrawlAtomicAndReconciliation(t *testing.T) {
 	ssAfter, err := st.GetSyncState(ctx)
 	if err != nil || ssAfter.StartPageToken != "tok-2" {
 		t.Fatalf("sync_state after pass 2 = (%+v, %v), want tok-2", ssAfter, err)
+	}
+}
+
+func TestINV_DATA_03_ApplyInitialCrawlBusyCheckpointCommitsTree(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	// Seed an initial tree with a chunked stale file so pass 2 pruning triggers WAL checkpoint.
+	if res, err := st.ApplyInitialCrawl(ctx, "root-busy", "tok-1", []CrawlEntry{
+		{ParentDriveID: "root-busy", Node: Node{DriveID: strPtr("chunked-stale"), DriveName: "stale.bin", Size: 4096}},
+	}); err != nil || !res.Committed {
+		t.Fatalf("seed ApplyInitialCrawl = (%+v, %v)", res, err)
+	}
+	staleNode, err := st.GetByDriveID(ctx, "chunked-stale")
+	if err != nil {
+		t.Fatalf("GetByDriveID chunked-stale: %v", err)
+	}
+	if _, err := st.Writer().ExecContext(
+		ctx,
+		`INSERT INTO chunks (node_id, chunk_index, byte_len, last_accessed) VALUES (?, 0, 4096, 1)`,
+		staleNode.NodeID,
+	); err != nil {
+		t.Fatalf("insert chunk row: %v", err)
+	}
+
+	// Hold an active reader WAL snapshot across ApplyInitialCrawl so PRAGMA wal_checkpoint(FULL) returns busy.
+	rtx, err := st.Reader().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("Reader().BeginTx: %v", err)
+	}
+	defer func() { _ = rtx.Rollback() }()
+	var readerSeen int
+	if err := rtx.QueryRowContext(ctx, `SELECT COUNT(*) FROM nodes`).Scan(&readerSeen); err != nil {
+		t.Fatalf("reader snapshot query: %v", err)
+	}
+
+	// Pass Short deadline or busy WAL: PRAGMA wal_checkpoint(FULL) does not wait for external reader lock.
+	res2, err := st.ApplyInitialCrawl(ctx, "root-busy", "tok-busy-committed", []CrawlEntry{
+		{ParentDriveID: "root-busy", Node: Node{DriveID: strPtr("new-committed"), DriveName: "fresh.txt", Size: 12}},
+	})
+	if err != nil {
+		t.Fatalf("ApplyInitialCrawl returned err = %v despite commit succeeding", err)
+	}
+	if !res2.Committed || res2.Applied != 1 {
+		t.Fatalf("ApplyCrawlResult = %+v, want Committed=true Applied=1", res2)
+	}
+	if res2.CheckpointErr == nil {
+		t.Fatal("expected non-nil CheckpointErr while reader snapshot prevented full WAL checkpoint")
+	}
+
+	// Verify the new tree and start_page_token are already durably committed and readable.
+	_ = rtx.Rollback()
+	if _, gErr := st.GetByDriveID(ctx, "chunked-stale"); !errors.Is(gErr, ErrNotFound) {
+		t.Fatalf("chunked-stale still present after committed ApplyInitialCrawl: err=%v", gErr)
+	}
+	if fresh, gErr := st.GetByDriveID(ctx, "new-committed"); gErr != nil || fresh.LocalName != "fresh.txt" {
+		t.Fatalf("new-committed = (%+v, %v)", fresh, gErr)
+	}
+	ss, err := st.GetSyncState(ctx)
+	if err != nil || ss.StartPageToken != "tok-busy-committed" {
+		t.Fatalf("sync_state after committed crawl = (%+v, %v)", ss, err)
 	}
 }

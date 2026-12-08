@@ -109,6 +109,11 @@ type FlowManager struct {
 	mu         sync.Mutex
 	active     bool
 	activeFlow *activeFlow
+
+	beforeSaveConfigHookForTest     func() error
+	afterSaveCredentialsHookForTest func() error
+	afterSaveTokenHookForTest       func() error
+	afterSaveConfigHookForTest      func() error
 }
 
 // NewFlowManager constructs a FlowManager after validating required dependencies.
@@ -548,70 +553,48 @@ func (m *FlowManager) persistSignInResult(
 		return fmt.Errorf("load config after sign-in: %w", err)
 	}
 
-	var hadPrevCreds bool
-	var prevCreds config.Credentials
-	if saveCreds {
-		c, loadErr := m.cfgMgr.LoadCredentials()
-		if loadErr == nil {
-			hadPrevCreds = true
-			prevCreds = c
-		} else if !errors.Is(loadErr, os.ErrNotExist) {
-			return fmt.Errorf("snapshot prior oauth credentials: %s", scrubSecrets(loadErr.Error(), creds.ClientSecret))
-		}
-	}
-
-	var hadPrevToken bool
-	var prevToken config.Token
-	t, loadErr := m.cfgMgr.LoadToken()
-	if loadErr == nil {
-		hadPrevToken = true
-		prevToken = t
-	} else if !errors.Is(loadErr, os.ErrNotExist) {
+	snap, err := m.cfgMgr.SnapshotAuthFiles()
+	if err != nil {
 		return fmt.Errorf(
-			"snapshot prior oauth token: %s",
-			scrubSecrets(loadErr.Error(), creds.ClientSecret, oauthTok.AccessToken, oauthTok.RefreshToken),
+			"snapshot prior auth files: %s",
+			scrubSecrets(err.Error(), creds.ClientSecret, oauthTok.AccessToken, oauthTok.RefreshToken),
 		)
 	}
 
-	rollbackCreds := func(cause error) error {
-		if !saveCreds {
-			return cause
+	var credTouched, tokTouched, cfgTouched bool
+	rollback := func(cause error) error {
+		var rbErrs []error
+		if cfgTouched {
+			if cfgRbErr := m.cfgMgr.RestoreConfig(snap); cfgRbErr != nil {
+				rbErrs = append(rbErrs, cfgRbErr)
+			}
 		}
-		var rbErr error
-		if hadPrevCreds {
-			rbErr = m.cfgMgr.SaveCredentials(prevCreds)
-		} else {
-			rbErr = m.cfgMgr.ClearCredentials()
+		if authRbErr := m.cfgMgr.RestoreAuthFiles(snap, credTouched, tokTouched); authRbErr != nil {
+			rbErrs = append(rbErrs, authRbErr)
 		}
-		if rbErr != nil {
-			return fmt.Errorf("%w (rollback credentials failed: %s)", cause, scrubSecrets(rbErr.Error(), creds.ClientSecret, prevCreds.ClientSecret))
-		}
-		return cause
-	}
-
-	rollbackToken := func(cause error) error {
-		var rbErr error
-		if hadPrevToken {
-			rbErr = m.cfgMgr.SaveToken(prevToken)
-		} else {
-			rbErr = m.cfgMgr.ClearToken()
-		}
-		if rbErr != nil {
+		if len(rbErrs) > 0 {
 			return fmt.Errorf(
-				"%w (rollback token failed: %s)",
+				"%w (rollback failed: %s)",
 				cause,
-				scrubSecrets(rbErr.Error(), creds.ClientSecret, oauthTok.AccessToken, oauthTok.RefreshToken, prevToken.AccessToken, prevToken.RefreshToken),
+				scrubSecrets(errors.Join(rbErrs...).Error(), creds.ClientSecret, oauthTok.AccessToken, oauthTok.RefreshToken),
 			)
 		}
 		return cause
 	}
 
 	if saveCreds {
+		credTouched = true
 		if err := m.cfgMgr.SaveCredentials(creds); err != nil {
-			return fmt.Errorf("save oauth credentials: %s", scrubSecrets(err.Error(), creds.ClientSecret))
+			return rollback(fmt.Errorf("save oauth credentials: %s", scrubSecrets(err.Error(), creds.ClientSecret)))
+		}
+		if m.afterSaveCredentialsHookForTest != nil {
+			if err := m.afterSaveCredentialsHookForTest(); err != nil {
+				return rollback(fmt.Errorf("save oauth credentials: %w", err))
+			}
 		}
 	}
 
+	tokTouched = true
 	if err := m.cfgMgr.SaveToken(config.Token{
 		AccessToken:  oauthTok.AccessToken,
 		TokenType:    oauthTok.TokenType,
@@ -620,19 +603,32 @@ func (m *FlowManager) persistSignInResult(
 		AccountID:    acct.AccountID,
 		AccountEmail: acct.Email,
 	}); err != nil {
-		saveErr := fmt.Errorf(
+		return rollback(fmt.Errorf(
 			"save oauth token: %s",
 			scrubSecrets(err.Error(), creds.ClientSecret, oauthTok.AccessToken, oauthTok.RefreshToken),
-		)
-		return rollbackCreds(saveErr)
+		))
+	}
+	if m.afterSaveTokenHookForTest != nil {
+		if err := m.afterSaveTokenHookForTest(); err != nil {
+			return rollback(fmt.Errorf("save oauth token: %w", err))
+		}
 	}
 
 	cfg.AccountID = acct.AccountID
 	cfg.AccountEmail = acct.Email
+	cfgTouched = true
+	if m.beforeSaveConfigHookForTest != nil {
+		if err := m.beforeSaveConfigHookForTest(); err != nil {
+			return rollback(fmt.Errorf("save config after sign-in: %w", err))
+		}
+	}
 	if err := m.cfgMgr.SaveConfig(cfg); err != nil {
-		saveErr := fmt.Errorf("save config after sign-in: %w", err)
-		saveErr = rollbackToken(saveErr)
-		return rollbackCreds(saveErr)
+		return rollback(fmt.Errorf("save config after sign-in: %w", err))
+	}
+	if m.afterSaveConfigHookForTest != nil {
+		if err := m.afterSaveConfigHookForTest(); err != nil {
+			return rollback(fmt.Errorf("save config after sign-in: %w", err))
+		}
 	}
 
 	return nil

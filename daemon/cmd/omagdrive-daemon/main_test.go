@@ -100,8 +100,8 @@ func TestLoadCredentialsFileGuards(t *testing.T) {
 	if err := os.WriteFile(bigPath, padded, 0o600); err != nil {
 		t.Fatalf("WriteFile big: %v", err)
 	}
-	if _, err := loadCredentialsFile(bigPath); err == nil {
-		t.Fatal("expected error loading >1 MiB padded JSON credentials file")
+	if _, err := loadCredentialsFile(bigPath); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("loadCredentialsFile(>1 MiB padded JSON) err = %v, want error containing \"exceeds\"", err)
 	}
 }
 

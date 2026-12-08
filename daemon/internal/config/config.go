@@ -316,6 +316,167 @@ func (m *Manager) ClearToken() error {
 	return removeStateFile(m.paths.StateDir, m.paths.TokenFilePath())
 }
 
+// ClearConfig removes <ConfigDir>/config.json if present.
+func (m *Manager) ClearConfig() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return removeConfigFile(m.paths.ConfigDir, m.paths.ConfigFilePath())
+}
+
+// AuthSnapshot holds an opaque pre-update snapshot of raw credentials, token,
+// and config file bytes so failed auth persistence can roll back touched files
+// without exposing secret material outside package config (INV-SEC-01, INV-SEC-02).
+type AuthSnapshot struct {
+	hasCreds  bool
+	credsData []byte
+
+	hasToken  bool
+	tokenData []byte
+
+	hasConfig  bool
+	configData []byte
+}
+
+// String implements fmt.Stringer with redacted secrets (INV-SEC-02).
+func (s AuthSnapshot) String() string {
+	return fmt.Sprintf(
+		"AuthSnapshot{hasCreds:%v, creds:%s, hasToken:%v, token:%s, hasConfig:%v}",
+		s.hasCreds, RedactedValue, s.hasToken, RedactedValue, s.hasConfig,
+	)
+}
+
+// GoString implements fmt.GoStringer with redacted secrets (INV-SEC-02).
+func (s AuthSnapshot) GoString() string { return s.String() }
+
+// LogValue implements slog.LogValuer with redacted secrets (INV-SEC-02).
+func (s AuthSnapshot) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.Bool("has_creds", s.hasCreds),
+		slog.String("creds", RedactedValue),
+		slog.Bool("has_token", s.hasToken),
+		slog.String("token", RedactedValue),
+		slog.Bool("has_config", s.hasConfig),
+	)
+}
+
+// HasConfig reports whether config.json existed when the snapshot was taken.
+func (s *AuthSnapshot) HasConfig() bool {
+	return s != nil && s.hasConfig
+}
+
+// SnapshotAuthFiles captures the raw on-disk state of credentials.json,
+// token.json, and config.json without parsing JSON so even corrupt or truncated
+// regular auth files can be snapshotted and replaced safely (INV-SEC-01).
+func (m *Manager) SnapshotAuthFiles() (*AuthSnapshot, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	snap := &AuthSnapshot{}
+
+	if err := verifyDirNoSymlink(m.paths.StateDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("snapshot state dir: %w", err)
+	}
+
+	if data, err := readRegularFile(m.paths.CredentialsFilePath(), true); err == nil {
+		snap.hasCreds = true
+		snap.credsData = data
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("snapshot credentials: %w", err)
+	}
+
+	if data, err := readRegularFile(m.paths.TokenFilePath(), true); err == nil {
+		snap.hasToken = true
+		snap.tokenData = data
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("snapshot token: %w", err)
+	}
+
+	if data, err := readRegularFile(m.paths.ConfigFilePath(), false); err == nil {
+		snap.hasConfig = true
+		snap.configData = data
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("snapshot config: %w", err)
+	}
+
+	return snap, nil
+}
+
+// RestoreAuthFiles rolls back credentials.json (when credTouched) and
+// token.json (when tokTouched) to the state captured in snap.
+func (m *Manager) RestoreAuthFiles(snap *AuthSnapshot, credTouched, tokTouched bool) error {
+	if !credTouched && !tokTouched {
+		return nil
+	}
+	if snap == nil {
+		return errors.New("restore auth files: snapshot must not be nil")
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var errs []error
+	if credTouched {
+		if snap.hasCreds {
+			if err := m.ensureStateIsolatedFromConfig(); err != nil {
+				errs = append(errs, fmt.Errorf("restore credentials: %w", err))
+			} else if err := atomicWriteFile(m.paths.StateDir, credsFileName, snap.credsData, dirMode, fileMode, true); err != nil {
+				errs = append(errs, fmt.Errorf("restore credentials: %w", err))
+			}
+		} else if err := removeStateFile(m.paths.StateDir, m.paths.CredentialsFilePath()); err != nil {
+			errs = append(errs, fmt.Errorf("remove credentials: %w", err))
+		}
+	}
+
+	if tokTouched {
+		if snap.hasToken {
+			if err := m.ensureStateIsolatedFromConfig(); err != nil {
+				errs = append(errs, fmt.Errorf("restore token: %w", err))
+			} else if err := atomicWriteFile(m.paths.StateDir, tokenFileName, snap.tokenData, dirMode, fileMode, true); err != nil {
+				errs = append(errs, fmt.Errorf("restore token: %w", err))
+			}
+		} else if err := removeStateFile(m.paths.StateDir, m.paths.TokenFilePath()); err != nil {
+			errs = append(errs, fmt.Errorf("remove token: %w", err))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// RestoreConfig restores config.json from snap, or removes it if absent before.
+func (m *Manager) RestoreConfig(snap *AuthSnapshot) error {
+	if snap == nil {
+		return errors.New("restore config: snapshot must not be nil")
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if snap.hasConfig {
+		if err := atomicWriteFile(m.paths.ConfigDir, configFileName, snap.configData, dirMode, fileMode, false); err != nil {
+			return fmt.Errorf("restore config: %w", err)
+		}
+		return nil
+	}
+	if err := removeConfigFile(m.paths.ConfigDir, m.paths.ConfigFilePath()); err != nil {
+		return fmt.Errorf("remove config: %w", err)
+	}
+	return nil
+}
+
+func removeConfigFile(configDir, filePath string) error {
+	if err := os.Remove(filePath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if err := syncDir(configDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 func removeStateFile(stateDir, filePath string) error {
 	if err := verifyDirNoSymlink(stateDir); err != nil {
 		if errors.Is(err, os.ErrNotExist) {

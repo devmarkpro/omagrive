@@ -11,7 +11,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"testing"
 	"time"
 
 	_ "modernc.org/sqlite" // Register pure-Go SQLite driver for INV-STORE-02.
@@ -1079,50 +1078,58 @@ func (s *Store) SetRootDriveID(ctx context.Context, rootDriveID string) error {
 	return nil
 }
 
+// ApplyCrawlResult describes the outcome of ApplyInitialCrawl, distinguishing
+// transaction commit from best-effort post-commit WAL checkpointing.
+type ApplyCrawlResult struct {
+	Applied       int
+	Committed     bool
+	CheckpointErr error
+}
+
 // ApplyInitialCrawl atomically binds rootDriveID, prunes stale clean unpinned
 // nodes leaf-first (preserving dirty rows + ancestors and direct_pin rows per
 // INV-DATA-03), upserts all staged entries in topological order, and records
 // startPageToken in a single SQLite transaction.
-func (s *Store) ApplyInitialCrawl(ctx context.Context, rootDriveID, startPageToken string, entries []CrawlEntry) (int, error) {
+func (s *Store) ApplyInitialCrawl(ctx context.Context, rootDriveID, startPageToken string, entries []CrawlEntry) (ApplyCrawlResult, error) {
 	rootID := strings.TrimSpace(rootDriveID)
 	if rootID == "" {
-		return 0, errors.New("ApplyInitialCrawl requires non-empty rootDriveID")
+		return ApplyCrawlResult{}, errors.New("ApplyInitialCrawl requires non-empty rootDriveID")
 	}
 	token := strings.TrimSpace(startPageToken)
 	if token == "" {
-		return 0, errors.New("ApplyInitialCrawl requires non-empty startPageToken")
+		return ApplyCrawlResult{}, errors.New("ApplyInitialCrawl requires non-empty startPageToken")
 	}
 
 	keepDriveIDs := make(map[string]struct{}, len(entries))
 	for i, entry := range entries {
 		if entry.Node.DriveID == nil || strings.TrimSpace(*entry.Node.DriveID) == "" {
-			return 0, fmt.Errorf("ApplyInitialCrawl entry %d missing non-empty DriveID", i)
+			return ApplyCrawlResult{}, fmt.Errorf("ApplyInitialCrawl entry %d missing non-empty DriveID", i)
 		}
 		if *entry.Node.DriveID == rootID {
-			return 0, fmt.Errorf("ApplyInitialCrawl entry %d attempts to re-insert root drive_id %q", i, rootID)
+			return ApplyCrawlResult{}, fmt.Errorf("ApplyInitialCrawl entry %d attempts to re-insert root drive_id %q", i, rootID)
 		}
 		keepDriveIDs[*entry.Node.DriveID] = struct{}{}
 	}
 
 	if err := s.pinGate.acquireExclusive(ctx); err != nil {
-		return 0, err
+		return ApplyCrawlResult{}, err
 	}
 	defer s.pinGate.releaseExclusive()
 
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, fmt.Errorf("begin ApplyInitialCrawl tx: %w", err)
+		return ApplyCrawlResult{}, fmt.Errorf("begin ApplyInitialCrawl tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	if _, err := bindRootDriveIDTx(ctx, tx, rootID); err != nil {
-		return 0, err
+		return ApplyCrawlResult{}, err
 	}
 
 	var totalChunksDeleted int64
 	delPre, err := pruneStaleCleanNodesTx(ctx, tx, keepDriveIDs)
 	if err != nil {
-		return 0, err
+		return ApplyCrawlResult{}, err
 	}
 	totalChunksDeleted += delPre
 
@@ -1131,7 +1138,7 @@ func (s *Store) ApplyInitialCrawl(ctx context.Context, rootDriveID, startPageTok
 	for _, entry := range entries {
 		parentNodeID, ok := driveToNodeID[entry.ParentDriveID]
 		if !ok {
-			return 0, fmt.Errorf("ApplyInitialCrawl parent drive_id %q missing in topological order", entry.ParentDriveID)
+			return ApplyCrawlResult{}, fmt.Errorf("ApplyInitialCrawl parent drive_id %q missing in topological order", entry.ParentDriveID)
 		}
 		n := entry.Node
 		pid := parentNodeID
@@ -1139,7 +1146,7 @@ func (s *Store) ApplyInitialCrawl(ctx context.Context, rootDriveID, startPageTok
 
 		upserted, delChunks, upErr := upsertNodeTx(ctx, tx, n)
 		if upErr != nil {
-			return 0, fmt.Errorf("ApplyInitialCrawl upsert %q: %w", *n.DriveID, upErr)
+			return ApplyCrawlResult{}, fmt.Errorf("ApplyInitialCrawl upsert %q: %w", *n.DriveID, upErr)
 		}
 		totalChunksDeleted += delChunks
 		upsertedCount++
@@ -1151,7 +1158,7 @@ func (s *Store) ApplyInitialCrawl(ctx context.Context, rootDriveID, startPageTok
 
 	delPost, err := pruneStaleCleanNodesTx(ctx, tx, keepDriveIDs)
 	if err != nil {
-		return 0, err
+		return ApplyCrawlResult{}, err
 	}
 	totalChunksDeleted += delPost
 
@@ -1160,18 +1167,23 @@ func (s *Store) ApplyInitialCrawl(ctx context.Context, rootDriveID, startPageTok
 		`UPDATE sync_state SET root_drive_id = ?, start_page_token = ?, state_gen = state_gen + 1 WHERE id = 1`,
 		rootID, token,
 	); err != nil {
-		return 0, fmt.Errorf("persist ApplyInitialCrawl sync_state: %w", err)
+		return ApplyCrawlResult{}, fmt.Errorf("persist ApplyInitialCrawl sync_state: %w", err)
 	}
 
 	if err := tx.Commit(); err != nil {
-		return 0, fmt.Errorf("commit ApplyInitialCrawl: %w", err)
+		return ApplyCrawlResult{}, fmt.Errorf("commit ApplyInitialCrawl: %w", err)
+	}
+
+	res := ApplyCrawlResult{
+		Applied:   upsertedCount,
+		Committed: true,
 	}
 	if totalChunksDeleted > 0 {
 		if cpErr := checkpointWALFull(ctx, s.writer); cpErr != nil {
-			return 0, cpErr
+			res.CheckpointErr = cpErr
 		}
 	}
-	return upsertedCount, nil
+	return res, nil
 }
 
 func bindRootDriveIDTx(ctx context.Context, tx *sql.Tx, id string) (bool, error) {
@@ -1331,111 +1343,6 @@ func pruneStaleCleanNodesTx(ctx context.Context, tx *sql.Tx, keepDriveIDs map[st
 		}
 	}
 	return totalChunksDeleted, nil
-}
-
-func seedLegacyV1DBForTest(ctx context.Context, dbPath string, stmts []string) error {
-	if !testing.Testing() {
-		return errors.New("seedLegacyV1DBForTest is restricted to unit tests")
-	}
-	writerDSN, _ := buildDSNs(filepath.Clean(dbPath))
-	db, err := sql.Open("sqlite", writerDSN)
-	if err != nil {
-		return fmt.Errorf("open legacy v1 db: %w", err)
-	}
-	defer func() { _ = db.Close() }()
-
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin v1 seed tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	v1Schema := []string{
-		`CREATE TABLE nodes (
-			node_id INTEGER PRIMARY KEY AUTOINCREMENT,
-			parent_id INTEGER REFERENCES nodes(node_id),
-			drive_id TEXT UNIQUE,
-			drive_name TEXT NOT NULL,
-			local_name TEXT NOT NULL,
-			mime_type TEXT NOT NULL DEFAULT '',
-			size INTEGER NOT NULL DEFAULT 0,
-			mtime INTEGER NOT NULL DEFAULT 0,
-			can_edit INTEGER NOT NULL DEFAULT 1,
-			can_download INTEGER NOT NULL DEFAULT 1,
-			can_trash INTEGER NOT NULL DEFAULT 1,
-			base_revision_id TEXT NOT NULL DEFAULT '',
-			base_md5 TEXT NOT NULL DEFAULT '',
-			remote_revision_id TEXT NOT NULL DEFAULT '',
-			remote_md5 TEXT NOT NULL DEFAULT '',
-			remote_changed INTEGER NOT NULL DEFAULT 0,
-			is_dir INTEGER NOT NULL DEFAULT 0,
-			is_workspace_stub INTEGER NOT NULL DEFAULT 0,
-			web_view_link TEXT NOT NULL DEFAULT '',
-			direct_pin INTEGER NOT NULL DEFAULT 0,
-			dirty INTEGER NOT NULL DEFAULT 0,
-			generation INTEGER NOT NULL DEFAULT 1,
-			trashed INTEGER NOT NULL DEFAULT 0,
-			last_accessed INTEGER NOT NULL DEFAULT 0,
-			CHECK ((node_id = 1 AND parent_id IS NULL) OR (node_id > 1 AND parent_id IS NOT NULL))
-		)`,
-		`INSERT INTO nodes (
-			node_id, parent_id, drive_id, drive_name, local_name, mime_type,
-			can_edit, can_download, can_trash, is_dir, generation
-		) VALUES (1, NULL, NULL, '', '', 'application/vnd.google-apps.folder', 1, 1, 0, 1, 1)`,
-		`CREATE UNIQUE INDEX idx_nodes_parent_local_name_active
-			ON nodes(parent_id, local_name)
-			WHERE trashed = 0 AND parent_id IS NOT NULL`,
-		`CREATE INDEX idx_nodes_last_accessed ON nodes(last_accessed)`,
-		`CREATE INDEX idx_nodes_parent_id ON nodes(parent_id)`,
-		`CREATE INDEX idx_nodes_direct_pin ON nodes(direct_pin) WHERE direct_pin = 1`,
-		`CREATE TABLE chunks (
-			node_id INTEGER NOT NULL REFERENCES nodes(node_id) ON DELETE CASCADE,
-			chunk_index INTEGER NOT NULL,
-			byte_len INTEGER NOT NULL DEFAULT 0 CHECK (byte_len > 0 AND byte_len <= 4194304),
-			last_accessed INTEGER NOT NULL DEFAULT 0,
-			PRIMARY KEY (node_id, chunk_index)
-		)`,
-		`CREATE INDEX idx_chunks_last_accessed ON chunks(last_accessed)`,
-		`CREATE TABLE upload_queue (
-			op_id INTEGER PRIMARY KEY AUTOINCREMENT,
-			op_type TEXT NOT NULL CHECK (op_type IN ('create', 'update', 'rename', 'move', 'trash', 'utimens')),
-			node_id INTEGER REFERENCES nodes(node_id) ON DELETE SET NULL,
-			target_drive_id TEXT,
-			resumable_uri TEXT NOT NULL DEFAULT '',
-			op_generation INTEGER NOT NULL DEFAULT 0,
-			payload_json TEXT NOT NULL DEFAULT '{}',
-			created_at INTEGER NOT NULL,
-			retry_after INTEGER NOT NULL DEFAULT 0,
-			attempts INTEGER NOT NULL DEFAULT 0,
-			last_error TEXT NOT NULL DEFAULT ''
-		)`,
-		`CREATE INDEX idx_upload_queue_node_id ON upload_queue(node_id)`,
-		`CREATE TABLE sync_state (
-			id INTEGER PRIMARY KEY CHECK (id = 1),
-			root_drive_id TEXT NOT NULL DEFAULT '',
-			start_page_token TEXT NOT NULL DEFAULT '',
-			paused INTEGER NOT NULL DEFAULT 0,
-			auth_error INTEGER NOT NULL DEFAULT 0,
-			low_disk INTEGER NOT NULL DEFAULT 0,
-			state_gen INTEGER NOT NULL DEFAULT 1
-		)`,
-		`INSERT INTO sync_state (id) VALUES (1)`,
-		`PRAGMA user_version = 1`,
-	}
-	for _, stmt := range v1Schema {
-		if _, err := tx.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("exec v1 schema stmt: %w", err)
-		}
-	}
-	for _, stmt := range stmts {
-		if _, err := tx.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("exec v1 seed stmt: %w", err)
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit v1 seed tx: %w", err)
-	}
-	return nil
 }
 
 func scanSyncState(ctx context.Context, q queryRunner) (SyncState, error) {

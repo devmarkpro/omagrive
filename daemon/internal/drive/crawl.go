@@ -24,6 +24,7 @@ type CrawlResult struct {
 	TotalListed      int
 	Inserted         int
 	DiscardedOrphans int
+	CheckpointErr    error
 }
 
 // InitialCrawl captures the starting change token and root folder ID first,
@@ -151,7 +152,7 @@ func InitialCrawl(ctx context.Context, cl CrawlClient, st *store.Store) (CrawlRe
 
 	// Step 5: Atomically commit root binding, stale-clean reconciliation,
 	// topological upserts, and start_page_token in one SQLite transaction.
-	inserted, err := st.ApplyInitialCrawl(ctx, rootID, startToken, entries)
+	applyRes, err := st.ApplyInitialCrawl(ctx, rootID, startToken, entries)
 	if err != nil {
 		return CrawlResult{}, fmt.Errorf("initial crawl commit: %w", err)
 	}
@@ -160,8 +161,9 @@ func InitialCrawl(ctx context.Context, cl CrawlClient, st *store.Store) (CrawlRe
 		RootDriveID:      rootID,
 		StartPageToken:   startToken,
 		TotalListed:      len(byID),
-		Inserted:         inserted,
-		DiscardedOrphans: len(byID) - inserted,
+		Inserted:         applyRes.Applied,
+		DiscardedOrphans: len(byID) - applyRes.Applied,
+		CheckpointErr:    applyRes.CheckpointErr,
 	}, nil
 }
 

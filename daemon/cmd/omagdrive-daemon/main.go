@@ -235,6 +235,12 @@ func ensureSecureStateDir(stateDir string) (string, error) {
 	if !info.IsDir() {
 		return "", fmt.Errorf("state directory %q is not a directory", cleanDir)
 	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		uid := os.Geteuid()
+		if uid < 0 || int64(st.Uid) != int64(uid) {
+			return "", fmt.Errorf("state directory %q is owned by uid %d, expected %d", cleanDir, st.Uid, uid)
+		}
+	}
 	if perm := info.Mode().Perm(); perm != 0o700 {
 		// #nosec G302 -- cleanDir is a verified directory requiring owner rwx (0700) with zero group/other bits.
 		if err := os.Chmod(cleanDir, 0o700); err != nil {

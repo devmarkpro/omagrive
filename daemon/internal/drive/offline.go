@@ -75,18 +75,51 @@ func newDriveTransportWithDial(
 	}
 }
 
+// ContextTokenSource extends oauth2.TokenSource for token sources that honor
+// per-request context deadlines and cancellation during token refresh (INV-FUSE-03).
+type ContextTokenSource interface {
+	TokenWithContext(ctx context.Context) (*oauth2.Token, error)
+}
+
+type contextBearerTransport struct {
+	ts   oauth2.TokenSource
+	base http.RoundTripper
+}
+
+func (t *contextBearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	var (
+		tok *oauth2.Token
+		err error
+	)
+	if cts, ok := t.ts.(ContextTokenSource); ok {
+		tok, err = cts.TokenWithContext(req.Context())
+	} else {
+		tok, err = t.ts.Token()
+	}
+	if err != nil {
+		return nil, err
+	}
+	if tok == nil || strings.TrimSpace(tok.AccessToken) == "" {
+		return nil, fmt.Errorf("%w: token source returned empty access token", auth.ErrAuthRequired)
+	}
+	clone := req.Clone(req.Context())
+	tok.SetAuthHeader(clone)
+	return t.base.RoundTrip(clone)
+}
+
 // NewHTTPClient wraps ts and base (defaulting to NewDriveTransport) in an
 // *http.Client that refuses https->http redirect downgrades and, when ts is
-// non-nil, prevents forwarding Bearer tokens to untrusted external hosts.
+// non-nil, injects Bearer tokens via ContextTokenSource when supported while
+// preventing forwarding Bearer tokens to untrusted external hosts.
 func NewHTTPClient(ts oauth2.TokenSource, base http.RoundTripper) *http.Client {
 	if base == nil {
 		base = NewDriveTransport()
 	}
 	rt := base
 	if ts != nil {
-		rt = &oauth2.Transport{
-			Source: ts,
-			Base:   base,
+		rt = &contextBearerTransport{
+			ts:   ts,
+			base: base,
 		}
 	}
 	return &http.Client{
@@ -204,31 +237,51 @@ func (o *OfflineTracker) Allow() (bool, time.Duration) {
 
 // AcquireProbe checks backoff state and, when a probe is needed after expiry,
 // atomically reserves the single in-flight probe slot and returns the current
-// attempt generation alongside a release callback that safely frees that slot.
-func (o *OfflineTracker) AcquireProbe() (allowed bool, retryIn time.Duration, attemptGen uint64, release func()) {
+// attempt generation, probe token, and a release callback that safely frees that slot.
+func (o *OfflineTracker) AcquireProbe() (allowed bool, retryIn time.Duration, attemptGen uint64, probeToken uint64, release func()) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
 	if o.failures == 0 {
-		return true, 0, o.stateGen, func() {}
+		return true, 0, o.stateGen, 0, func() {}
 	}
 	now := o.now()
 	if now.Before(o.backoffUntil) {
-		return false, o.backoffUntil.Sub(now), o.stateGen, func() {}
+		return false, o.backoffUntil.Sub(now), o.stateGen, 0, func() {}
 	}
 	if o.probeInFlight {
-		return false, o.base, o.stateGen, func() {}
+		return false, o.base, o.stateGen, 0, func() {}
 	}
 	o.probeInFlight = true
 	o.probeGen++
 	gen := o.probeGen
 	attemptGen = o.stateGen
 	var once sync.Once
-	return true, 0, attemptGen, func() {
+	return true, 0, attemptGen, gen, func() {
 		once.Do(func() {
 			o.releaseProbeGen(gen)
 		})
 	}
+}
+
+// CheckAdmitted verifies immediately before dialing/sending that an attempt
+// admitted before rate-limit pacing is still allowed under current offline
+// backoff and single-probe rules.
+func (o *OfflineTracker) CheckAdmitted(probeToken uint64) (bool, time.Duration) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	if o.failures == 0 {
+		return true, 0
+	}
+	now := o.now()
+	if now.Before(o.backoffUntil) {
+		return false, o.backoffUntil.Sub(now)
+	}
+	if o.probeInFlight && (probeToken == 0 || probeToken != o.probeGen) {
+		return false, o.base
+	}
+	return true, 0
 }
 
 // RecordSuccess clears sticky offline backoff only if no newer network failure
@@ -260,6 +313,7 @@ func (o *OfflineTracker) Reset() {
 }
 
 // RecordNetworkFailure advances the sticky backoff window and returns its duration.
+// In-flight probe slot ownership remains intact until the probe caller invokes release or RecordSuccess.
 func (o *OfflineTracker) RecordNetworkFailure() time.Duration {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -267,8 +321,6 @@ func (o *OfflineTracker) RecordNetworkFailure() time.Duration {
 	o.failures++
 	delay := o.backoffForFailures(o.failures)
 	o.backoffUntil = o.now().Add(delay)
-	o.probeInFlight = false
-	o.probeGen++
 	o.stateGen++
 	return delay
 }

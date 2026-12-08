@@ -702,3 +702,83 @@ func TestINV_SEC_02_SecretRedaction(t *testing.T) {
 		}
 	}
 }
+
+func TestINV_SEC_01_AuthSnapshotAndRestore(t *testing.T) {
+	paths := testPaths(t)
+	mgr := NewManager(paths)
+
+	// 1. Fresh install snapshot records absence of all three files.
+	emptySnap, err := mgr.SnapshotAuthFiles()
+	if err != nil {
+		t.Fatalf("SnapshotAuthFiles empty: %v", err)
+	}
+	if emptySnap.HasConfig() {
+		t.Fatal("HasConfig unexpectedly true on empty snapshot")
+	}
+
+	if err := mgr.SaveCredentials(Credentials{ClientID: "cid", ClientSecret: "GOCSPX-snap-secret"}); err != nil {
+		t.Fatalf("SaveCredentials: %v", err)
+	}
+	if err := mgr.SaveToken(Token{AccessToken: "ya29.snap-tok", RefreshToken: "1//snap-ref"}); err != nil {
+		t.Fatalf("SaveToken: %v", err)
+	}
+	if err := mgr.SaveConfig(Config{CacheLimitBytes: DefaultCacheLimitBytes, PollIntervalSec: DefaultPollIntervalSec, LogLevel: DefaultLogLevel, AccountID: "acct-snap"}); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	if err := mgr.RestoreConfig(emptySnap); err != nil {
+		t.Fatalf("RestoreConfig empty: %v", err)
+	}
+	if err := mgr.RestoreAuthFiles(emptySnap, true, true); err != nil {
+		t.Fatalf("RestoreAuthFiles empty: %v", err)
+	}
+	if _, err := os.Lstat(paths.CredentialsFilePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("credentials.json still present after empty restore: err=%v", err)
+	}
+	if _, err := os.Lstat(paths.TokenFilePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("token.json still present after empty restore: err=%v", err)
+	}
+	if _, err := os.Lstat(paths.ConfigFilePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("config.json still present after empty restore: err=%v", err)
+	}
+
+	// 2. Corrupt regular token.json is snapshotted faithfully without parsing, and redacted in String().
+	if err := os.MkdirAll(paths.StateDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll StateDir: %v", err)
+	}
+	corruptBytes := []byte("{corrupt-regular-token-json")
+	if err := os.WriteFile(paths.TokenFilePath(), corruptBytes, 0o600); err != nil {
+		t.Fatalf("WriteFile corrupt token: %v", err)
+	}
+	priorCreds := Credentials{ClientID: "cid-1", ClientSecret: "GOCSPX-prior-snap-secret"}
+	if err := mgr.SaveCredentials(priorCreds); err != nil {
+		t.Fatalf("SaveCredentials prior: %v", err)
+	}
+
+	snap, err := mgr.SnapshotAuthFiles()
+	if err != nil {
+		t.Fatalf("SnapshotAuthFiles corrupt token: %v", err)
+	}
+	if strings.Contains(snap.String(), priorCreds.ClientSecret) {
+		t.Fatalf("AuthSnapshot.String leaked secret: %s", snap.String())
+	}
+
+	if err := mgr.SaveCredentials(Credentials{ClientID: "cid-2", ClientSecret: "GOCSPX-new-snap-secret"}); err != nil {
+		t.Fatalf("SaveCredentials new: %v", err)
+	}
+	if err := mgr.SaveToken(Token{AccessToken: "ya29.new-snap-tok", RefreshToken: "1//new-snap-ref"}); err != nil {
+		t.Fatalf("SaveToken new: %v", err)
+	}
+
+	if err := mgr.RestoreAuthFiles(snap, true, true); err != nil {
+		t.Fatalf("RestoreAuthFiles: %v", err)
+	}
+	gotCreds, err := mgr.LoadCredentials()
+	if err != nil || gotCreds != priorCreds {
+		t.Fatalf("restored credentials = (%+v, %v), want %+v", gotCreds, err, priorCreds)
+	}
+	gotRawTok, err := os.ReadFile(paths.TokenFilePath())
+	if err != nil || !bytes.Equal(gotRawTok, corruptBytes) {
+		t.Fatalf("restored token bytes = (%q, %v), want %q", string(gotRawTok), err, string(corruptBytes))
+	}
+}
