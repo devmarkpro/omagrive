@@ -192,13 +192,6 @@ const (
 
 	evictableCleanUnpinnedFileFilter = cleanUnpinnedFileFilter + `
 		AND NOT EXISTS(SELECT 1 FROM upload_queue q WHERE q.node_id = n.node_id AND q.op_type != 'trash')`
-	downloadablePinFileFilter = `n.trashed = 0
-		AND n.is_dir = 0
-		AND n.is_workspace_stub = 0
-		AND n.dirty = 0
-		AND n.can_download = 1
-		AND n.drive_id IS NOT NULL
-		AND n.drive_id != ''`
 
 	findNearestPinnedAncestorSQL = `WITH RECURSIVE ancestors(node_id, parent_id, direct_pin, depth, path) AS (
 			SELECT
@@ -263,32 +256,16 @@ const (
 		LEFT JOIN nodes anc ON anc.node_id = (SELECT node_id FROM nearest) AND target.trashed = 0
 		WHERE target.node_id = ?`
 
-	estimateRemainingPinBytesSQL = `WITH RECURSIVE ` + subtreeCTEBody + `,
-		cached AS (
-			SELECT c.node_id, SUM(c.byte_len) AS bytes
-			FROM chunks c
-			WHERE c.node_id IN (SELECT node_id FROM subtree)
-			GROUP BY c.node_id
-		)
-		SELECT
-			target.trashed,
-			COALESCE((
-				SELECT SUM(MAX(0, n.size - COALESCE(cached.bytes, 0)))
-				FROM nodes n
-				LEFT JOIN cached ON cached.node_id = n.node_id
-				WHERE n.node_id IN (SELECT node_id FROM subtree)
-					AND ` + downloadablePinFileFilter + `
-			), 0)
-		FROM nodes target
-		WHERE target.node_id = ?`
-
-	estimatePendingPinBytesWithTargetSQL = `WITH RECURSIVE ` + pinnedSubtreeBody + `,
-		` + subtreeCTEBody + `,
-		combined(node_id) AS (
-			SELECT node_id FROM pinned_subtree
-			UNION
-			SELECT node_id FROM subtree
+	estimatePendingPinBytesWithTargetSQL = `WITH RECURSIVE
+		pinned_subtree(node_id) AS (
+			SELECT node_id FROM nodes WHERE direct_pin = 1 AND trashed = 0
+			UNION SELECT c.node_id FROM pinned_subtree p JOIN nodes c ON c.parent_id = p.node_id WHERE c.trashed = 0
 		),
+		subtree(node_id) AS (
+			SELECT node_id FROM nodes WHERE node_id = ? AND trashed = 0
+			UNION SELECT c.node_id FROM subtree s JOIN nodes c ON c.parent_id = s.node_id WHERE c.trashed = 0
+		),
+		combined(node_id) AS (SELECT node_id FROM pinned_subtree UNION SELECT node_id FROM subtree),
 		cached AS (
 			SELECT c.node_id, SUM(c.byte_len) AS bytes
 			FROM chunks c
@@ -296,13 +273,13 @@ const (
 			GROUP BY c.node_id
 		),
 		pending AS (
-			SELECT
-				n.node_id,
-				MAX(0, n.size - COALESCE(cached.bytes, 0)) AS remaining
+			SELECT n.node_id, MAX(0, n.size - COALESCE(cached.bytes, 0)) AS remaining
 			FROM nodes n
 			LEFT JOIN cached ON cached.node_id = n.node_id
 			WHERE n.node_id IN (SELECT node_id FROM combined)
-				AND ` + downloadablePinFileFilter + `
+				AND n.trashed = 0 AND n.is_dir = 0 AND n.is_workspace_stub = 0
+				AND n.dirty = 0 AND n.can_download = 1
+				AND n.drive_id IS NOT NULL AND n.drive_id != ''
 		)
 		SELECT
 			target.trashed,
@@ -311,8 +288,15 @@ const (
 		FROM nodes target
 		WHERE target.node_id = ?`
 
-	prepareFolderUnpinSQL = `WITH RECURSIVE ` + subtreeCTEBody + `,
-		` + pinnedSubtreeBody + `
+	prepareFolderUnpinSQL = `WITH RECURSIVE
+		subtree(node_id) AS (
+			SELECT node_id FROM nodes WHERE node_id = ? AND trashed = 0
+			UNION SELECT c.node_id FROM subtree s JOIN nodes c ON c.parent_id = s.node_id WHERE c.trashed = 0
+		),
+		pinned_subtree(node_id) AS (
+			SELECT node_id FROM nodes WHERE direct_pin = 1 AND trashed = 0
+			UNION SELECT c.node_id FROM pinned_subtree p JOIN nodes c ON c.parent_id = p.node_id WHERE c.trashed = 0
+		)
 		SELECT
 			n.node_id,
 			CASE WHEN n.dirty != 0 OR EXISTS(
@@ -327,8 +311,15 @@ const (
 			AND n.is_workspace_stub = 0
 		ORDER BY n.node_id ASC`
 
-	inspectSubtreePinStateSQL = `WITH RECURSIVE ` + subtreeCTEBody + `,
-		` + pinnedSubtreeBody + `
+	inspectSubtreePinStateSQL = `WITH RECURSIVE
+		pinned_subtree(node_id) AS (
+			SELECT node_id FROM nodes WHERE direct_pin = 1 AND trashed = 0
+			UNION SELECT c.node_id FROM pinned_subtree p JOIN nodes c ON c.parent_id = p.node_id WHERE c.trashed = 0
+		),
+		subtree(node_id) AS (
+			SELECT node_id FROM nodes WHERE node_id = ? AND trashed = 0
+			UNION SELECT c.node_id FROM subtree s JOIN nodes c ON c.parent_id = s.node_id WHERE c.trashed = 0
+		)
 		SELECT
 			target.trashed,
 			COALESCE(agg.non_stub_files, 0),
@@ -465,19 +456,11 @@ func findNearestPinnedAncestorWith(ctx context.Context, q queryRunner, nodeID in
 // sums max(0, size - cached_bytes) across active, downloadable, Drive-backed,
 // non-directory, non-stub, non-dirty files (matching Hydrator.scanPinnedFiles).
 func (s *Store) EstimateRemainingPinBytes(ctx context.Context, rootNodeID int64) (int64, error) {
-	if err := validateNodeReadTarget(ctx, "estimate remaining pin bytes", rootNodeID); err != nil {
+	targetRemaining, _, err := s.EstimatePendingPinBytesWithTarget(ctx, rootNodeID)
+	if err != nil {
 		return 0, err
 	}
-
-	var (
-		trashed   int
-		remaining int64
-	)
-	err := s.reader.QueryRowContext(ctx, estimateRemainingPinBytesSQL, rootNodeID, rootNodeID).Scan(&trashed, &remaining)
-	if err := checkTargetNotTrashedErr("estimate pin bytes", rootNodeID, trashed, err); err != nil {
-		return 0, err
-	}
-	return remaining, nil
+	return targetRemaining, nil
 }
 
 // EstimatePendingPinBytesWithTarget computes remaining uncached downloadable
