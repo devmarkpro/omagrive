@@ -702,3 +702,197 @@ func TestINV_SEC_02_SecretRedaction(t *testing.T) {
 		}
 	}
 }
+
+func TestINV_SEC_01_AuthSnapshotAndRestore(t *testing.T) {
+	paths := testPaths(t)
+	mgr := NewManager(paths)
+
+	// 1. Fresh install snapshot records absence of all three files.
+	emptySnap, err := mgr.SnapshotAuthFiles()
+	if err != nil {
+		t.Fatalf("SnapshotAuthFiles empty: %v", err)
+	}
+	if emptySnap.HasConfig() {
+		t.Fatal("HasConfig unexpectedly true on empty snapshot")
+	}
+
+	if err := mgr.SaveCredentials(Credentials{ClientID: "cid", ClientSecret: "GOCSPX-snap-secret"}); err != nil {
+		t.Fatalf("SaveCredentials: %v", err)
+	}
+	if err := mgr.SaveToken(Token{AccessToken: "ya29.snap-tok", RefreshToken: "1//snap-ref"}); err != nil {
+		t.Fatalf("SaveToken: %v", err)
+	}
+	if err := mgr.SaveConfig(Config{CacheLimitBytes: DefaultCacheLimitBytes, PollIntervalSec: DefaultPollIntervalSec, LogLevel: DefaultLogLevel, AccountID: "acct-snap"}); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	if err := mgr.RestoreConfig(emptySnap); err != nil {
+		t.Fatalf("RestoreConfig empty: %v", err)
+	}
+	if err := mgr.RestoreAuthFiles(emptySnap, true, true); err != nil {
+		t.Fatalf("RestoreAuthFiles empty: %v", err)
+	}
+	if _, err := os.Lstat(paths.CredentialsFilePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("credentials.json still present after empty restore: err=%v", err)
+	}
+	if _, err := os.Lstat(paths.TokenFilePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("token.json still present after empty restore: err=%v", err)
+	}
+	if _, err := os.Lstat(paths.ConfigFilePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("config.json still present after empty restore: err=%v", err)
+	}
+
+	// 2. Corrupt regular token.json is snapshotted faithfully without parsing, and redacted in String().
+	if err := os.MkdirAll(paths.StateDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll StateDir: %v", err)
+	}
+	corruptBytes := []byte("{corrupt-regular-token-json")
+	if err := os.WriteFile(paths.TokenFilePath(), corruptBytes, 0o600); err != nil {
+		t.Fatalf("WriteFile corrupt token: %v", err)
+	}
+	priorCreds := Credentials{ClientID: "cid-1", ClientSecret: "GOCSPX-prior-snap-secret"}
+	if err := mgr.SaveCredentials(priorCreds); err != nil {
+		t.Fatalf("SaveCredentials prior: %v", err)
+	}
+
+	snap, err := mgr.SnapshotAuthFiles()
+	if err != nil {
+		t.Fatalf("SnapshotAuthFiles corrupt token: %v", err)
+	}
+	if strings.Contains(snap.String(), priorCreds.ClientSecret) {
+		t.Fatalf("AuthSnapshot.String leaked secret: %s", snap.String())
+	}
+
+	if err := mgr.SaveCredentials(Credentials{ClientID: "cid-2", ClientSecret: "GOCSPX-new-snap-secret"}); err != nil {
+		t.Fatalf("SaveCredentials new: %v", err)
+	}
+	if err := mgr.SaveToken(Token{AccessToken: "ya29.new-snap-tok", RefreshToken: "1//new-snap-ref"}); err != nil {
+		t.Fatalf("SaveToken new: %v", err)
+	}
+
+	if err := mgr.RestoreAuthFiles(snap, true, true); err != nil {
+		t.Fatalf("RestoreAuthFiles: %v", err)
+	}
+	gotCreds, err := mgr.LoadCredentials()
+	if err != nil || gotCreds != priorCreds {
+		t.Fatalf("restored credentials = (%+v, %v), want %+v", gotCreds, err, priorCreds)
+	}
+	gotRawTok, err := os.ReadFile(paths.TokenFilePath())
+	if err != nil || !bytes.Equal(gotRawTok, corruptBytes) {
+		t.Fatalf("restored token bytes = (%q, %v), want %q", string(gotRawTok), err, string(corruptBytes))
+	}
+
+	// 3. Symlinked config.json (inside regular or symlinked ConfigDir) preserves its symlink target across SaveConfig -> RestoreConfig.
+	for _, symConfigDir := range []bool{false, true} {
+		subName := "regular_config_dir"
+		if symConfigDir {
+			subName = "symlinked_config_dir"
+		}
+		t.Run(subName, func(t *testing.T) {
+			root := t.TempDir()
+			p := Paths{
+				ConfigDir:  filepath.Join(root, "config"),
+				StateDir:   filepath.Join(root, "state"),
+				DataDir:    filepath.Join(root, "data"),
+				RuntimeDir: filepath.Join(root, "runtime"),
+				MountDir:   filepath.Join(root, "mount"),
+			}
+			if symConfigDir {
+				realCfgDir := filepath.Join(root, "real-config")
+				if mkErr := os.MkdirAll(realCfgDir, 0o755); mkErr != nil {
+					t.Fatalf("MkdirAll realCfgDir: %v", mkErr)
+				}
+				if slErr := os.Symlink(realCfgDir, p.ConfigDir); slErr != nil {
+					t.Fatalf("Symlink ConfigDir: %v", slErr)
+				}
+			} else if mkErr := os.MkdirAll(p.ConfigDir, 0o700); mkErr != nil {
+				t.Fatalf("MkdirAll ConfigDir: %v", mkErr)
+			}
+
+			dotfilesDir := filepath.Join(root, "dotfiles")
+			if mkErr := os.MkdirAll(dotfilesDir, 0o700); mkErr != nil {
+				t.Fatalf("MkdirAll dotfiles: %v", mkErr)
+			}
+			targetFile := filepath.Join(dotfilesDir, "omagdrive-config.json")
+			if wrErr := os.WriteFile(targetFile, []byte("{\n  \"account_id\": \"acct-symlink\",\n  \"account_email\": \"sym@example.com\"\n}\n"), 0o600); wrErr != nil {
+				t.Fatalf("WriteFile symlink target: %v", wrErr)
+			}
+			if slErr := os.Symlink(targetFile, p.ConfigFilePath()); slErr != nil {
+				t.Fatalf("Symlink config.json: %v", slErr)
+			}
+
+			m := NewManager(p)
+			symSnap, sErr := m.SnapshotAuthFiles()
+			if sErr != nil {
+				t.Fatalf("SnapshotAuthFiles symlink config: %v", sErr)
+			}
+			if !symSnap.HasConfig() {
+				t.Fatal("HasConfig unexpectedly false on symlinked config.json")
+			}
+			if symSnap.configData != nil {
+				t.Fatalf("expected symlink SnapshotAuthFiles to skip reading regular configData, got %d bytes", len(symSnap.configData))
+			}
+
+			// Simulate SaveConfig replacing config.json during sign-in (with an after-rename hook test too).
+			hookErr := errors.New("injected syncDir error")
+			m.SetBeforeSyncDirAfterRenameHookForTest(func(target string) error {
+				if target == configFileName {
+					return hookErr
+				}
+				return nil
+			})
+			saveErr := m.SaveConfig(Config{CacheLimitBytes: DefaultCacheLimitBytes, PollIntervalSec: DefaultPollIntervalSec, LogLevel: DefaultLogLevel, AccountID: "acct-new"})
+			m.SetBeforeSyncDirAfterRenameHookForTest(nil)
+			if !errors.Is(saveErr, hookErr) {
+				t.Fatalf("SaveConfig hook err = %v, want %v", saveErr, hookErr)
+			}
+
+			// Verify SaveConfig replaced config.json with a regular file before rollback.
+			midInfo, lErr := os.Lstat(p.ConfigFilePath())
+			if lErr != nil {
+				t.Fatalf("Lstat config.json after SaveConfig: %v", lErr)
+			}
+			if midInfo.Mode()&os.ModeSymlink != 0 {
+				t.Fatal("expected SaveConfig atomicWriteFile to overwrite config.json symlink with regular file before RestoreConfig")
+			}
+
+			if rErr := m.RestoreConfig(symSnap); rErr != nil {
+				t.Fatalf("RestoreConfig symlink: %v", rErr)
+			}
+			restoredInfo, lErr := os.Lstat(p.ConfigFilePath())
+			if lErr != nil {
+				t.Fatalf("Lstat config.json after RestoreConfig: %v", lErr)
+			}
+			if restoredInfo.Mode()&os.ModeSymlink == 0 {
+				t.Fatal("expected RestoreConfig to restore config.json as a symlink")
+			}
+			gotTarget, rlErr := os.Readlink(p.ConfigFilePath())
+			if rlErr != nil || gotTarget != targetFile {
+				t.Fatalf("Readlink config.json = (%q, %v), want %q", gotTarget, rlErr, targetFile)
+			}
+			gotCfg, lcErr := m.LoadConfig()
+			if lcErr != nil || gotCfg.AccountID != "acct-symlink" || gotCfg.AccountEmail != "sym@example.com" {
+				t.Fatalf("LoadConfig after symlink restore = (%+v, %v)", gotCfg, lcErr)
+			}
+		})
+	}
+
+	// 4. Symlink config.json pointing to a non-regular target (e.g. directory) succeeds without calling readRegularFile.
+	nonRegPaths := testPaths(t)
+	if err := os.MkdirAll(nonRegPaths.ConfigDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll non-reg ConfigDir: %v", err)
+	}
+	nonRegTarget := t.TempDir()
+	if err := os.Symlink(nonRegTarget, nonRegPaths.ConfigFilePath()); err != nil {
+		t.Fatalf("Symlink non-reg config.json: %v", err)
+	}
+	nonRegMgr := NewManager(nonRegPaths)
+	nonRegSnap, err := nonRegMgr.SnapshotAuthFiles()
+	if err != nil {
+		t.Fatalf("SnapshotAuthFiles symlink to dir: %v", err)
+	}
+	if !nonRegSnap.HasConfig() || !nonRegSnap.configIsSymlink || nonRegSnap.configSymlinkTarget != nonRegTarget || nonRegSnap.configData != nil {
+		t.Fatalf("unexpected non-reg symlink snapshot: has=%v isSym=%v target=%q dataLen=%d",
+			nonRegSnap.HasConfig(), nonRegSnap.configIsSymlink, nonRegSnap.configSymlinkTarget, len(nonRegSnap.configData))
+	}
+}

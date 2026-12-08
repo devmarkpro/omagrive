@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -17,7 +18,7 @@ import (
 
 const (
 	// SchemaVersion is the PRAGMA user_version managed by Store migrations.
-	SchemaVersion = 1
+	SchemaVersion = 2
 	// RootNodeID is the reserved FUSE inode / SQLite node_id for My Drive root.
 	RootNodeID int64 = 1
 )
@@ -46,6 +47,7 @@ type Node struct {
 	IsDir            bool
 	IsWorkspaceStub  bool
 	WebViewLink      string
+	ShortcutTargetID string
 	DirectPin        bool
 	Dirty            bool
 	Generation       int64
@@ -307,77 +309,89 @@ func migrate(ctx context.Context, writer *sql.DB) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	stmts := []string{
-		`CREATE TABLE nodes (
-			node_id INTEGER PRIMARY KEY AUTOINCREMENT,
-			parent_id INTEGER REFERENCES nodes(node_id),
-			drive_id TEXT UNIQUE,
-			drive_name TEXT NOT NULL,
-			local_name TEXT NOT NULL,
-			mime_type TEXT NOT NULL DEFAULT '',
-			size INTEGER NOT NULL DEFAULT 0,
-			mtime INTEGER NOT NULL DEFAULT 0,
-			can_edit INTEGER NOT NULL DEFAULT 1,
-			can_download INTEGER NOT NULL DEFAULT 1,
-			can_trash INTEGER NOT NULL DEFAULT 1,
-			base_revision_id TEXT NOT NULL DEFAULT '',
-			base_md5 TEXT NOT NULL DEFAULT '',
-			remote_revision_id TEXT NOT NULL DEFAULT '',
-			remote_md5 TEXT NOT NULL DEFAULT '',
-			remote_changed INTEGER NOT NULL DEFAULT 0,
-			is_dir INTEGER NOT NULL DEFAULT 0,
-			is_workspace_stub INTEGER NOT NULL DEFAULT 0,
-			web_view_link TEXT NOT NULL DEFAULT '',
-			direct_pin INTEGER NOT NULL DEFAULT 0,
-			dirty INTEGER NOT NULL DEFAULT 0,
-			generation INTEGER NOT NULL DEFAULT 1,
-			trashed INTEGER NOT NULL DEFAULT 0,
-			last_accessed INTEGER NOT NULL DEFAULT 0,
-			CHECK ((node_id = 1 AND parent_id IS NULL) OR (node_id > 1 AND parent_id IS NOT NULL))
-		)`,
-		`INSERT INTO nodes (
-			node_id, parent_id, drive_id, drive_name, local_name, mime_type,
-			can_edit, can_download, can_trash, is_dir, generation
-		) VALUES (1, NULL, NULL, '', '', 'application/vnd.google-apps.folder', 1, 1, 0, 1, 1)`,
-		`CREATE UNIQUE INDEX idx_nodes_parent_local_name_active
-			ON nodes(parent_id, local_name)
-			WHERE trashed = 0 AND parent_id IS NOT NULL`,
-		`CREATE INDEX idx_nodes_last_accessed ON nodes(last_accessed)`,
-		`CREATE INDEX idx_nodes_parent_id ON nodes(parent_id)`,
-		`CREATE INDEX idx_nodes_direct_pin ON nodes(direct_pin) WHERE direct_pin = 1`,
-		`CREATE TABLE chunks (
-			node_id INTEGER NOT NULL REFERENCES nodes(node_id) ON DELETE CASCADE,
-			chunk_index INTEGER NOT NULL,
-			byte_len INTEGER NOT NULL DEFAULT 0 CHECK (byte_len > 0 AND byte_len <= 4194304),
-			last_accessed INTEGER NOT NULL DEFAULT 0,
-			PRIMARY KEY (node_id, chunk_index)
-		)`,
-		`CREATE INDEX idx_chunks_last_accessed ON chunks(last_accessed)`,
-		`CREATE TABLE upload_queue (
-			op_id INTEGER PRIMARY KEY AUTOINCREMENT,
-			op_type TEXT NOT NULL CHECK (op_type IN ('create', 'update', 'rename', 'move', 'trash', 'utimens')),
-			node_id INTEGER REFERENCES nodes(node_id) ON DELETE SET NULL,
-			target_drive_id TEXT,
-			resumable_uri TEXT NOT NULL DEFAULT '',
-			op_generation INTEGER NOT NULL DEFAULT 0,
-			payload_json TEXT NOT NULL DEFAULT '{}',
-			created_at INTEGER NOT NULL,
-			retry_after INTEGER NOT NULL DEFAULT 0,
-			attempts INTEGER NOT NULL DEFAULT 0,
-			last_error TEXT NOT NULL DEFAULT ''
-		)`,
-		`CREATE INDEX idx_upload_queue_node_id ON upload_queue(node_id)`,
-		`CREATE TABLE sync_state (
-			id INTEGER PRIMARY KEY CHECK (id = 1),
-			root_drive_id TEXT NOT NULL DEFAULT '',
-			start_page_token TEXT NOT NULL DEFAULT '',
-			paused INTEGER NOT NULL DEFAULT 0,
-			auth_error INTEGER NOT NULL DEFAULT 0,
-			low_disk INTEGER NOT NULL DEFAULT 0,
-			state_gen INTEGER NOT NULL DEFAULT 1
-		)`,
-		`INSERT INTO sync_state (id) VALUES (1)`,
-		fmt.Sprintf(`PRAGMA user_version = %d`, SchemaVersion),
+	var stmts []string
+	switch userVersion {
+	case 0:
+		stmts = []string{
+			`CREATE TABLE nodes (
+				node_id INTEGER PRIMARY KEY AUTOINCREMENT,
+				parent_id INTEGER REFERENCES nodes(node_id),
+				drive_id TEXT UNIQUE,
+				drive_name TEXT NOT NULL,
+				local_name TEXT NOT NULL,
+				mime_type TEXT NOT NULL DEFAULT '',
+				size INTEGER NOT NULL DEFAULT 0,
+				mtime INTEGER NOT NULL DEFAULT 0,
+				can_edit INTEGER NOT NULL DEFAULT 1,
+				can_download INTEGER NOT NULL DEFAULT 1,
+				can_trash INTEGER NOT NULL DEFAULT 1,
+				base_revision_id TEXT NOT NULL DEFAULT '',
+				base_md5 TEXT NOT NULL DEFAULT '',
+				remote_revision_id TEXT NOT NULL DEFAULT '',
+				remote_md5 TEXT NOT NULL DEFAULT '',
+				remote_changed INTEGER NOT NULL DEFAULT 0,
+				is_dir INTEGER NOT NULL DEFAULT 0,
+				is_workspace_stub INTEGER NOT NULL DEFAULT 0,
+				web_view_link TEXT NOT NULL DEFAULT '',
+				shortcut_target_id TEXT NOT NULL DEFAULT '',
+				direct_pin INTEGER NOT NULL DEFAULT 0,
+				dirty INTEGER NOT NULL DEFAULT 0,
+				generation INTEGER NOT NULL DEFAULT 1,
+				trashed INTEGER NOT NULL DEFAULT 0,
+				last_accessed INTEGER NOT NULL DEFAULT 0,
+				CHECK ((node_id = 1 AND parent_id IS NULL) OR (node_id > 1 AND parent_id IS NOT NULL))
+			)`,
+			`INSERT INTO nodes (
+				node_id, parent_id, drive_id, drive_name, local_name, mime_type,
+				can_edit, can_download, can_trash, is_dir, generation
+			) VALUES (1, NULL, NULL, '', '', 'application/vnd.google-apps.folder', 1, 1, 0, 1, 1)`,
+			`CREATE UNIQUE INDEX idx_nodes_parent_local_name_active
+				ON nodes(parent_id, local_name)
+				WHERE trashed = 0 AND parent_id IS NOT NULL`,
+			`CREATE INDEX idx_nodes_last_accessed ON nodes(last_accessed)`,
+			`CREATE INDEX idx_nodes_parent_id ON nodes(parent_id)`,
+			`CREATE INDEX idx_nodes_direct_pin ON nodes(direct_pin) WHERE direct_pin = 1`,
+			`CREATE TABLE chunks (
+				node_id INTEGER NOT NULL REFERENCES nodes(node_id) ON DELETE CASCADE,
+				chunk_index INTEGER NOT NULL,
+				byte_len INTEGER NOT NULL DEFAULT 0 CHECK (byte_len > 0 AND byte_len <= 4194304),
+				last_accessed INTEGER NOT NULL DEFAULT 0,
+				PRIMARY KEY (node_id, chunk_index)
+			)`,
+			`CREATE INDEX idx_chunks_last_accessed ON chunks(last_accessed)`,
+			`CREATE TABLE upload_queue (
+				op_id INTEGER PRIMARY KEY AUTOINCREMENT,
+				op_type TEXT NOT NULL CHECK (op_type IN ('create', 'update', 'rename', 'move', 'trash', 'utimens')),
+				node_id INTEGER REFERENCES nodes(node_id) ON DELETE SET NULL,
+				target_drive_id TEXT,
+				resumable_uri TEXT NOT NULL DEFAULT '',
+				op_generation INTEGER NOT NULL DEFAULT 0,
+				payload_json TEXT NOT NULL DEFAULT '{}',
+				created_at INTEGER NOT NULL,
+				retry_after INTEGER NOT NULL DEFAULT 0,
+				attempts INTEGER NOT NULL DEFAULT 0,
+				last_error TEXT NOT NULL DEFAULT ''
+			)`,
+			`CREATE INDEX idx_upload_queue_node_id ON upload_queue(node_id)`,
+			`CREATE TABLE sync_state (
+				id INTEGER PRIMARY KEY CHECK (id = 1),
+				root_drive_id TEXT NOT NULL DEFAULT '',
+				start_page_token TEXT NOT NULL DEFAULT '',
+				paused INTEGER NOT NULL DEFAULT 0,
+				auth_error INTEGER NOT NULL DEFAULT 0,
+				low_disk INTEGER NOT NULL DEFAULT 0,
+				state_gen INTEGER NOT NULL DEFAULT 1
+			)`,
+			`INSERT INTO sync_state (id) VALUES (1)`,
+			fmt.Sprintf(`PRAGMA user_version = %d`, SchemaVersion),
+		}
+	case 1:
+		stmts = []string{
+			`ALTER TABLE nodes ADD COLUMN shortcut_target_id TEXT NOT NULL DEFAULT ''`,
+			fmt.Sprintf(`PRAGMA user_version = %d`, SchemaVersion),
+		}
+	default:
+		return fmt.Errorf("unsupported database schema version %d", userVersion)
 	}
 
 	for _, stmt := range stmts {
@@ -515,7 +529,7 @@ const nodeSelectColumns = `
 	node_id, parent_id, drive_id, drive_name, local_name, mime_type,
 	size, mtime, can_edit, can_download, can_trash,
 	base_revision_id, base_md5, remote_revision_id, remote_md5, remote_changed,
-	is_dir, is_workspace_stub, web_view_link, direct_pin, dirty,
+	is_dir, is_workspace_stub, web_view_link, shortcut_target_id, direct_pin, dirty,
 	generation, trashed, last_accessed`
 
 type rowScanner interface {
@@ -541,7 +555,7 @@ func scanNode(row rowScanner) (Node, error) {
 		&n.NodeID, &parentID, &driveID, &n.DriveName, &n.LocalName, &n.MimeType,
 		&n.Size, &n.MTime, &canEdit, &canDownload, &canTrash,
 		&n.BaseRevisionID, &n.BaseMD5, &n.RemoteRevisionID, &n.RemoteMD5, &remoteChanged,
-		&isDir, &isStub, &n.WebViewLink, &directPin, &dirty,
+		&isDir, &isStub, &n.WebViewLink, &n.ShortcutTargetID, &directPin, &dirty,
 		&n.Generation, &trashed, &n.LastAccessed,
 	)
 	if err != nil {
@@ -676,27 +690,9 @@ func (s *Store) InsertLocalNode(ctx context.Context, n Node) (Node, error) {
 		return Node{}, err
 	}
 
-	res, err := tx.ExecContext(
-		ctx,
-		`INSERT INTO nodes (
-			parent_id, drive_id, drive_name, local_name, mime_type,
-			size, mtime, can_edit, can_download, can_trash,
-			base_revision_id, base_md5, remote_revision_id, remote_md5, remote_changed,
-			is_dir, is_workspace_stub, web_view_link, direct_pin, dirty,
-			generation, trashed, last_accessed
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		*n.ParentID, driveID, n.DriveName, n.LocalName, n.MimeType,
-		n.Size, n.MTime, boolToInt(n.CanEdit), boolToInt(n.CanDownload), boolToInt(n.CanTrash),
-		n.BaseRevisionID, n.BaseMD5, n.RemoteRevisionID, n.RemoteMD5, boolToInt(n.RemoteChanged),
-		boolToInt(n.IsDir), boolToInt(n.IsWorkspaceStub), n.WebViewLink, boolToInt(n.DirectPin), boolToInt(n.Dirty),
-		n.Generation, boolToInt(n.Trashed), n.LastAccessed,
-	)
+	id, err := insertNodeRowTx(ctx, tx, n, driveID, n.LocalName, n.Generation)
 	if err != nil {
 		return Node{}, fmt.Errorf("insert local node: %w", err)
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return Node{}, fmt.Errorf("last insert id: %w", err)
 	}
 	inserted, err := getNodeWith(ctx, tx, id)
 	if err != nil {
@@ -706,6 +702,35 @@ func (s *Store) InsertLocalNode(ctx context.Context, n Node) (Node, error) {
 		return Node{}, fmt.Errorf("commit local node: %w", err)
 	}
 	return inserted, nil
+}
+
+func insertNodeRowTx(ctx context.Context, tx *sql.Tx, n Node, driveID any, localName string, gen int64) (int64, error) {
+	if gen <= 0 {
+		gen = 1
+	}
+	res, err := tx.ExecContext(
+		ctx,
+		`INSERT INTO nodes (
+			parent_id, drive_id, drive_name, local_name, mime_type,
+			size, mtime, can_edit, can_download, can_trash,
+			base_revision_id, base_md5, remote_revision_id, remote_md5, remote_changed,
+			is_dir, is_workspace_stub, web_view_link, shortcut_target_id, direct_pin, dirty,
+			generation, trashed, last_accessed
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		*n.ParentID, driveID, n.DriveName, localName, n.MimeType,
+		n.Size, n.MTime, boolToInt(n.CanEdit), boolToInt(n.CanDownload), boolToInt(n.CanTrash),
+		n.BaseRevisionID, n.BaseMD5, n.RemoteRevisionID, n.RemoteMD5, boolToInt(n.RemoteChanged),
+		boolToInt(n.IsDir), boolToInt(n.IsWorkspaceStub), n.WebViewLink, n.ShortcutTargetID, boolToInt(n.DirectPin), boolToInt(n.Dirty),
+		gen, boolToInt(n.Trashed), n.LastAccessed,
+	)
+	if err != nil {
+		return 0, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, fmt.Errorf("last insert id: %w", err)
+	}
+	return id, nil
 }
 
 // UpsertNode inserts or updates a Drive-backed node using persistent duplicate
@@ -719,13 +744,6 @@ func (s *Store) UpsertNode(ctx context.Context, n Node) (Node, error) {
 		return Node{}, errors.New("UpsertNode requires parent_id >= 1")
 	}
 
-	desiredBase := n.LocalName
-	if desiredBase == "" {
-		desiredBase = EscapePOSIXName(n.DriveName, workspaceStubExtension(n))
-	} else if !IsValidPOSIXName(desiredBase) {
-		desiredBase = EscapePOSIXName(desiredBase, "")
-	}
-
 	if err := s.pinGate.acquireExclusive(ctx); err != nil {
 		return Node{}, err
 	}
@@ -737,53 +755,68 @@ func (s *Store) UpsertNode(ctx context.Context, n Node) (Node, error) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	out, chunksDeleted, _, err := upsertNodeWithMetaTx(ctx, tx, n)
+	if err != nil {
+		return Node{}, err
+	}
+	if commitErr := tx.Commit(); commitErr != nil {
+		return Node{}, fmt.Errorf("commit upsert: %w", commitErr)
+	}
+	if chunksDeleted > 0 {
+		if cpErr := checkpointWALFull(ctx, s.writer); cpErr != nil {
+			return Node{}, cpErr
+		}
+	}
+	return out, nil
+}
+
+func upsertNodeWithMetaTx(ctx context.Context, tx *sql.Tx, n Node) (out Node, chunksDeleted int64, nameAllocated bool, err error) {
+	if n.DriveID == nil || *n.DriveID == "" {
+		return Node{}, 0, false, errors.New("UpsertNode requires non-empty DriveID")
+	}
+	if n.ParentID == nil || *n.ParentID < RootNodeID {
+		return Node{}, 0, false, errors.New("UpsertNode requires parent_id >= 1")
+	}
+
+	desiredBase := n.LocalName
+	if desiredBase == "" {
+		desiredBase = EscapePOSIXName(n.DriveName, workspaceStubExtension(n))
+	} else if !IsValidPOSIXName(desiredBase) {
+		desiredBase = EscapePOSIXName(desiredBase, "")
+	}
+
 	existing, err := scanNode(tx.QueryRowContext(ctx, `SELECT `+nodeSelectColumns+` FROM nodes WHERE drive_id = ?`, *n.DriveID))
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return Node{}, fmt.Errorf("lookup drive_id %q: %w", *n.DriveID, err)
+		return Node{}, 0, false, fmt.Errorf("lookup drive_id %q: %w", *n.DriveID, err)
+	}
+	if err == nil && existing.NodeID == RootNodeID {
+		return Node{}, 0, false, fmt.Errorf("UpsertNode cannot modify root node_id %d (drive_id %q); bind root exclusively via SetRootDriveID", RootNodeID, *n.DriveID)
 	}
 
 	if errors.Is(err, sql.ErrNoRows) {
+		var syncRootDriveID string
+		if rootErr := tx.QueryRowContext(ctx, `SELECT root_drive_id FROM sync_state WHERE id = 1`).Scan(&syncRootDriveID); rootErr != nil && !errors.Is(rootErr, sql.ErrNoRows) {
+			return Node{}, 0, false, fmt.Errorf("check sync_state root_drive_id: %w", rootErr)
+		}
+		if syncRootDriveID != "" && syncRootDriveID == *n.DriveID {
+			return Node{}, 0, false, fmt.Errorf("UpsertNode cannot insert node for root drive_id %q; bind root exclusively via SetRootDriveID", *n.DriveID)
+		}
 		if pErr := ensureDirParentTx(ctx, tx, *n.ParentID); pErr != nil {
-			return Node{}, pErr
+			return Node{}, 0, false, pErr
 		}
 		localName, allocErr := AllocateUniqueLocalNameTx(ctx, tx, *n.ParentID, desiredBase, 0)
 		if allocErr != nil {
-			return Node{}, allocErr
+			return Node{}, 0, false, allocErr
 		}
-		gen := n.Generation
-		if gen <= 0 {
-			gen = 1
-		}
-		res, insErr := tx.ExecContext(
-			ctx,
-			`INSERT INTO nodes (
-				parent_id, drive_id, drive_name, local_name, mime_type,
-				size, mtime, can_edit, can_download, can_trash,
-				base_revision_id, base_md5, remote_revision_id, remote_md5, remote_changed,
-				is_dir, is_workspace_stub, web_view_link, direct_pin, dirty,
-				generation, trashed, last_accessed
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			*n.ParentID, *n.DriveID, n.DriveName, localName, n.MimeType,
-			n.Size, n.MTime, boolToInt(n.CanEdit), boolToInt(n.CanDownload), boolToInt(n.CanTrash),
-			n.BaseRevisionID, n.BaseMD5, n.RemoteRevisionID, n.RemoteMD5, boolToInt(n.RemoteChanged),
-			boolToInt(n.IsDir), boolToInt(n.IsWorkspaceStub), n.WebViewLink, boolToInt(n.DirectPin), boolToInt(n.Dirty),
-			gen, boolToInt(n.Trashed), n.LastAccessed,
-		)
+		id, insErr := insertNodeRowTx(ctx, tx, n, *n.DriveID, localName, n.Generation)
 		if insErr != nil {
-			return Node{}, fmt.Errorf("insert drive node %q: %w", *n.DriveID, insErr)
-		}
-		id, idErr := res.LastInsertId()
-		if idErr != nil {
-			return Node{}, fmt.Errorf("last insert id: %w", idErr)
+			return Node{}, 0, false, fmt.Errorf("insert drive node %q: %w", *n.DriveID, insErr)
 		}
 		out, getErr := getNodeWith(ctx, tx, id)
 		if getErr != nil {
-			return Node{}, getErr
+			return Node{}, 0, false, getErr
 		}
-		if commitErr := tx.Commit(); commitErr != nil {
-			return Node{}, fmt.Errorf("commit upsert insert: %w", commitErr)
-		}
-		return out, nil
+		return out, 0, !n.Trashed, nil
 	}
 
 	if existing.Dirty {
@@ -802,25 +835,22 @@ func (s *Store) UpsertNode(ctx context.Context, n Node) (Node, error) {
 			existing.NodeID,
 		)
 		if updErr != nil {
-			return Node{}, fmt.Errorf("update dirty drive node %q: %w", *n.DriveID, updErr)
+			return Node{}, 0, false, fmt.Errorf("update dirty drive node %q: %w", *n.DriveID, updErr)
 		}
 
 		out, getErr := getNodeWith(ctx, tx, existing.NodeID)
 		if getErr != nil {
-			return Node{}, getErr
+			return Node{}, 0, false, getErr
 		}
-		if commitErr := tx.Commit(); commitErr != nil {
-			return Node{}, fmt.Errorf("commit dirty upsert update: %w", commitErr)
-		}
-		return out, nil
+		return out, 0, false, nil
 	}
 
 	if pErr := ensureDirParentTx(ctx, tx, *n.ParentID); pErr != nil {
-		return Node{}, pErr
+		return Node{}, 0, false, pErr
 	}
 	if existing.IsDir {
 		if *n.ParentID == existing.NodeID {
-			return Node{}, fmt.Errorf("cannot move directory node_id %d under itself", existing.NodeID)
+			return Node{}, 0, false, fmt.Errorf("cannot move directory node_id %d under itself", existing.NodeID)
 		}
 		var cycle int
 		cycleErr := tx.QueryRowContext(
@@ -837,10 +867,10 @@ func (s *Store) UpsertNode(ctx context.Context, n Node) (Node, error) {
 			existing.NodeID,
 		).Scan(&cycle)
 		if cycleErr != nil {
-			return Node{}, fmt.Errorf("check directory cycle for node_id %d: %w", existing.NodeID, cycleErr)
+			return Node{}, 0, false, fmt.Errorf("check directory cycle for node_id %d: %w", existing.NodeID, cycleErr)
 		}
 		if cycle != 0 {
-			return Node{}, fmt.Errorf("cannot move directory node_id %d under descendant %d", existing.NodeID, *n.ParentID)
+			return Node{}, 0, false, fmt.Errorf("cannot move directory node_id %d under descendant %d", existing.NodeID, *n.ParentID)
 		}
 		if !n.IsDir {
 			var hasChildren int
@@ -850,10 +880,10 @@ func (s *Store) UpsertNode(ctx context.Context, n Node) (Node, error) {
 				existing.NodeID,
 			).Scan(&hasChildren)
 			if childErr != nil {
-				return Node{}, fmt.Errorf("check children for node_id %d: %w", existing.NodeID, childErr)
+				return Node{}, 0, false, fmt.Errorf("check children for node_id %d: %w", existing.NodeID, childErr)
 			}
 			if hasChildren != 0 {
-				return Node{}, fmt.Errorf("cannot convert directory node_id %d with children to non-directory", existing.NodeID)
+				return Node{}, 0, false, fmt.Errorf("cannot convert directory node_id %d with children to non-directory", existing.NodeID)
 			}
 		}
 	}
@@ -874,8 +904,9 @@ func (s *Store) UpsertNode(ctx context.Context, n Node) (Node, error) {
 		var allocErr error
 		localName, allocErr = AllocateUniqueLocalNameTx(ctx, tx, *n.ParentID, allocBase, existing.NodeID)
 		if allocErr != nil {
-			return Node{}, allocErr
+			return Node{}, 0, false, allocErr
 		}
+		nameAllocated = true
 	}
 
 	baseRev := existing.BaseRevisionID
@@ -892,11 +923,10 @@ func (s *Store) UpsertNode(ctx context.Context, n Node) (Node, error) {
 		(!n.IsDir && !n.IsWorkspaceStub && existing.Size != n.Size) ||
 		existing.IsDir != n.IsDir ||
 		existing.IsWorkspaceStub != n.IsWorkspaceStub
-	var chunksDeleted int64
 	if contentChanged {
 		delRes, delErr := tx.ExecContext(ctx, `DELETE FROM chunks WHERE node_id = ?`, existing.NodeID)
 		if delErr != nil {
-			return Node{}, fmt.Errorf("invalidate chunks for node_id %d: %w", existing.NodeID, delErr)
+			return Node{}, 0, false, fmt.Errorf("invalidate chunks for node_id %d: %w", existing.NodeID, delErr)
 		}
 		if rows, raErr := delRes.RowsAffected(); raErr == nil {
 			chunksDeleted = rows
@@ -912,31 +942,23 @@ func (s *Store) UpsertNode(ctx context.Context, n Node) (Node, error) {
 			size = ?, mtime = ?, can_edit = ?, can_download = ?, can_trash = ?,
 			base_revision_id = ?, base_md5 = ?, remote_revision_id = ?, remote_md5 = ?,
 			remote_changed = ?, is_dir = ?, is_workspace_stub = ?, web_view_link = ?,
-			trashed = ?
+			shortcut_target_id = ?, trashed = ?
 		WHERE node_id = ?`,
 		*n.ParentID, n.DriveName, localName, n.MimeType,
 		n.Size, n.MTime, boolToInt(n.CanEdit), boolToInt(n.CanDownload), boolToInt(n.CanTrash),
 		baseRev, baseMD5, n.RemoteRevisionID, n.RemoteMD5,
 		boolToInt(n.RemoteChanged), boolToInt(n.IsDir), boolToInt(n.IsWorkspaceStub), n.WebViewLink,
-		boolToInt(n.Trashed), existing.NodeID,
+		n.ShortcutTargetID, boolToInt(n.Trashed), existing.NodeID,
 	)
 	if updErr != nil {
-		return Node{}, fmt.Errorf("update drive node %q: %w", *n.DriveID, updErr)
+		return Node{}, 0, false, fmt.Errorf("update drive node %q: %w", *n.DriveID, updErr)
 	}
 
 	out, getErr := getNodeWith(ctx, tx, existing.NodeID)
 	if getErr != nil {
-		return Node{}, getErr
+		return Node{}, 0, false, getErr
 	}
-	if commitErr := tx.Commit(); commitErr != nil {
-		return Node{}, fmt.Errorf("commit upsert update: %w", commitErr)
-	}
-	if chunksDeleted > 0 {
-		if cpErr := checkpointWALFull(ctx, s.writer); cpErr != nil {
-			return Node{}, cpErr
-		}
-	}
-	return out, nil
+	return out, chunksDeleted, nameAllocated, nil
 }
 
 func ensureDirParentTx(ctx context.Context, tx *sql.Tx, parentID int64) error {
@@ -1005,6 +1027,392 @@ func (s *Store) UpdateSyncState(ctx context.Context, fn func(*SyncState) error) 
 		return SyncState{}, fmt.Errorf("commit sync_state: %w", err)
 	}
 	return st, nil
+}
+
+// CrawlEntry binds a staged Drive node to its topological parent Drive folder ID
+// for single-transaction application via ApplyInitialCrawl.
+type CrawlEntry struct {
+	ParentDriveID string
+	Node          Node
+}
+
+// SetRootDriveID binds the reserved My Drive root row (node_id = 1) and
+// sync_state.root_drive_id to rootDriveID inside a single writer transaction.
+// Re-binding with the same ID is idempotent; empty/whitespace IDs and attempts
+// to overwrite a different existing root Drive ID are rejected.
+func (s *Store) SetRootDriveID(ctx context.Context, rootDriveID string) error {
+	id := strings.TrimSpace(rootDriveID)
+	if id == "" {
+		return errors.New("SetRootDriveID requires non-empty rootDriveID")
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin SetRootDriveID tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	changed, err := bindRootDriveIDTx(ctx, tx, id)
+	if err != nil {
+		return err
+	}
+	if changed {
+		if _, err := tx.ExecContext(ctx, `UPDATE sync_state SET state_gen = state_gen + 1 WHERE id = 1`); err != nil {
+			return fmt.Errorf("bump sync_state generation: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit SetRootDriveID: %w", err)
+	}
+	return nil
+}
+
+// ApplyCrawlResult describes the outcome of ApplyInitialCrawl, distinguishing
+// transaction commit from best-effort post-commit WAL checkpointing.
+type ApplyCrawlResult struct {
+	Applied       int
+	Committed     bool
+	CheckpointErr error
+}
+
+// ApplyInitialCrawl atomically binds rootDriveID, prunes stale clean unpinned
+// nodes leaf-first (preserving dirty rows + ancestors and active effectively
+// pinned subtrees per INV-DATA-02, INV-DATA-03), upserts all staged entries in
+// topological order, and records startPageToken in a single SQLite transaction.
+func (s *Store) ApplyInitialCrawl(ctx context.Context, rootDriveID, startPageToken string, entries []CrawlEntry) (ApplyCrawlResult, error) {
+	rootID := strings.TrimSpace(rootDriveID)
+	if rootID == "" {
+		return ApplyCrawlResult{}, errors.New("ApplyInitialCrawl requires non-empty rootDriveID")
+	}
+	token := strings.TrimSpace(startPageToken)
+	if token == "" {
+		return ApplyCrawlResult{}, errors.New("ApplyInitialCrawl requires non-empty startPageToken")
+	}
+
+	keepDriveIDs := make(map[string]struct{}, len(entries))
+	for i, entry := range entries {
+		if entry.Node.DriveID == nil || strings.TrimSpace(*entry.Node.DriveID) == "" {
+			return ApplyCrawlResult{}, fmt.Errorf("ApplyInitialCrawl entry %d missing non-empty DriveID", i)
+		}
+		if *entry.Node.DriveID == rootID {
+			return ApplyCrawlResult{}, fmt.Errorf("ApplyInitialCrawl entry %d attempts to re-insert root drive_id %q", i, rootID)
+		}
+		keepDriveIDs[*entry.Node.DriveID] = struct{}{}
+	}
+
+	if err := s.pinGate.acquireExclusive(ctx); err != nil {
+		return ApplyCrawlResult{}, err
+	}
+	defer s.pinGate.releaseExclusive()
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return ApplyCrawlResult{}, fmt.Errorf("begin ApplyInitialCrawl tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := bindRootDriveIDTx(ctx, tx, rootID); err != nil {
+		return ApplyCrawlResult{}, err
+	}
+
+	var totalChunksDeleted int64
+	_, delPre, err := pruneStaleCleanNodesTx(ctx, tx, keepDriveIDs)
+	if err != nil {
+		return ApplyCrawlResult{}, err
+	}
+	totalChunksDeleted += delPre
+
+	type collidedCandidate struct {
+		nodeID         int64
+		parentID       int64
+		currentName    string
+		wantedBaseName string
+	}
+	var collided []collidedCandidate
+
+	driveToNodeID := map[string]int64{rootID: RootNodeID}
+	upsertedCount := 0
+	for _, entry := range entries {
+		parentNodeID, ok := driveToNodeID[entry.ParentDriveID]
+		if !ok {
+			return ApplyCrawlResult{}, fmt.Errorf("ApplyInitialCrawl parent drive_id %q missing in topological order", entry.ParentDriveID)
+		}
+		n := entry.Node
+		pid := parentNodeID
+		n.ParentID = &pid
+
+		upserted, delChunks, nameAllocated, upErr := upsertNodeWithMetaTx(ctx, tx, n)
+		if upErr != nil {
+			return ApplyCrawlResult{}, fmt.Errorf("ApplyInitialCrawl upsert %q: %w", *n.DriveID, upErr)
+		}
+		totalChunksDeleted += delChunks
+		upsertedCount++
+
+		if nameAllocated && entry.Node.LocalName == "" && upserted.ParentID != nil {
+			wantedBaseName := EscapePOSIXName(entry.Node.DriveName, workspaceStubExtension(entry.Node))
+			if upserted.LocalName != wantedBaseName {
+				collided = append(collided, collidedCandidate{
+					nodeID:         upserted.NodeID,
+					parentID:       *upserted.ParentID,
+					currentName:    upserted.LocalName,
+					wantedBaseName: wantedBaseName,
+				})
+			}
+		}
+
+		if upserted.IsDir && upserted.DriveID != nil {
+			driveToNodeID[*upserted.DriveID] = upserted.NodeID
+		}
+	}
+
+	postPruned, delPost, err := pruneStaleCleanNodesTx(ctx, tx, keepDriveIDs)
+	if err != nil {
+		return ApplyCrawlResult{}, err
+	}
+	totalChunksDeleted += delPost
+
+	if postPruned > 0 && len(collided) > 0 {
+		for _, cand := range collided {
+			candidate, allocErr := AllocateUniqueLocalNameTx(ctx, tx, cand.parentID, cand.wantedBaseName, cand.nodeID)
+			if allocErr != nil {
+				return ApplyCrawlResult{}, fmt.Errorf("ApplyInitialCrawl re-evaluate local_name for node_id %d: %w", cand.nodeID, allocErr)
+			}
+			if isBetterAllocatedName(candidate, cand.currentName, cand.wantedBaseName) {
+				if _, updErr := tx.ExecContext(ctx, `UPDATE nodes SET local_name = ? WHERE node_id = ?`, candidate, cand.nodeID); updErr != nil {
+					return ApplyCrawlResult{}, fmt.Errorf("ApplyInitialCrawl update reclaimed local_name for node_id %d: %w", cand.nodeID, updErr)
+				}
+			}
+		}
+	}
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE sync_state SET root_drive_id = ?, start_page_token = ?, state_gen = state_gen + 1 WHERE id = 1`,
+		rootID, token,
+	); err != nil {
+		return ApplyCrawlResult{}, fmt.Errorf("persist ApplyInitialCrawl sync_state: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return ApplyCrawlResult{}, fmt.Errorf("commit ApplyInitialCrawl: %w", err)
+	}
+
+	res := ApplyCrawlResult{
+		Applied:   upsertedCount,
+		Committed: true,
+	}
+	if totalChunksDeleted > 0 {
+		if cpErr := checkpointWALFull(ctx, s.writer); cpErr != nil {
+			res.CheckpointErr = cpErr
+		}
+	}
+	return res, nil
+}
+
+func isBetterAllocatedName(candidate, current, wantedBase string) bool {
+	if candidate == current {
+		return false
+	}
+	candRank, candOK := collisionRank(wantedBase, candidate)
+	if !candOK {
+		return false
+	}
+	curRank, curOK := collisionRank(wantedBase, current)
+	if !curOK {
+		return candRank == 1
+	}
+	return candRank < curRank
+}
+
+func bindRootDriveIDTx(ctx context.Context, tx *sql.Tx, id string) (bool, error) {
+	var existingDriveID sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT drive_id FROM nodes WHERE node_id = ?`, RootNodeID).Scan(&existingDriveID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, fmt.Errorf("%w: root node_id %d: %w", ErrNotFound, RootNodeID, sql.ErrNoRows)
+		}
+		return false, fmt.Errorf("read root drive_id: %w", err)
+	}
+	if existingDriveID.Valid && existingDriveID.String != "" && existingDriveID.String != id {
+		return false, fmt.Errorf("root node already bound to drive_id %q (cannot rebind to %q)", existingDriveID.String, id)
+	}
+
+	var existingSyncRoot string
+	if err := tx.QueryRowContext(ctx, `SELECT root_drive_id FROM sync_state WHERE id = 1`).Scan(&existingSyncRoot); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, fmt.Errorf("%w: sync_state missing: %w", ErrNotFound, sql.ErrNoRows)
+		}
+		return false, fmt.Errorf("read sync_state root_drive_id: %w", err)
+	}
+	if existingSyncRoot != "" && existingSyncRoot != id {
+		return false, fmt.Errorf("sync_state already bound to root_drive_id %q (cannot rebind to %q)", existingSyncRoot, id)
+	}
+	if existingDriveID.Valid && existingDriveID.String == id && existingSyncRoot == id {
+		return false, nil
+	}
+
+	if _, err := tx.ExecContext(ctx, `UPDATE nodes SET drive_id = ? WHERE node_id = ?`, id, RootNodeID); err != nil {
+		return false, fmt.Errorf("update root node drive_id: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE sync_state SET root_drive_id = ? WHERE id = 1`, id); err != nil {
+		return false, fmt.Errorf("update sync_state root_drive_id: %w", err)
+	}
+	return true, nil
+}
+
+func pruneStaleCleanNodesTx(ctx context.Context, tx *sql.Tx, keepDriveIDs map[string]struct{}) (nodesDeleted int, chunksDeleted int64, err error) {
+	type pruneNode struct {
+		nodeID    int64
+		parentID  int64
+		driveID   sql.NullString
+		dirty     bool
+		directPin bool
+		trashed   bool
+	}
+
+	rows, err := tx.QueryContext(ctx, `SELECT node_id, COALESCE(parent_id, 0), drive_id, dirty, direct_pin, trashed FROM nodes`)
+	if err != nil {
+		return 0, 0, fmt.Errorf("list nodes for crawl reconciliation: %w", err)
+	}
+	var all []pruneNode
+	byID := make(map[int64]pruneNode)
+	childrenByParent := make(map[int64][]int64)
+	for rows.Next() {
+		var (
+			rec        pruneNode
+			dirtyInt   int
+			pinnedInt  int
+			trashedInt int
+		)
+		if scanErr := rows.Scan(&rec.nodeID, &rec.parentID, &rec.driveID, &dirtyInt, &pinnedInt, &trashedInt); scanErr != nil {
+			_ = rows.Close()
+			return 0, 0, fmt.Errorf("scan node for crawl reconciliation: %w", scanErr)
+		}
+		rec.dirty = dirtyInt != 0
+		rec.directPin = pinnedInt != 0
+		rec.trashed = trashedInt != 0
+		all = append(all, rec)
+		byID[rec.nodeID] = rec
+		if rec.parentID != 0 {
+			childrenByParent[rec.parentID] = append(childrenByParent[rec.parentID], rec.nodeID)
+		}
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		_ = rows.Close()
+		return 0, 0, fmt.Errorf("iterate nodes for crawl reconciliation: %w", rowsErr)
+	}
+	if closeErr := rows.Close(); closeErr != nil {
+		return 0, 0, fmt.Errorf("close prune rows: %w", closeErr)
+	}
+
+	keepSet := make(map[int64]bool, len(all))
+	var seeds []int64
+	var pinQueue []int64
+	for _, rec := range all {
+		if rec.directPin && !rec.trashed {
+			keepSet[rec.nodeID] = true
+			seeds = append(seeds, rec.nodeID)
+			pinQueue = append(pinQueue, rec.nodeID)
+		}
+	}
+
+	// Preserve all active descendants under any active directly pinned node (INV-DATA-02).
+	for head := 0; head < len(pinQueue); head++ {
+		curID := pinQueue[head]
+		for _, childID := range childrenByParent[curID] {
+			childRec, ok := byID[childID]
+			if !ok || childRec.trashed || keepSet[childID] {
+				continue
+			}
+			keepSet[childID] = true
+			seeds = append(seeds, childID)
+			pinQueue = append(pinQueue, childID)
+		}
+	}
+
+	for _, rec := range all {
+		if keepSet[rec.nodeID] {
+			continue
+		}
+		keep := rec.nodeID == RootNodeID ||
+			rec.dirty ||
+			!rec.driveID.Valid ||
+			rec.driveID.String == ""
+		if !keep && rec.driveID.Valid {
+			_, keep = keepDriveIDs[rec.driveID.String]
+		}
+		if keep {
+			keepSet[rec.nodeID] = true
+			seeds = append(seeds, rec.nodeID)
+		}
+	}
+
+	// Preserve ancestor chains of every kept node (INV-DATA-02, INV-DATA-03 & parent_id FK integrity).
+	for _, seedID := range seeds {
+		cur := byID[seedID].parentID
+		steps := 0
+		for cur != 0 && !keepSet[cur] && steps <= len(all) {
+			keepSet[cur] = true
+			parentRec, ok := byID[cur]
+			if !ok {
+				break
+			}
+			cur = parentRec.parentID
+			steps++
+		}
+	}
+
+	var stale []int64
+	for _, rec := range all {
+		if !keepSet[rec.nodeID] {
+			stale = append(stale, rec.nodeID)
+		}
+	}
+	if len(stale) == 0 {
+		return 0, 0, nil
+	}
+
+	depths := make(map[int64]int, len(all))
+	var depthOf func(int64, int) int
+	depthOf = func(id int64, guard int) int {
+		if id == 0 || id == RootNodeID || guard > len(all) {
+			return 0
+		}
+		if d, ok := depths[id]; ok {
+			return d
+		}
+		rec, ok := byID[id]
+		if !ok || rec.parentID == 0 {
+			return 0
+		}
+		d := 1 + depthOf(rec.parentID, guard+1)
+		depths[id] = d
+		return d
+	}
+	sort.Slice(stale, func(i, j int) bool {
+		di := depthOf(stale[i], 0)
+		dj := depthOf(stale[j], 0)
+		if di != dj {
+			return di > dj
+		}
+		return stale[i] > stale[j]
+	})
+
+	var totalChunksDeleted int64
+	for _, nid := range stale {
+		resChunks, delChunkErr := tx.ExecContext(ctx, `DELETE FROM chunks WHERE node_id = ?`, nid)
+		if delChunkErr != nil {
+			return 0, 0, fmt.Errorf("delete stale chunks for node_id %d: %w", nid, delChunkErr)
+		}
+		if ra, raErr := resChunks.RowsAffected(); raErr == nil {
+			totalChunksDeleted += ra
+		} else {
+			totalChunksDeleted++
+		}
+		if _, delNodeErr := tx.ExecContext(ctx, `DELETE FROM nodes WHERE node_id = ?`, nid); delNodeErr != nil {
+			return 0, 0, fmt.Errorf("delete stale clean node_id %d: %w", nid, delNodeErr)
+		}
+	}
+	return len(stale), totalChunksDeleted, nil
 }
 
 func scanSyncState(ctx context.Context, q queryRunner) (SyncState, error) {

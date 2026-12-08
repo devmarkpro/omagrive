@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1558,5 +1559,566 @@ func TestINV_STORE_02_UpdateSyncStateMonotonicOverwrite(t *testing.T) {
 	}
 	if updated2.StateGen != updated1.StateGen+1 {
 		t.Fatalf("StateGen after jump = %d, want %d", updated2.StateGen, updated1.StateGen+1)
+	}
+}
+
+func TestINV_STORE_02_SetRootDriveIDAndUpsertGuard(t *testing.T) {
+	ctx := context.Background()
+	st, dbPath := openTestStore(t)
+
+	// Empty and whitespace-only root Drive IDs must be rejected.
+	for _, bad := range []string{"", "   ", "\t\n"} {
+		if err := st.SetRootDriveID(ctx, bad); err == nil {
+			t.Fatalf("SetRootDriveID(%q) unexpectedly succeeded", bad)
+		}
+	}
+
+	initialState, err := st.GetSyncState(ctx)
+	if err != nil {
+		t.Fatalf("GetSyncState: %v", err)
+	}
+
+	// Bind root Drive ID (with surrounding whitespace trimmed cleanly).
+	const rootDriveID = "0AJRootDrive123"
+	if err := st.SetRootDriveID(ctx, " "+rootDriveID+" "); err != nil {
+		t.Fatalf("SetRootDriveID initial bind: %v", err)
+	}
+
+	rootNode, err := st.GetNode(ctx, RootNodeID)
+	if err != nil {
+		t.Fatalf("GetNode(RootNodeID): %v", err)
+	}
+	if rootNode.DriveID == nil || *rootNode.DriveID != rootDriveID {
+		t.Fatalf("root DriveID = %v, want %q", rootNode.DriveID, rootDriveID)
+	}
+	if rootNode.ParentID != nil || !rootNode.IsDir || rootNode.LocalName != "" {
+		t.Fatalf("root properties mutated unexpectedly: %+v", rootNode)
+	}
+
+	boundState, err := st.GetSyncState(ctx)
+	if err != nil {
+		t.Fatalf("GetSyncState after bind: %v", err)
+	}
+	if boundState.RootDriveID != rootDriveID {
+		t.Fatalf("sync_state.RootDriveID = %q, want %q", boundState.RootDriveID, rootDriveID)
+	}
+	if boundState.StateGen != initialState.StateGen+1 {
+		t.Fatalf("StateGen = %d, want %d", boundState.StateGen, initialState.StateGen+1)
+	}
+
+	// Idempotent re-bind with the same root Drive ID succeeds without bumping state_gen.
+	if err := st.SetRootDriveID(ctx, rootDriveID); err != nil {
+		t.Fatalf("SetRootDriveID idempotent re-bind: %v", err)
+	}
+	reboundState, err := st.GetSyncState(ctx)
+	if err != nil {
+		t.Fatalf("GetSyncState after idempotent re-bind: %v", err)
+	}
+	if reboundState.StateGen != boundState.StateGen {
+		t.Fatalf("idempotent SetRootDriveID bumped StateGen from %d to %d", boundState.StateGen, reboundState.StateGen)
+	}
+
+	// Conflicting root Drive ID must be rejected without mutating existing binding.
+	if err := st.SetRootDriveID(ctx, "0AJDifferentRoot999"); err == nil {
+		t.Fatal("SetRootDriveID unexpectedly overwrote existing root binding")
+	}
+
+	// UpsertNode targeting root's DriveID must fail without modifying node_id = 1.
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID:  intPtr(RootNodeID),
+		DriveID:   strPtr(rootDriveID),
+		DriveName: "HijackedRoot",
+		IsDir:     true,
+	}); err == nil {
+		t.Fatal("UpsertNode unexpectedly allowed overwriting root node")
+	}
+
+	// Also verify UpsertNode rejects root_drive_id even if only sync_state recorded it.
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	st2, _ := openTestStore(t)
+	if _, err := st2.UpdateSyncState(ctx, func(ss *SyncState) error {
+		ss.RootDriveID = "sync-only-root"
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateSyncState: %v", err)
+	}
+	if err := st2.SetRootDriveID(ctx, "other-root"); err == nil {
+		t.Fatal("SetRootDriveID allowed conflicting sync_state.root_drive_id")
+	}
+	if _, err := st2.UpsertNode(ctx, Node{
+		ParentID:  intPtr(RootNodeID),
+		DriveID:   strPtr("sync-only-root"),
+		DriveName: "My Drive",
+		IsDir:     true,
+	}); err == nil {
+		t.Fatal("UpsertNode allowed inserting sync_state.root_drive_id")
+	}
+
+	// Confirm original DB persisted root binding across reopen.
+	reopened, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	persistedRoot, err := reopened.GetByDriveID(ctx, rootDriveID)
+	if err != nil {
+		t.Fatalf("GetByDriveID(rootDriveID): %v", err)
+	}
+	if persistedRoot.NodeID != RootNodeID || persistedRoot.ParentID != nil {
+		t.Fatalf("reopened root mismatch: %+v", persistedRoot)
+	}
+}
+
+func TestINV_STORE_02_MigrateV1ToV2AndShortcutTargetID(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "migrate.db")
+
+	// Seed a genuine v1 schema database matching origin/main (before shortcut_target_id existed).
+	const rootID = "root-v1-id"
+	seedStmts := []string{
+		`UPDATE nodes SET drive_id = 'root-v1-id' WHERE node_id = 1`,
+		`UPDATE sync_state SET root_drive_id = 'root-v1-id', start_page_token = 'tok-v1-42', paused = 1, state_gen = 2 WHERE id = 1`,
+		`INSERT INTO nodes (
+			node_id, parent_id, drive_id, drive_name, local_name, mime_type,
+			can_edit, can_download, can_trash, is_dir, direct_pin, generation
+		) VALUES (
+			2, 1, 'fld-v1', 'Docs', 'Docs', 'application/vnd.google-apps.folder',
+			1, 1, 1, 1, 1, 1
+		)`,
+		`INSERT INTO nodes (
+			node_id, parent_id, drive_id, drive_name, local_name, mime_type,
+			size, mtime, can_edit, can_download, can_trash,
+			base_revision_id, base_md5, remote_revision_id, remote_md5, generation
+		) VALUES (
+			3, 2, 'file-v1', 'readme.txt', 'readme.txt', 'text/plain',
+			512, 123456789, 1, 1, 1,
+			'rev-1', 'md5-1', 'rev-1', 'md5-1', 1
+		)`,
+		`INSERT INTO nodes (
+			node_id, parent_id, drive_id, drive_name, local_name, mime_type,
+			size, is_workspace_stub, web_view_link, generation
+		) VALUES (
+			4, 1, 'stub-v1', 'Notes', 'Notes.gdoc', 'application/vnd.google-apps.document',
+			99, 1, 'https://docs.google.com/document/d/stub-v1/edit', 1
+		)`,
+	}
+	if err := seedLegacyV1DBForTest(ctx, dbPath, seedStmts); err != nil {
+		t.Fatalf("seedLegacyV1DBForTest: %v", err)
+	}
+
+	upgraded, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open upgrade v1->v2: %v", err)
+	}
+	defer func() { _ = upgraded.Close() }()
+
+	var ver int
+	if err := upgraded.Reader().QueryRowContext(ctx, `PRAGMA user_version`).Scan(&ver); err != nil {
+		t.Fatalf("read user_version: %v", err)
+	}
+	if ver != SchemaVersion {
+		t.Fatalf("upgraded user_version = %d, want %d", ver, SchemaVersion)
+	}
+
+	gotState, err := upgraded.GetSyncState(ctx)
+	if err != nil {
+		t.Fatalf("GetSyncState after upgrade: %v", err)
+	}
+	if gotState.RootDriveID != rootID || gotState.StartPageToken != "tok-v1-42" || !gotState.Paused {
+		t.Fatalf("sync_state lost across migration: %+v", gotState)
+	}
+	gotRoot, err := upgraded.GetNode(ctx, RootNodeID)
+	if err != nil || gotRoot.DriveID == nil || *gotRoot.DriveID != rootID {
+		t.Fatalf("root node lost across migration: (%+v, %v)", gotRoot, err)
+	}
+	gotFolder, err := upgraded.GetByDriveID(ctx, "fld-v1")
+	if err != nil || !gotFolder.IsDir || !gotFolder.DirectPin || gotFolder.ShortcutTargetID != "" {
+		t.Fatalf("folder node mismatch after migration: (%+v, %v)", gotFolder, err)
+	}
+	gotFile, err := upgraded.GetByDriveID(ctx, "file-v1")
+	if err != nil || gotFile.NodeID != 3 || gotFile.Size != 512 || gotFile.BaseMD5 != "md5-1" || gotFile.ShortcutTargetID != "" {
+		t.Fatalf("file node mismatch after migration: (%+v, %v)", gotFile, err)
+	}
+	gotStub, err := upgraded.GetByDriveID(ctx, "stub-v1")
+	if err != nil || gotStub.NodeID != 4 || !gotStub.IsWorkspaceStub || gotStub.LocalName != "Notes.gdoc" || gotStub.ShortcutTargetID != "" {
+		t.Fatalf("stub node mismatch after migration: (%+v, %v)", gotStub, err)
+	}
+
+	sc, err := upgraded.UpsertNode(ctx, Node{
+		ParentID:         intPtr(RootNodeID),
+		DriveID:          strPtr("shortcut-v2"),
+		DriveName:        "FolderLink",
+		MimeType:         "application/vnd.google-apps.shortcut",
+		IsWorkspaceStub:  true,
+		WebViewLink:      "https://drive.google.com/open?id=target-folder-xyz",
+		ShortcutTargetID: "target-folder-xyz",
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode shortcut: %v", err)
+	}
+	if sc.ShortcutTargetID != "target-folder-xyz" {
+		t.Fatalf("ShortcutTargetID = %q, want target-folder-xyz", sc.ShortcutTargetID)
+	}
+}
+
+func TestINV_DATA_03_ApplyInitialCrawlAtomicAndReconciliation(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	// 1. Failing entry inside ApplyInitialCrawl rolls back root binding, nodes, and start_page_token.
+	badEntries := []CrawlEntry{
+		{
+			ParentDriveID: "root-tx",
+			Node: Node{
+				DriveID:   strPtr("ok-dir"),
+				DriveName: "OKDir",
+				IsDir:     true,
+			},
+		},
+		{
+			ParentDriveID: "missing-parent-dir",
+			Node: Node{
+				DriveID:   strPtr("bad-leaf"),
+				DriveName: "bad.txt",
+			},
+		},
+	}
+	if _, err := st.ApplyInitialCrawl(ctx, "root-tx", "tok-bad", badEntries); err == nil {
+		t.Fatal("expected ApplyInitialCrawl to fail on missing topological parent")
+	}
+	rootNode, err := st.GetNode(ctx, RootNodeID)
+	if err != nil || rootNode.DriveID != nil {
+		t.Fatalf("root DriveID mutated on rolled-back ApplyInitialCrawl: %+v, err=%v", rootNode, err)
+	}
+	ss, err := st.GetSyncState(ctx)
+	if err != nil || ss.RootDriveID != "" || ss.StartPageToken != "" {
+		t.Fatalf("sync_state mutated on rolled-back ApplyInitialCrawl: %+v, err=%v", ss, err)
+	}
+	if _, err := st.GetByDriveID(ctx, "ok-dir"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("partial entry ok-dir survived rolled-back ApplyInitialCrawl: err=%v", err)
+	}
+
+	// 2. Seed initial tree including nested clean folders, a dirty subtree, a pinned subtree, and a replaced filename.
+	if _, err := st.ApplyInitialCrawl(ctx, "root-tx", "tok-1", []CrawlEntry{
+		{ParentDriveID: "root-tx", Node: Node{DriveID: strPtr("stale-outer"), DriveName: "StaleOuter", IsDir: true}},
+		{ParentDriveID: "stale-outer", Node: Node{DriveID: strPtr("stale-inner"), DriveName: "StaleInner", IsDir: true}},
+		{ParentDriveID: "stale-inner", Node: Node{DriveID: strPtr("stale-leaf"), DriveName: "clean.bin", Size: 100}},
+		{ParentDriveID: "root-tx", Node: Node{DriveID: strPtr("replaced-old"), DriveName: "Report.txt", Size: 50}},
+		{ParentDriveID: "root-tx", Node: Node{DriveID: strPtr("dirty-parent"), DriveName: "DirtyParent", IsDir: true}},
+		{ParentDriveID: "dirty-parent", Node: Node{DriveID: strPtr("dirty-child"), DriveName: "local_edit.txt", Size: 64}},
+		{ParentDriveID: "root-tx", Node: Node{DriveID: strPtr("pin-parent"), DriveName: "PinParent", IsDir: true}},
+		{ParentDriveID: "pin-parent", Node: Node{DriveID: strPtr("pin-sub"), DriveName: "PinnedSub", IsDir: true}},
+		{ParentDriveID: "pin-sub", Node: Node{DriveID: strPtr("clean-under-pin"), DriveName: "stale_under_pin.txt", Size: 12}},
+	}); err != nil {
+		t.Fatalf("ApplyInitialCrawl pass 1: %v", err)
+	}
+
+	dirtyChild, err := st.GetByDriveID(ctx, "dirty-child")
+	if err != nil {
+		t.Fatalf("GetByDriveID dirty-child: %v", err)
+	}
+	if err := st.SetDirty(ctx, dirtyChild.NodeID, true); err != nil {
+		t.Fatalf("SetDirty dirty-child: %v", err)
+	}
+	pinSub, err := st.GetByDriveID(ctx, "pin-sub")
+	if err != nil {
+		t.Fatalf("GetByDriveID pin-sub: %v", err)
+	}
+	if err := st.SetDirectPin(ctx, pinSub.NodeID, true); err != nil {
+		t.Fatalf("SetDirectPin pin-sub: %v", err)
+	}
+
+	// Reconcile with pass 2 containing only replaced-new (same name Report.txt) + fresh.txt.
+	res2, err := st.ApplyInitialCrawl(ctx, "root-tx", "tok-2", []CrawlEntry{
+		{ParentDriveID: "root-tx", Node: Node{DriveID: strPtr("replaced-new"), DriveName: "Report.txt", Size: 99}},
+		{ParentDriveID: "root-tx", Node: Node{DriveID: strPtr("fresh-id"), DriveName: "Fresh.txt", Size: 10}},
+	})
+	if err != nil {
+		t.Fatalf("ApplyInitialCrawl pass 2: %v", err)
+	}
+	if !res2.Committed || res2.Applied != 2 || res2.CheckpointErr != nil {
+		t.Fatalf("ApplyInitialCrawl pass 2 res = %+v, want Committed=true Applied=2 CheckpointErr=nil", res2)
+	}
+
+	// Stale clean unpinned folders and files must be deleted.
+	for _, deletedID := range []string{"stale-outer", "stale-inner", "stale-leaf", "replaced-old"} {
+		if _, err := st.GetByDriveID(ctx, deletedID); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("stale clean node %q survived ApplyInitialCrawl reconciliation: err=%v", deletedID, err)
+		}
+	}
+
+	// Replaced file reclaims canonical Report.txt without suffix collision.
+	repNew, err := st.LookupChild(ctx, RootNodeID, "Report.txt")
+	if err != nil || repNew.DriveID == nil || *repNew.DriveID != "replaced-new" {
+		t.Fatalf("replaced file LookupChild(Report.txt) = (%+v, %v)", repNew, err)
+	}
+
+	// Dirty item + ancestor chain AND active effectively pinned subtree + ancestor chain remain intact (INV-DATA-02, INV-DATA-03).
+	for _, keptID := range []string{"dirty-parent", "dirty-child", "pin-parent", "pin-sub", "clean-under-pin", "fresh-id"} {
+		if _, err := st.GetByDriveID(ctx, keptID); err != nil {
+			t.Fatalf("preserved node %q missing after reconciliation: %v", keptID, err)
+		}
+	}
+
+	ssAfter, err := st.GetSyncState(ctx)
+	if err != nil || ssAfter.StartPageToken != "tok-2" {
+		t.Fatalf("sync_state after pass 2 = (%+v, %v), want tok-2", ssAfter, err)
+	}
+}
+
+func TestINV_DATA_03_ApplyInitialCrawlBusyCheckpointCommitsTree(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	// Seed an initial tree with a chunked stale file so pass 2 pruning triggers WAL checkpoint.
+	if res, err := st.ApplyInitialCrawl(ctx, "root-busy", "tok-1", []CrawlEntry{
+		{ParentDriveID: "root-busy", Node: Node{DriveID: strPtr("chunked-stale"), DriveName: "stale.bin", Size: 4096}},
+	}); err != nil || !res.Committed {
+		t.Fatalf("seed ApplyInitialCrawl = (%+v, %v)", res, err)
+	}
+	staleNode, err := st.GetByDriveID(ctx, "chunked-stale")
+	if err != nil {
+		t.Fatalf("GetByDriveID chunked-stale: %v", err)
+	}
+	if _, err := st.Writer().ExecContext(
+		ctx,
+		`INSERT INTO chunks (node_id, chunk_index, byte_len, last_accessed) VALUES (?, 0, 4096, 1)`,
+		staleNode.NodeID,
+	); err != nil {
+		t.Fatalf("insert chunk row: %v", err)
+	}
+
+	if _, err := st.Writer().ExecContext(ctx, `PRAGMA busy_timeout = 10`); err != nil {
+		t.Fatalf("set short busy_timeout: %v", err)
+	}
+	defer func() {
+		_, _ = st.Writer().ExecContext(context.Background(), `PRAGMA busy_timeout = 5000`)
+	}()
+
+	// Hold an active reader WAL snapshot across ApplyInitialCrawl so PRAGMA wal_checkpoint(FULL) returns busy.
+	rtx, err := st.Reader().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("Reader().BeginTx: %v", err)
+	}
+	defer func() { _ = rtx.Rollback() }()
+	var readerSeen int
+	if err := rtx.QueryRowContext(ctx, `SELECT COUNT(*) FROM nodes`).Scan(&readerSeen); err != nil {
+		t.Fatalf("reader snapshot query: %v", err)
+	}
+
+	res2, err := st.ApplyInitialCrawl(ctx, "root-busy", "tok-busy-committed", []CrawlEntry{
+		{ParentDriveID: "root-busy", Node: Node{DriveID: strPtr("new-committed"), DriveName: "fresh.txt", Size: 12}},
+	})
+	if err != nil {
+		t.Fatalf("ApplyInitialCrawl returned err = %v despite commit succeeding", err)
+	}
+	if !res2.Committed || res2.Applied != 1 {
+		t.Fatalf("ApplyCrawlResult = %+v, want Committed=true Applied=1", res2)
+	}
+	if res2.CheckpointErr == nil || !strings.Contains(strings.ToLower(res2.CheckpointErr.Error()), "busy") {
+		t.Fatalf("CheckpointErr = %v, want non-nil SQLite busy error", res2.CheckpointErr)
+	}
+
+	// Verify the new tree and start_page_token are already durably committed and readable.
+	_ = rtx.Rollback()
+	if _, gErr := st.GetByDriveID(ctx, "chunked-stale"); !errors.Is(gErr, ErrNotFound) {
+		t.Fatalf("chunked-stale still present after committed ApplyInitialCrawl: err=%v", gErr)
+	}
+	if fresh, gErr := st.GetByDriveID(ctx, "new-committed"); gErr != nil || fresh.LocalName != "fresh.txt" {
+		t.Fatalf("new-committed = (%+v, %v)", fresh, gErr)
+	}
+	ss, err := st.GetSyncState(ctx)
+	if err != nil || ss.StartPageToken != "tok-busy-committed" {
+		t.Fatalf("sync_state after committed crawl = (%+v, %v)", ss, err)
+	}
+}
+
+func TestINV_DATA_03_ApplyInitialCrawlReclaimsFreedAncestorName(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	// Pass 1: dir-old ("Reports") holds pinned file-1, alongside surviving duplicate siblings dup-1 ("Dup") and dup-2 ("Dup (2)").
+	if _, err := st.ApplyInitialCrawl(ctx, "root-reclaim", "tok-1", []CrawlEntry{
+		{ParentDriveID: "root-reclaim", Node: Node{DriveID: strPtr("dir-old"), DriveName: "Reports", IsDir: true}},
+		{ParentDriveID: "dir-old", Node: Node{DriveID: strPtr("file-1"), DriveName: "pinned.txt", Size: 16}},
+		{ParentDriveID: "root-reclaim", Node: Node{DriveID: strPtr("dup-1"), DriveName: "Dup", Size: 8}},
+		{ParentDriveID: "root-reclaim", Node: Node{DriveID: strPtr("dup-2"), DriveName: "Dup", Size: 8}},
+	}); err != nil {
+		t.Fatalf("ApplyInitialCrawl pass 1: %v", err)
+	}
+
+	pinnedFile, err := st.GetByDriveID(ctx, "file-1")
+	if err != nil {
+		t.Fatalf("GetByDriveID file-1: %v", err)
+	}
+	if err := st.SetDirectPin(ctx, pinnedFile.NodeID, true); err != nil {
+		t.Fatalf("SetDirectPin file-1: %v", err)
+	}
+
+	// Pass 2: pinned file-1 moves to Archive, freeing old folder dir-old ONLY after upsert,
+	// while new folder dir-new named "Reports" appears under root and surviving dup-1/dup-2 remain.
+	pass2Entries := []CrawlEntry{
+		{ParentDriveID: "root-reclaim", Node: Node{DriveID: strPtr("arch-dir"), DriveName: "Archive", IsDir: true}},
+		{ParentDriveID: "arch-dir", Node: Node{DriveID: strPtr("file-1"), DriveName: "pinned.txt", Size: 16}},
+		{ParentDriveID: "root-reclaim", Node: Node{DriveID: strPtr("dir-new"), DriveName: "Reports", IsDir: true}},
+		{ParentDriveID: "root-reclaim", Node: Node{DriveID: strPtr("dup-1"), DriveName: "Dup", Size: 8}},
+		{ParentDriveID: "root-reclaim", Node: Node{DriveID: strPtr("dup-2"), DriveName: "Dup", Size: 8}},
+	}
+	res2, err := st.ApplyInitialCrawl(ctx, "root-reclaim", "tok-2", pass2Entries)
+	if err != nil || !res2.Committed {
+		t.Fatalf("ApplyInitialCrawl pass 2 = (%+v, %v)", res2, err)
+	}
+
+	if _, gErr := st.GetByDriveID(ctx, "dir-old"); !errors.Is(gErr, ErrNotFound) {
+		t.Fatalf("dir-old survived post-upsert pruning: err=%v", gErr)
+	}
+	dirNew, err := st.LookupChild(ctx, RootNodeID, "Reports")
+	if err != nil || dirNew.DriveID == nil || *dirNew.DriveID != "dir-new" {
+		t.Fatalf("LookupChild(RootNodeID, Reports) = (%+v, %v), want dir-new", dirNew, err)
+	}
+
+	d1, err := st.GetByDriveID(ctx, "dup-1")
+	if err != nil || d1.LocalName != "Dup" {
+		t.Fatalf("dup-1 after pass 2 = (%+v, %v), want LocalName=Dup", d1, err)
+	}
+	d2, err := st.GetByDriveID(ctx, "dup-2")
+	if err != nil || d2.LocalName != "Dup (2)" {
+		t.Fatalf("dup-2 after pass 2 = (%+v, %v), want LocalName='Dup (2)'", d2, err)
+	}
+
+	// Pass 3: repeat crawl leaves dir-new at "Reports" and keeps dup-1 / dup-2 intact.
+	res3, err := st.ApplyInitialCrawl(ctx, "root-reclaim", "tok-3", pass2Entries)
+	if err != nil || !res3.Committed {
+		t.Fatalf("ApplyInitialCrawl pass 3 = (%+v, %v)", res3, err)
+	}
+	dirNewRepeat, err := st.LookupChild(ctx, RootNodeID, "Reports")
+	if err != nil || dirNewRepeat.DriveID == nil || *dirNewRepeat.DriveID != "dir-new" {
+		t.Fatalf("LookupChild(RootNodeID, Reports) after repeat = (%+v, %v), want dir-new", dirNewRepeat, err)
+	}
+	d1Repeat, err := st.GetByDriveID(ctx, "dup-1")
+	if err != nil || d1Repeat.LocalName != "Dup" {
+		t.Fatalf("dup-1 after repeat = (%+v, %v), want Dup", d1Repeat, err)
+	}
+	d2Repeat, err := st.GetByDriveID(ctx, "dup-2")
+	if err != nil || d2Repeat.LocalName != "Dup (2)" {
+		t.Fatalf("dup-2 after repeat = (%+v, %v), want 'Dup (2)'", d2Repeat, err)
+	}
+}
+
+func TestINV_DATA_02_ApplyInitialCrawlPreservesPinnedSubtrees(t *testing.T) {
+	ctx := context.Background()
+	st, bs, _ := openTestBlobStore(t)
+
+	const rootID = "root-pin-subtree"
+	// Seed:
+	// (a) Active pinned folder A -> active clean cached child F (chunks present)
+	//     and A -> trashed subfolder SubT -> clean omitted child UnderSubT
+	//     vs unpinned sibling folder U -> stale clean cached child X (chunks present)
+	// (b) Trashed folders with direct_pin = 1 (clean T and dirty TDirty) -> clean omitted children C and CDirty
+	if res, err := st.ApplyInitialCrawl(ctx, rootID, "tok-1", []CrawlEntry{
+		{ParentDriveID: rootID, Node: Node{DriveID: strPtr("folder-A"), DriveName: "PinnedA", IsDir: true}},
+		{ParentDriveID: "folder-A", Node: Node{DriveID: strPtr("file-F"), DriveName: "cached.bin", Size: 4096}},
+		{ParentDriveID: "folder-A", Node: Node{DriveID: strPtr("sub-trashed"), DriveName: "SubTrashed", IsDir: true}},
+		{ParentDriveID: "sub-trashed", Node: Node{DriveID: strPtr("under-sub-trashed"), DriveName: "not_inherited.txt", Size: 512}},
+		{ParentDriveID: rootID, Node: Node{DriveID: strPtr("folder-U"), DriveName: "UnpinnedU", IsDir: true}},
+		{ParentDriveID: "folder-U", Node: Node{DriveID: strPtr("file-X"), DriveName: "stale.bin", Size: 4096}},
+		{ParentDriveID: rootID, Node: Node{DriveID: strPtr("folder-T"), DriveName: "TrashedPinned", IsDir: true}},
+		{ParentDriveID: "folder-T", Node: Node{DriveID: strPtr("file-C"), DriveName: "omitted_clean.bin", Size: 1024}},
+		{ParentDriveID: rootID, Node: Node{DriveID: strPtr("folder-T-dirty"), DriveName: "TrashedPinnedDirty", IsDir: true}},
+		{ParentDriveID: "folder-T-dirty", Node: Node{DriveID: strPtr("file-C-dirty"), DriveName: "omitted_under_dirty_trashed.bin", Size: 1024}},
+	}); err != nil || !res.Committed {
+		t.Fatalf("seed ApplyInitialCrawl = (%+v, %v)", res, err)
+	}
+
+	mustGet := func(driveID string) Node {
+		t.Helper()
+		n, err := st.GetByDriveID(ctx, driveID)
+		if err != nil {
+			t.Fatalf("GetByDriveID(%q): %v", driveID, err)
+		}
+		return n
+	}
+
+	nodeA := mustGet("folder-A")
+	nodeF := mustGet("file-F")
+	nodeSubT := mustGet("sub-trashed")
+	nodeX := mustGet("file-X")
+	nodeT := mustGet("folder-T")
+	nodeC := mustGet("file-C")
+	nodeTDirty := mustGet("folder-T-dirty")
+	nodeCDirty := mustGet("file-C-dirty")
+
+	for _, id := range []int64{nodeA.NodeID, nodeT.NodeID, nodeTDirty.NodeID} {
+		if err := st.SetDirectPin(ctx, id, true); err != nil {
+			t.Fatalf("SetDirectPin(%d): %v", id, err)
+		}
+	}
+	if err := st.SetDirty(ctx, nodeTDirty.NodeID, true); err != nil {
+		t.Fatalf("SetDirty(nodeTDirty): %v", err)
+	}
+
+	for _, id := range []int64{nodeF.NodeID, nodeX.NodeID, nodeC.NodeID, nodeCDirty.NodeID} {
+		if err := bs.WriteChunk(ctx, id, 0, []byte("cached-payload")); err != nil {
+			t.Fatalf("WriteChunk(%d): %v", id, err)
+		}
+	}
+
+	// Mark SubTrashed, folder-T, and folder-T-dirty as trashed=1 while preserving direct_pin=1.
+	if _, err := st.Writer().ExecContext(
+		ctx,
+		`UPDATE nodes SET trashed = 1 WHERE node_id IN (?, ?, ?)`,
+		nodeSubT.NodeID, nodeT.NodeID, nodeTDirty.NodeID,
+	); err != nil {
+		t.Fatalf("mark folders trashed: %v", err)
+	}
+
+	// Pass 2 omits A, F, U, X, T, C, TDirty, CDirty, SubTrashed, UnderSubTrashed.
+	res2, err := st.ApplyInitialCrawl(ctx, rootID, "tok-2", []CrawlEntry{
+		{ParentDriveID: rootID, Node: Node{DriveID: strPtr("fresh-survivor"), DriveName: "Fresh.txt", Size: 16}},
+	})
+	if err != nil || !res2.Committed || res2.CheckpointErr != nil {
+		t.Fatalf("ApplyInitialCrawl pass 2 = (%+v, %v)", res2, err)
+	}
+
+	// (a) Active pinned folder A keeps clean omitted descendant F and its chunks intact (INV-DATA-02).
+	for _, keptID := range []string{"folder-A", "file-F", "folder-T-dirty", "fresh-survivor"} {
+		if _, err := st.GetByDriveID(ctx, keptID); err != nil {
+			t.Fatalf("expected node %q preserved after ApplyInitialCrawl: %v", keptID, err)
+		}
+	}
+	if has, err := bs.HasChunk(ctx, nodeF.NodeID, 0); err != nil || !has {
+		t.Fatalf("HasChunk(file-F, 0) = (%v, %v), want true", has, err)
+	}
+	var fChunks int
+	if err := st.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM chunks WHERE node_id = ?`, nodeF.NodeID).Scan(&fChunks); err != nil || fChunks != 1 {
+		t.Fatalf("file-F chunk count = (%d, %v), want 1", fChunks, err)
+	}
+
+	// Unpinned sibling U and its stale clean child X are pruned, along with X's chunks.
+	// (b) Trashed direct_pin=1 folders never propagate pin immunity to clean omitted descendants
+	// (nor through a trashed subfolder under an active pinned folder).
+	for _, pruned := range []struct {
+		driveID string
+		nodeID  int64
+	}{
+		{"folder-U", 0},
+		{"file-X", nodeX.NodeID},
+		{"folder-T", 0},
+		{"file-C", nodeC.NodeID},
+		{"file-C-dirty", nodeCDirty.NodeID},
+		{"sub-trashed", 0},
+		{"under-sub-trashed", 0},
+	} {
+		if _, err := st.GetByDriveID(ctx, pruned.driveID); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected node %q pruned during ApplyInitialCrawl: err=%v", pruned.driveID, err)
+		}
+		if pruned.nodeID != 0 {
+			var cnt int
+			if err := st.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM chunks WHERE node_id = ?`, pruned.nodeID).Scan(&cnt); err != nil || cnt != 0 {
+				t.Fatalf("pruned node %q chunk count = (%d, %v), want 0", pruned.driveID, cnt, err)
+			}
+		}
 	}
 }
