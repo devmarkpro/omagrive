@@ -346,6 +346,18 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 	}
 	defer hydrator.Stop()
 
+	syncState, err := st.GetSyncState(ctx)
+	if err != nil {
+		return fmt.Errorf("read sync state: %w", err)
+	}
+
+	if err := evictor.Start(ctx); err != nil {
+		return fmt.Errorf("start cache evictor: %w", err)
+	}
+	if err := hydrator.Start(ctx); err != nil {
+		return fmt.Errorf("start pin hydrator: %w", err)
+	}
+
 	mountedFS, err := omafs.Mount(ctx, omafs.MountOptions{
 		Mountpoint:          paths.MountDir,
 		Store:               st,
@@ -357,33 +369,9 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 	if err != nil {
 		return fmt.Errorf("mount Google Drive: %w", err)
 	}
-	unmountOnErr := func() {
-		shutdownCtx, shutdownCancel := newShutdownContext()
-		defer shutdownCancel()
-		_ = mountedFS.Unmount(shutdownCtx)
-	}
 	logger.Info("mounted Google Drive", "mountpoint", mountedFS.Mountpoint(), "account_id", accountID)
 	if onMounted != nil {
 		onMounted(mountedFS.Mountpoint())
-	}
-
-	syncState, err := st.GetSyncState(ctx)
-	if err != nil {
-		closeFetcher()
-		unmountOnErr()
-		return fmt.Errorf("read sync state: %w", err)
-	}
-
-	if err := evictor.Start(ctx); err != nil {
-		closeFetcher()
-		unmountOnErr()
-		return fmt.Errorf("start cache evictor: %w", err)
-	}
-	if err := hydrator.Start(ctx); err != nil {
-		closeFetcher()
-		evictor.Stop()
-		unmountOnErr()
-		return fmt.Errorf("start pin hydrator: %w", err)
 	}
 	if onCacheReady != nil {
 		onCacheReady(evictor, hydrator)
