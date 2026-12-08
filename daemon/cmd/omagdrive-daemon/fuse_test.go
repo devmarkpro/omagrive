@@ -778,13 +778,12 @@ func TestFUSE_PinnedHydrationAndStreamingEviction(t *testing.T) {
 	d1.handle.waitCleanExit(t, d1.cancel, mountDir)
 
 	st, _ := openTestStoreAndBlobs(t, paths, acctID)
+	defer func() { _ = st.Close() }()
 	pinnedNode, err := st.GetByDriveID(context.Background(), "id-pinned.bin")
 	if err != nil {
-		_ = st.Close()
 		t.Fatalf("GetByDriveID(pinned): %v", err)
 	}
 	if err := st.SetDirectPin(context.Background(), pinnedNode.NodeID, true); err != nil {
-		_ = st.Close()
 		t.Fatalf("SetDirectPin: %v", err)
 	}
 	if err := st.Close(); err != nil {
@@ -852,20 +851,20 @@ func TestFUSE_PinnedHydrationAndStreamingEviction(t *testing.T) {
 	d2.handle.waitCleanExit(t, d2.cancel, mountDir)
 
 	stCheck, blobsCheck := openTestStoreAndBlobs(t, paths, acctID)
+	defer func() { _ = stCheck.Close() }()
 	stream1Node, err := stCheck.GetByDriveID(context.Background(), "id-stream1.bin")
 	if err != nil {
-		_ = stCheck.Close()
 		t.Fatalf("GetByDriveID(stream1): %v", err)
 	}
 	if ok, err := blobsCheck.HasChunk(context.Background(), stream1Node.NodeID, 0); err != nil || ok {
-		_ = stCheck.Close()
 		t.Fatalf("expected LRU unpinned stream1.bin to be evicted, HasChunk=(%v, %v)", ok, err)
 	}
 	if err := blobsCheck.VerifyFullHydrationMD5(context.Background(), pinnedNode.NodeID, pinnedNode.RemoteMD5); err != nil {
-		_ = stCheck.Close()
 		t.Fatalf("pinned.bin integrity check failed: %v", err)
 	}
-	_ = stCheck.Close()
+	if err := stCheck.Close(); err != nil {
+		t.Fatalf("stCheck.Close: %v", err)
+	}
 
 	// Phase 3: Offline restart with Drive server shut down still serves pinned.bin intact via FUSE.
 	srv.Close()

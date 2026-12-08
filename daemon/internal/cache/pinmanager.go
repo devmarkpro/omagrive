@@ -170,16 +170,29 @@ func (m *PinManager) Pin(ctx context.Context, nodeID int64) (PinResult, error) {
 		}, nil
 	}
 
-	if _, err := m.diskGuard.CheckPinSpace(m.blobsDir, estBytes); err != nil {
+	_, inherited, err := m.store.IsEffectivelyPinned(ctx, nodeID)
+	if err != nil {
 		return PinResult{}, err
+	}
+	if !inherited || estBytes > 0 {
+		if _, err := m.diskGuard.CheckPinSpace(m.blobsDir, estBytes); err != nil {
+			return PinResult{}, err
+		}
 	}
 	if err := m.store.SetDirectPin(ctx, nodeID, true); err != nil {
 		return PinResult{}, err
+	}
+	if !node.IsDir && inherited && estBytes == 0 {
+		return PinResult{
+			NodeID:        nodeID,
+			AlreadyPinned: true,
+		}, nil
 	}
 	m.notifyHydrator()
 	return PinResult{
 		NodeID:          nodeID,
 		EstimatedBytes:  estBytes,
+		AlreadyPinned:   inherited,
 		QueuedHydration: true,
 	}, nil
 }
@@ -434,6 +447,7 @@ func (m *PinManager) evaluateMovedDirLocked(ctx context.Context, dirID int64, wa
 	if err != nil {
 		return MoveEffect{}, err
 	}
+	hasDirectPinnedDescendant := summary.DirectPinnedDescendants > 0
 	hasPinnedDescendant := summary.PinnedNonStubFiles > 0 || summary.PinnedSubdirs > 0
 
 	if !wasEffectivelyPinned && effect.EffectivelyPinned {
@@ -441,7 +455,7 @@ func (m *PinManager) evaluateMovedDirLocked(ctx context.Context, dirID int64, wa
 			m.notifyHydrator()
 			effect.QueuedHydration = true
 		}
-		if hasPinnedDescendant {
+		if hasDirectPinnedDescendant {
 			effect.RemainedPinned = true
 		}
 		return effect, nil
@@ -457,12 +471,12 @@ func (m *PinManager) evaluateMovedDirLocked(ctx context.Context, dirID int64, wa
 			m.wakeHydrator()
 			m.triggerEvictor()
 		}
-		if hasPinnedDescendant {
+		if hasDirectPinnedDescendant {
 			effect.RemainedPinned = true
 		}
 		return effect, nil
 	}
-	if effect.EffectivelyPinned || hasPinnedDescendant {
+	if effect.EffectivelyPinned || hasDirectPinnedDescendant {
 		effect.RemainedPinned = true
 	}
 	return effect, nil

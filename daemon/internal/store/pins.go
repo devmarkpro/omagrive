@@ -45,10 +45,11 @@ type UnpinDescendant struct {
 
 // SubtreePinSummary summarizes active file and pinned subfolder counts in a directory subtree.
 type SubtreePinSummary struct {
-	NonStubFiles       int
-	PinnedNonStubFiles int
-	UnpinnedFiles      int
-	PinnedSubdirs      int
+	NonStubFiles            int
+	PinnedNonStubFiles      int
+	UnpinnedFiles           int
+	PinnedSubdirs           int
+	DirectPinnedDescendants int
 }
 
 func (s *Store) withPinGateTx(ctx context.Context, op string, fn func(*sql.Tx) error) error {
@@ -541,21 +542,23 @@ func (s *Store) InspectSubtreePinState(ctx context.Context, rootNodeID int64) (S
 			COALESCE(agg.non_stub_files, 0),
 			COALESCE(agg.pinned_non_stub_files, 0),
 			COALESCE(agg.unpinned_files, 0),
-			COALESCE(agg.pinned_subdirs, 0)
+			COALESCE(agg.pinned_subdirs, 0),
+			COALESCE(agg.direct_pinned_descendants, 0)
 		FROM nodes target
 		LEFT JOIN (
 			SELECT
 				SUM(CASE WHEN n.is_dir = 0 AND n.is_workspace_stub = 0 THEN 1 ELSE 0 END) AS non_stub_files,
 				SUM(CASE WHEN n.is_dir = 0 AND n.is_workspace_stub = 0 AND n.node_id IN (SELECT node_id FROM pinned_subtree) THEN 1 ELSE 0 END) AS pinned_non_stub_files,
 				SUM(CASE WHEN n.is_dir = 0 AND n.is_workspace_stub = 0 AND n.node_id NOT IN (SELECT node_id FROM pinned_subtree) THEN 1 ELSE 0 END) AS unpinned_files,
-				SUM(CASE WHEN n.is_dir = 1 AND n.node_id != ? AND n.node_id IN (SELECT node_id FROM pinned_subtree) THEN 1 ELSE 0 END) AS pinned_subdirs
+				SUM(CASE WHEN n.is_dir = 1 AND n.node_id != ? AND n.node_id IN (SELECT node_id FROM pinned_subtree) THEN 1 ELSE 0 END) AS pinned_subdirs,
+				SUM(CASE WHEN n.node_id != ? AND n.direct_pin = 1 THEN 1 ELSE 0 END) AS direct_pinned_descendants
 			FROM nodes n
 			WHERE n.node_id IN (SELECT node_id FROM subtree)
 				AND n.trashed = 0
 		) agg ON target.trashed = 0
 		WHERE target.node_id = ?`,
-		rootNodeID, rootNodeID, rootNodeID,
-	).Scan(&trashed, &sum.NonStubFiles, &sum.PinnedNonStubFiles, &sum.UnpinnedFiles, &sum.PinnedSubdirs)
+		rootNodeID, rootNodeID, rootNodeID, rootNodeID,
+	).Scan(&trashed, &sum.NonStubFiles, &sum.PinnedNonStubFiles, &sum.UnpinnedFiles, &sum.PinnedSubdirs, &sum.DirectPinnedDescendants)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return SubtreePinSummary{}, fmt.Errorf("%w: node_id %d: %w", ErrNotFound, rootNodeID, sql.ErrNoRows)

@@ -3079,10 +3079,15 @@ func TestStore_PrepareUnpinSingleAndNestedFolders(t *testing.T) {
 		t.Fatalf("direct/nested pins not preserved: directInA=%+v beta=%+v", byID[directInA.NodeID], byID[beta.NodeID])
 	}
 
-	// Subtree summary on A matches: 5 non-stub files (2 still pinned, 3 unpinned), 1 pinned subdir B.
+	// Subtree summary on A matches: 5 non-stub files (2 still pinned, 3 unpinned), 1 pinned subdir B, 2 directly pinned descendants (B + directInA).
 	sum, err := st.InspectSubtreePinState(ctx, dirA.NodeID)
-	if err != nil || sum.NonStubFiles != 5 || sum.PinnedNonStubFiles != 2 || sum.UnpinnedFiles != 3 || sum.PinnedSubdirs != 1 {
+	if err != nil || sum.NonStubFiles != 5 || sum.PinnedNonStubFiles != 2 || sum.UnpinnedFiles != 3 || sum.PinnedSubdirs != 1 || sum.DirectPinnedDescendants != 2 {
 		t.Fatalf("InspectSubtreePinState(A) = (%+v, %v)", sum, err)
+	}
+	// B itself is directly pinned, while beta only inherits B's pin -> DirectPinnedDescendants == 0.
+	sumB, err := st.InspectSubtreePinState(ctx, dirB.NodeID)
+	if err != nil || sumB.NonStubFiles != 1 || sumB.PinnedNonStubFiles != 1 || sumB.UnpinnedFiles != 0 || sumB.PinnedSubdirs != 0 || sumB.DirectPinnedDescendants != 0 {
+		t.Fatalf("InspectSubtreePinState(B) = (%+v, %v)", sumB, err)
 	}
 
 	// Single-file unpin rejects dirty/pending without clearing direct_pin, and clears clean direct_pin.
@@ -3104,6 +3109,91 @@ func TestStore_PrepareUnpinSingleAndNestedFolders(t *testing.T) {
 	}
 	if gotClean, _ := st.GetNode(ctx, cleanRoot.NodeID); gotClean.DirectPin {
 		t.Fatal("cleanRoot kept direct_pin after PrepareSingleFileUnpin")
+	}
+}
+
+func TestBlobStore_WriteChunkCanceledAfterLockCleansNewBlob(t *testing.T) {
+	ctx := context.Background()
+	st, bs, blobsDir := openTestBlobStore(t)
+
+	// 1. Context canceled while waiting on node lock aborts before creating any blob file.
+	lockedFile := seedEvictTestFile(t, st, nil, RootNodeID, "cancel-wait-lock", "waitlock.bin", 4096, false)
+	unlock := st.LockNode(lockedFile.NodeID)
+	waitCtx, cancelWait := context.WithCancel(ctx)
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- bs.WriteChunk(waitCtx, lockedFile.NodeID, 0, bytes.Repeat([]byte("W"), 4096))
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancelWait()
+	unlock()
+
+	if err := <-writeDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("WriteChunk canceled while waiting on lock err = %v, want context.Canceled", err)
+	}
+	lockedBlobPath := filepath.Join(blobsDir, fmt.Sprintf("%d", lockedFile.NodeID))
+	if _, stErr := os.Stat(lockedBlobPath); !errors.Is(stErr, os.ErrNotExist) {
+		t.Fatalf("canceled locked WriteChunk created blob: %v", stErr)
+	}
+	if alloc, aErr := bs.AllocatedBytes(lockedFile.NodeID); aErr != nil || alloc != 0 {
+		t.Fatalf("AllocatedBytes(lockedFile) = (%d, %v), want (0, nil)", alloc, aErr)
+	}
+
+	// 2. Context canceled after writeAtFull (before BeginTx) removes the newly created orphan blob.
+	newFile := seedEvictTestFile(t, st, nil, RootNodeID, "cancel-before-tx", "orphan.bin", 4096, false)
+	txCtx, cancelTx := context.WithCancel(ctx)
+	bs.SetWriteFailureHookForTest(func(int64, int64) error {
+		cancelTx()
+		return nil
+	})
+	err := bs.WriteChunk(txCtx, newFile.NodeID, 0, bytes.Repeat([]byte("O"), 4096))
+	bs.SetWriteFailureHookForTest(nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("WriteChunk canceled before BeginTx err = %v, want context.Canceled", err)
+	}
+	newBlobPath := filepath.Join(blobsDir, fmt.Sprintf("%d", newFile.NodeID))
+	if _, stErr := os.Stat(newBlobPath); !errors.Is(stErr, os.ErrNotExist) {
+		t.Fatalf("orphan blob left on disk after canceled BeginTx: %v", stErr)
+	}
+	if alloc, aErr := bs.AllocatedBytes(newFile.NodeID); aErr != nil || alloc != 0 {
+		t.Fatalf("AllocatedBytes(newFile) = (%d, %v), want (0, nil)", alloc, aErr)
+	}
+	if bs.isBlobDurable(newFile.NodeID) {
+		t.Fatal("durableBlobs entry not cleared after orphan cleanup")
+	}
+
+	// 3. Pre-existing blob (newlyCreated == false) preserves chunk 0 when chunk 1 BeginTx is canceled.
+	existing := seedEvictTestFile(t, st, bs, RootNodeID, "cancel-existing", "keep0.bin", 2*ChunkSize, false)
+	txCtx2, cancelTx2 := context.WithCancel(ctx)
+	bs.SetWriteFailureHookForTest(func(int64, int64) error {
+		cancelTx2()
+		return nil
+	})
+	err = bs.WriteChunk(txCtx2, existing.NodeID, 1, bytes.Repeat([]byte("K"), 4096))
+	bs.SetWriteFailureHookForTest(nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("WriteChunk chunk 1 canceled before BeginTx err = %v, want context.Canceled", err)
+	}
+	if has0, hErr := bs.HasChunk(ctx, existing.NodeID, 0); hErr != nil || !has0 {
+		t.Fatalf("existing chunk 0 lost after chunk 1 cancel: (%v, %v)", has0, hErr)
+	}
+	if has1, hErr := bs.HasChunk(ctx, existing.NodeID, 1); hErr != nil || has1 {
+		t.Fatalf("chunk 1 unexpectedly recorded after cancel: (%v, %v)", has1, hErr)
+	}
+
+	// 4. VerifyFullHydrationMD5 with already-canceled ctx returns context.Canceled cleanly without purging chunks.
+	md5File := seedEvictTestFile(t, st, bs, RootNodeID, "cancel-md5", "md5.bin", 4096, false)
+	canceledCtx, cancelNow := context.WithCancel(ctx)
+	cancelNow()
+	if err := bs.VerifyFullHydrationMD5(canceledCtx, md5File.NodeID, "d41d8cd98f00b204e9800998ecf8427e"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("VerifyFullHydrationMD5(canceled) err = %v, want context.Canceled", err)
+	}
+	if has0, hErr := bs.HasChunk(ctx, md5File.NodeID, 0); hErr != nil || !has0 {
+		t.Fatalf("canceled VerifyFullHydrationMD5 purged chunk 0: (%v, %v)", has0, hErr)
+	}
+	var buf [16]byte
+	if n, rErr := (ctxReader{ctx: canceledCtx, r: bytes.NewReader([]byte("hello"))}).Read(buf[:]); n != 0 || !errors.Is(rErr, context.Canceled) {
+		t.Fatalf("ctxReader.Read(canceled) = (%d, %v), want (0, context.Canceled)", n, rErr)
 	}
 }
 

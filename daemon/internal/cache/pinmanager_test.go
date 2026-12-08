@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,7 +21,7 @@ type pinTestRig struct {
 	ev      *Evictor
 	hy      *Hydrator
 	pm      *PinManager
-	avail   int64
+	avail   atomic.Int64
 }
 
 func newPinTestRig(t *testing.T, cacheLimit, availBytes int64) *pinTestRig {
@@ -33,10 +33,10 @@ func newPinTestRig(t *testing.T, cacheLimit, availBytes int64) *pinTestRig {
 	rig := &pinTestRig{
 		fx:      fx,
 		fetcher: fetcher,
-		avail:   availBytes,
 	}
+	rig.avail.Store(availBytes)
 	dg := NewDiskGuard(DiskGuardOptions{
-		StatfsFn: func(string) (int64, error) { return rig.avail, nil },
+		StatfsFn: func(string) (int64, error) { return rig.avail.Load(), nil },
 	})
 	ev, err := NewEvictor(EvictorOptions{
 		Store:      fx.st,
@@ -179,6 +179,64 @@ func TestPinManager_PinLowDiskReserveRefused(t *testing.T) {
 	}
 	if len(rig.fx.dl.Calls()) != 0 {
 		t.Fatalf("unexpected downloads after low-disk refusal: %v", rig.fx.dl.Calls())
+	}
+
+	// Promoting an already-hydrated inherited-pinned item to a direct pin requires 0 extra
+	// bytes and must succeed even below the 2 GiB reserve, then survive ancestor unpin.
+	rig.avail.Store(10 * 1024 * 1024 * 1024)
+	ancDir := rig.fx.seedDir(t, ctx, store.RootNodeID, "LowDiskAnc", false)
+	child := rig.fx.seedRemoteFile(t, ctx, ancDir.NodeID, "inherited.bin", deterministicPayload(4096, 13), false, true)
+	if _, err := rig.pm.Pin(ctx, ancDir.NodeID); err != nil {
+		t.Fatalf("Pin(ancDir): %v", err)
+	}
+	waitUntil(t, 5*time.Second, "inherited child hydrated", func() bool {
+		ok, hErr := rig.fx.blobs.HasChunk(ctx, child.NodeID, 0)
+		return hErr == nil && ok
+	})
+
+	rig.avail.Store(512 * 1024 * 1024)
+	promRes, err := rig.pm.Pin(ctx, child.NodeID)
+	if err != nil || promRes.NoOp || promRes.EstimatedBytes != 0 || !promRes.AlreadyPinned || promRes.QueuedHydration {
+		t.Fatalf("Pin(inherited hydrated under low disk) = (%+v, %v), want AlreadyPinned direct promotion", promRes, err)
+	}
+	if gotChild, gErr := rig.fx.st.GetNode(ctx, child.NodeID); gErr != nil || !gotChild.DirectPin {
+		t.Fatalf("child DirectPin after promotion = (%+v, %v), want true", gotChild, gErr)
+	}
+	unpinAncRes, err := rig.pm.Unpin(ctx, ancDir.NodeID)
+	if err != nil || unpinAncRes.RemovedCount != 0 || unpinAncRes.KeptPinnedCount != 1 {
+		t.Fatalf("Unpin(ancDir) after child promotion = (%+v, %v), want Removed=0 KeptPinned=1", unpinAncRes, err)
+	}
+	assertHasChunks(t, ctx, rig.fx.blobs, child.NodeID, []bool{true})
+
+	// Pin and Unpin on trashed files/folders must return errors without mutating pins or blobs.
+	rig.avail.Store(10 * 1024 * 1024 * 1024)
+	trashedUnpinned := rig.fx.seedRemoteFile(t, ctx, store.RootNodeID, "trashed-unpinned.bin", deterministicPayload(4096, 14), false, true)
+	trashedPinned := rig.fx.seedRemoteFile(t, ctx, store.RootNodeID, "trashed-pinned.bin", deterministicPayload(4096, 15), true, true)
+	rig.fx.writeChunksWithOrder(t, ctx, trashedPinned, deterministicPayload(4096, 15), time.Now().UnixNano(), 1)
+	trashedDir := rig.fx.seedDir(t, ctx, store.RootNodeID, "TrashedDir", true)
+	for _, tid := range []int64{trashedUnpinned.NodeID, trashedPinned.NodeID, trashedDir.NodeID} {
+		if _, err := rig.fx.st.Writer().ExecContext(ctx, `UPDATE nodes SET trashed = 1 WHERE node_id = ?`, tid); err != nil {
+			t.Fatalf("trash node %d: %v", tid, err)
+		}
+	}
+	if _, err := rig.pm.Pin(ctx, trashedUnpinned.NodeID); err == nil {
+		t.Fatal("expected Pin(trashed file) error")
+	}
+	if got, _ := rig.fx.st.GetNode(ctx, trashedUnpinned.NodeID); got.DirectPin {
+		t.Fatal("Pin(trashed file) mutated DirectPin")
+	}
+	if _, err := rig.pm.Unpin(ctx, trashedPinned.NodeID); err == nil {
+		t.Fatal("expected Unpin(trashed file) error")
+	}
+	if got, _ := rig.fx.st.GetNode(ctx, trashedPinned.NodeID); !got.DirectPin {
+		t.Fatal("Unpin(trashed file) cleared DirectPin")
+	}
+	assertHasChunks(t, ctx, rig.fx.blobs, trashedPinned.NodeID, []bool{true})
+	if _, err := rig.pm.Unpin(ctx, trashedDir.NodeID); err == nil {
+		t.Fatal("expected Unpin(trashed dir) error")
+	}
+	if got, _ := rig.fx.st.GetNode(ctx, trashedDir.NodeID); !got.DirectPin {
+		t.Fatal("Unpin(trashed dir) cleared DirectPin")
 	}
 }
 
@@ -331,11 +389,11 @@ func TestPinManager_MoveSemanticsHydrationAndDemotion(t *testing.T) {
 		return cErr == nil && ok
 	})
 
-	// 2. Move unpinned subfolder containing a nested file into pinned folder -> hydrates automatically.
+	// 2. Move unpinned subfolder containing a nested file into pinned folder -> hydrates automatically without falsely setting RemainedPinned.
 	subDir := rig.fx.seedDir(t, ctx, unpinnedFolder.NodeID, "Sub", false)
 	subFile := rig.fx.seedRemoteFile(t, ctx, subDir.NodeID, "sub.bin", deterministicPayload(4096, 32), false, true)
 	effDirIn, err := rig.pm.MoveNode(ctx, subDir.NodeID, pinnedFolder.NodeID)
-	if err != nil || !effDirIn.EffectivelyPinned || !effDirIn.QueuedHydration {
+	if err != nil || !effDirIn.EffectivelyPinned || !effDirIn.QueuedHydration || effDirIn.RemainedPinned {
 		t.Fatalf("MoveNode(dir into pinned) = (%+v, %v)", effDirIn, err)
 	}
 	waitUntil(t, 5*time.Second, "moved-in dir file hydrated", func() bool {
@@ -391,6 +449,8 @@ func TestPinManager_MoveSemanticsHydrationAndDemotion(t *testing.T) {
 		cur, cErr := rig.ev.CleanUnpinnedAllocatedBytes(ctx)
 		return cErr == nil && cur <= rig.ev.LimitBytes()
 	})
+	assertHasChunks(t, ctx, rig.fx.blobs, subFile.NodeID, []bool{false})
+	assertHasChunks(t, ctx, rig.fx.blobs, mvIn.NodeID, []bool{true})
 	assertHasChunks(t, ctx, rig.fx.blobs, keepFile.NodeID, []bool{true})
 	assertHasChunks(t, ctx, rig.fx.blobs, directOut.NodeID, []bool{true})
 
@@ -563,5 +623,4 @@ func TestPinManager_ConcurrentRaceAndInspectBlocks(t *testing.T) {
 	if dirty, ancErr, pinned, err := rig.pm.inspectConcurrentEvictBlock(ctx, 999999); err != nil || dirty || ancErr != nil || pinned {
 		t.Fatalf("inspectConcurrentEvictBlock(missing) = (%v, %v, %v, %v)", dirty, ancErr, pinned, err)
 	}
-	_ = filepath.Clean(rig.fx.blobsDir)
 }
