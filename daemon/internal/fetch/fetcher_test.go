@@ -3,6 +3,8 @@ package fetch
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -802,5 +804,314 @@ func TestFetcher_MultiChunkReadFailsOnMidReadRevisionChange(t *testing.T) {
 	defer cancel2()
 	if n2, err2 := f.ReadAt(ctx2, revA, buf, store.ChunkSize-64); n2 != 0 || !errors.Is(err2, store.ErrStaleNodeVersion) || !errors.Is(err2, syscall.EIO) {
 		t.Fatalf("cached stale revA ReadAt = (%d, %v), want (0, ErrStaleNodeVersion + EIO)", n2, err2)
+	}
+}
+
+func setupFetcherOptsEnv(t *testing.T, opts Options) (*store.Store, *store.BlobStore, *Fetcher) {
+	t.Helper()
+	dir := t.TempDir()
+	dbPath, blobsDir := filepath.Join(dir, "index.db"), filepath.Join(dir, "blobs")
+	st, stErr := store.Open(dbPath)
+	blobs, bErr := store.NewBlobStore(blobsDir, st)
+	opts.Store, opts.Blobs = st, blobs
+	f, fErr := NewFetcher(opts)
+	if stErr != nil || bErr != nil || fErr != nil {
+		t.Fatalf("init fetcher test env: store=%v blobs=%v fetcher=%v", stErr, bErr, fErr)
+	}
+	t.Cleanup(func() {
+		f.Close()
+		_ = st.Close()
+	})
+	return st, blobs, f
+}
+
+func TestPrioritySem_PreemptionAndHeadroom(t *testing.T) {
+	t.Run("total_1_preempts_queued_background", func(t *testing.T) {
+		sem := newPrioritySem(1, 1)
+		t0, err := sem.Acquire(context.Background(), PriorityBackground)
+		if err != nil {
+			t.Fatalf("acquire bg0: %v", err)
+		}
+
+		var order []string
+		var orderMu sync.Mutex
+		done := make(chan error, 2)
+		enqueueWaiter := func(prio DownloadPriority, label string, qCount func() int) {
+			queued := make(chan struct{})
+			go func() {
+				w := sem.NewWaiter(prio)
+				close(queued)
+				tk, wErr := sem.AcquireWaiter(context.Background(), w)
+				if wErr == nil {
+					orderMu.Lock()
+					order = append(order, label)
+					orderMu.Unlock()
+					tk.Release()
+				}
+				done <- wErr
+			}()
+			<-queued
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				sem.mu.Lock()
+				n := qCount()
+				sem.mu.Unlock()
+				if n == 1 {
+					return
+				}
+				time.Sleep(time.Millisecond)
+			}
+			t.Fatalf("waiter %s did not park in queue", label)
+		}
+
+		enqueueWaiter(PriorityBackground, "bg1", func() int { return len(sem.backgroundQ) })
+		enqueueWaiter(PriorityInteractive, "int1", func() int { return len(sem.interactiveQ) })
+
+		t0.Release()
+		for i := range 2 {
+			if err := <-done; err != nil {
+				t.Fatalf("waiter %d err: %v", i, err)
+			}
+		}
+		if len(order) != 2 || order[0] != "int1" || order[1] != "bg1" {
+			t.Fatalf("acquisition order = %v, want [int1 bg1]", order)
+		}
+	})
+
+	t.Run("total_4_bg_2_leaves_immediate_interactive_headroom", func(t *testing.T) {
+		sem := newPrioritySem(4, 2)
+		bg1, err := sem.Acquire(context.Background(), PriorityBackground)
+		if err != nil {
+			t.Fatalf("bg1: %v", err)
+		}
+		bg2, err := sem.Acquire(context.Background(), PriorityBackground)
+		if err != nil {
+			t.Fatalf("bg2: %v", err)
+		}
+		defer bg1.Release()
+		defer bg2.Release()
+
+		// Third background must block because bgLimit=2, while 2 interactive acquire immediately.
+		bg3Ctx, bg3Cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer bg3Cancel()
+		if _, err := sem.Acquire(bg3Ctx, PriorityBackground); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("bg3 err = %v, want DeadlineExceeded while bgLimit full", err)
+		}
+
+		int1, err := sem.Acquire(context.Background(), PriorityInteractive)
+		if err != nil {
+			t.Fatalf("int1 while bg saturated: %v", err)
+		}
+		int2, err := sem.Acquire(context.Background(), PriorityInteractive)
+		if err != nil {
+			t.Fatalf("int2 while bg saturated: %v", err)
+		}
+		int1.Release()
+		int2.Release()
+	})
+}
+
+func TestFetcher_InteractivePromotesQueuedBackgroundFlight(t *testing.T) {
+	gate0 := make(chan struct{})
+	started0 := make(chan struct{})
+	var mu sync.Mutex
+	var downloadOrder []string
+
+	dl := stubRangeDownloader(func(dlCtx context.Context, driveID string, start, end int64) ([]byte, error) {
+		mu.Lock()
+		downloadOrder = append(downloadOrder, driveID)
+		mu.Unlock()
+		if driveID == "drv-p0" {
+			close(started0)
+			select {
+			case <-gate0:
+			case <-dlCtx.Done():
+				return nil, dlCtx.Err()
+			}
+		}
+		return deterministicBytes(3, start, end-start+1), nil
+	})
+
+	st, _, f := setupFetcherOptsEnv(t, Options{
+		Downloader:             dl,
+		MaxConcurrentDownloads: 1,
+		MaxBackgroundDownloads: 1,
+	})
+	n0 := seedRemoteFile(t, st, "drv-p0", "p0.bin", 64, true, true)
+	n1 := seedRemoteFile(t, st, "drv-p1", "p1.bin", 64, true, true)
+	n2 := seedRemoteFile(t, st, "drv-p2", "p2.bin", 64, true, true)
+
+	waitSemQ := func(desc string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			f.sem.mu.Lock()
+			ok := cond()
+			f.sem.mu.Unlock()
+			if ok {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+
+	errCh := make(chan error, 4)
+	go func() { errCh <- f.HydrateFile(context.Background(), n0, nil) }()
+	select {
+	case <-started0:
+	case <-time.After(2 * time.Second):
+		t.Fatal("drv-p0 download did not start")
+	}
+
+	// Enqueue p1 first and wait until it is visibly parked in backgroundQ before spawning p2.
+	go func() { errCh <- f.HydrateFile(context.Background(), n1, nil) }()
+	waitForFlightWaiters(t, f, chunkKey{nodeID: n1.NodeID, chunkIndex: 0}, 1)
+	waitSemQ("backgroundQ == 1 (p1 parked)", func() bool { return len(f.sem.backgroundQ) == 1 })
+
+	go func() { errCh <- f.HydrateFile(context.Background(), n2, nil) }()
+	waitForFlightWaiters(t, f, chunkKey{nodeID: n2.NodeID, chunkIndex: 0}, 1)
+	waitSemQ("backgroundQ == 2 (p1 and p2 parked)", func() bool { return len(f.sem.backgroundQ) == 2 })
+
+	// Interactive ReadAt joins queued background flight for n2 -> promotes n2 ahead of n1!
+	go func() {
+		buf := make([]byte, 64)
+		_, rErr := f.ReadAt(context.Background(), n2, buf, 0)
+		errCh <- rErr
+	}()
+	waitForFlightWaiters(t, f, chunkKey{nodeID: n2.NodeID, chunkIndex: 0}, 2)
+	waitSemQ("interactiveQ == 1 (p2 promoted)", func() bool { return len(f.sem.interactiveQ) == 1 })
+
+	close(gate0)
+	for i := range 4 {
+		if err := <-errCh; err != nil {
+			t.Fatalf("op %d failed: %v", i, err)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(downloadOrder) != 3 || downloadOrder[0] != "drv-p0" || downloadOrder[1] != "drv-p2" || downloadOrder[2] != "drv-p1" {
+		t.Fatalf("downloadOrder = %v, want [drv-p0 drv-p2 drv-p1]", downloadOrder)
+	}
+}
+
+func TestFetcher_HydrateFileAndErrorPropagation(t *testing.T) {
+	const multiSize = store.ChunkSize + 1024
+	fullData := deterministicBytes(71, 0, multiSize)
+	sum := md5.Sum(fullData)
+	goodMD5 := hex.EncodeToString(sum[:])
+
+	var written []string
+	var writtenMu sync.Mutex
+
+	dl := stubRangeDownloader(func(_ context.Context, driveID string, start, end int64) ([]byte, error) {
+		if driveID == "drv-corrupt" {
+			return bytes.Repeat([]byte("Z"), int(end-start+1)), nil
+		}
+		return append([]byte(nil), fullData[start:end+1]...), nil
+	})
+
+	st, blobs, f := setupFetcherOptsEnv(t, Options{
+		Downloader:             dl,
+		MaxConcurrentDownloads: 2,
+		OnChunkWritten: func(nodeID, chunkIdx int64) {
+			writtenMu.Lock()
+			written = append(written, fmt.Sprintf("%d:%d", nodeID, chunkIdx))
+			writtenMu.Unlock()
+		},
+	})
+
+	var nilCtx context.Context
+	if err := f.HydrateFile(nilCtx, store.Node{}, nil); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("HydrateFile(nil ctx) err = %v, want EINVAL", err)
+	}
+
+	// Skips dir, workspace stub, and empty file; rejects CanDownload=false with EACCES.
+	for _, skipNode := range []store.Node{
+		{NodeID: 2, IsDir: true},
+		{NodeID: 3, IsWorkspaceStub: true},
+		{NodeID: 4, CanDownload: true, Size: 0},
+	} {
+		if err := f.HydrateFile(context.Background(), skipNode, nil); err != nil {
+			t.Fatalf("HydrateFile skip node %+v err = %v", skipNode, err)
+		}
+	}
+	if err := f.HydrateFile(context.Background(), store.Node{NodeID: 5, CanDownload: false, Size: 64}, nil); !errors.Is(err, syscall.EACCES) {
+		t.Fatalf("CanDownload=false err = %v, want EACCES", err)
+	}
+	if err := f.HydrateFile(context.Background(), store.Node{NodeID: 6, Dirty: true, CanDownload: true, Size: 64}, nil); !errors.Is(err, store.ErrDirtyNode) {
+		t.Fatalf("Dirty=true err = %v, want store.ErrDirtyNode", err)
+	}
+
+	// Multi-chunk hydration + MD5 verification + OnChunkWritten + cache-hit TouchChunkAccess.
+	goodNode := upsertRevisionedFile(t, st, "drv-hydrate-ok", "ok.bin", multiSize, "rev-1", goodMD5)
+	if err := f.HydrateFile(context.Background(), goodNode, nil); err != nil {
+		t.Fatalf("HydrateFile goodNode: %v", err)
+	}
+	writtenMu.Lock()
+	if len(written) != 2 {
+		writtenMu.Unlock()
+		t.Fatalf("OnChunkWritten calls = %v, want 2", written)
+	}
+	writtenMu.Unlock()
+
+	// Cached ReadAt touches chunk access timestamp.
+	var origChunkTS int64
+	if err := st.Reader().QueryRowContext(context.Background(), `SELECT last_accessed FROM chunks WHERE node_id = ? AND chunk_index = 0`, goodNode.NodeID).Scan(&origChunkTS); err != nil {
+		t.Fatalf("query chunk ts: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	buf := make([]byte, 32)
+	if n, err := f.ReadAt(context.Background(), goodNode, buf, 0); err != nil || n != 32 {
+		t.Fatalf("cached ReadAt = (%d, %v)", n, err)
+	}
+	if err := st.FlushAccessTimes(context.Background()); err != nil {
+		t.Fatalf("FlushAccessTimes: %v", err)
+	}
+	var updatedChunkTS int64
+	if err := st.Reader().QueryRowContext(context.Background(), `SELECT last_accessed FROM chunks WHERE node_id = ? AND chunk_index = 0`, goodNode.NodeID).Scan(&updatedChunkTS); err != nil {
+		t.Fatalf("query updated chunk ts: %v", err)
+	}
+	if updatedChunkTS <= origChunkTS {
+		t.Fatalf("expected chunk 0 last_accessed to advance on cache hit: orig=%d updated=%d", origChunkTS, updatedChunkTS)
+	}
+
+	// MD5 mismatch purges chunks cleanly.
+	badNode := upsertRevisionedFile(t, st, "drv-corrupt", "bad.bin", 512, "rev-bad", goodMD5)
+	if err := f.HydrateFile(context.Background(), badNode, nil); !errors.Is(err, store.ErrChecksumMismatch) {
+		t.Fatalf("HydrateFile MD5 mismatch err = %v, want ErrChecksumMismatch", err)
+	}
+	if has, _ := blobs.HasChunk(context.Background(), badNode.NodeID, 0); has {
+		t.Fatal("corrupted chunk survived MD5 purge")
+	}
+
+	// preChunkCheck interruption stops before downloading second chunk.
+	stopNode := upsertRevisionedFile(t, st, "drv-precheck", "stop.bin", multiSize, "rev-s", "")
+	errPaused := errors.New("paused before chunk 1")
+	checks := 0
+	err := f.HydrateFile(context.Background(), stopNode, func() error {
+		checks++
+		if checks == 2 {
+			return errPaused
+		}
+		return nil
+	})
+	if !errors.Is(err, errPaused) {
+		t.Fatalf("preChunkCheck abort err = %v, want %v", err, errPaused)
+	}
+	has0, _ := blobs.HasChunk(context.Background(), stopNode.NodeID, 0)
+	has1, _ := blobs.HasChunk(context.Background(), stopNode.NodeID, 1)
+	if !has0 || has1 {
+		t.Fatalf("expected only chunk 0 hydrated before preChunkCheck abort, got (%v, %v)", has0, has1)
+	}
+
+	// ENOSPC during WriteChunk propagates unwrapped syscall.ENOSPC through mapReadError.
+	enospcNode := upsertRevisionedFile(t, st, "drv-enospc", "full.bin", 512, "rev-full", "")
+	blobs.SetWriteFailureHookForTest(func(int64, int64) error { return syscall.ENOSPC })
+	err = f.HydrateFile(context.Background(), enospcNode, nil)
+	blobs.SetWriteFailureHookForTest(nil)
+	if !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("HydrateFile ENOSPC err = %v, want syscall.ENOSPC", err)
 	}
 }

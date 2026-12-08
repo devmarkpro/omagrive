@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math"
 	"os"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -21,10 +22,11 @@ import (
 // and routing content reads through ContentReader (INV-FUSE-01..03).
 type DriveNode struct {
 	gofusefs.Inode
-	nodeID int64
-	store  *store.Store
-	reader ContentReader
-	logger *slog.Logger
+	nodeID  int64
+	store   *store.Store
+	reader  ContentReader
+	tracker OpenHandleTracker
+	logger  *slog.Logger
 }
 
 var (
@@ -52,12 +54,13 @@ var (
 	_ gofusefs.NodeMknoder       = (*DriveNode)(nil)
 )
 
-func newDriveNode(nodeID int64, st *store.Store, reader ContentReader, logger *slog.Logger) *DriveNode {
+func newDriveNode(nodeID int64, st *store.Store, reader ContentReader, tracker OpenHandleTracker, logger *slog.Logger) *DriveNode {
 	return &DriveNode{
-		nodeID: nodeID,
-		store:  st,
-		reader: reader,
-		logger: logger,
+		nodeID:  nodeID,
+		store:   st,
+		reader:  reader,
+		tracker: tracker,
+		logger:  logger,
 	}
 }
 
@@ -193,7 +196,7 @@ func (d *DriveNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut)
 		return nil, syscall.EIO
 	}
 	fillAttr(child, &out.Attr)
-	childOps := newDriveNode(child.NodeID, d.store, d.reader, d.logger)
+	childOps := newDriveNode(child.NodeID, d.store, d.reader, d.tracker, d.logger)
 	inode := d.NewInode(ctx, childOps, gofusefs.StableAttr{
 		Mode: childStableMode(child),
 		Ino:  uint64(child.NodeID),
@@ -240,7 +243,38 @@ func (d *DriveNode) Readdir(ctx context.Context) (gofusefs.DirStream, syscall.Er
 	return gofusefs.NewListDirStream(entries), 0
 }
 
-// Open permits read-only opens with page caching enabled and rejects write flags.
+type driveFileHandle struct {
+	node     *DriveNode
+	released atomic.Bool
+}
+
+var (
+	_ gofusefs.FileHandle   = (*driveFileHandle)(nil)
+	_ gofusefs.FileReader   = (*driveFileHandle)(nil)
+	_ gofusefs.FileFlusher  = (*driveFileHandle)(nil)
+	_ gofusefs.FileReleaser = (*driveFileHandle)(nil)
+)
+
+func (h *driveFileHandle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
+	return h.node.Read(ctx, h, dest, off)
+}
+
+func (h *driveFileHandle) Flush(ctx context.Context) syscall.Errno {
+	if ctx == nil {
+		return syscall.EINVAL
+	}
+	return 0
+}
+
+func (h *driveFileHandle) Release(_ context.Context) syscall.Errno {
+	if h.released.CompareAndSwap(false, true) && h.node != nil && h.node.tracker != nil {
+		h.node.tracker.OnRelease(h.node.nodeID)
+	}
+	return 0
+}
+
+// Open permits read-only opens with page caching enabled, notifies HandleTracker,
+// and rejects write flags.
 func (d *DriveNode) Open(ctx context.Context, flags uint32) (gofusefs.FileHandle, uint32, syscall.Errno) {
 	n, errno := d.loadActiveNode(ctx)
 	if errno != 0 {
@@ -252,7 +286,11 @@ func (d *DriveNode) Open(ctx context.Context, flags uint32) (gofusefs.FileHandle
 	if flags&(syscall.O_WRONLY|syscall.O_RDWR|syscall.O_APPEND|syscall.O_TRUNC) != 0 {
 		return nil, 0, writeErrno(n)
 	}
-	return nil, fuse.FOPEN_KEEP_CACHE, 0
+	fh := &driveFileHandle{node: d}
+	if d.tracker != nil {
+		d.tracker.OnOpen(d.nodeID)
+	}
+	return fh, fuse.FOPEN_KEEP_CACHE, 0
 }
 
 // Read serves file bytes or Workspace stub JSON via ContentReader.
@@ -274,16 +312,22 @@ func (d *DriveNode) Read(ctx context.Context, _ gofusefs.FileHandle, dest []byte
 	return fuse.ReadResultData(dest[:nr]), 0
 }
 
-// Flush is a no-op for M1 read-only file handles.
-func (d *DriveNode) Flush(ctx context.Context, _ gofusefs.FileHandle) syscall.Errno {
+// Flush delegates to FileFlusher on fh for open read-only handles.
+func (d *DriveNode) Flush(ctx context.Context, fh gofusefs.FileHandle) syscall.Errno {
 	if ctx == nil {
 		return syscall.EINVAL
+	}
+	if fl, ok := fh.(gofusefs.FileFlusher); ok {
+		return fl.Flush(ctx)
 	}
 	return 0
 }
 
-// Release is a no-op for M1 read-only file handles.
-func (d *DriveNode) Release(_ context.Context, _ gofusefs.FileHandle) syscall.Errno {
+// Release delegates to FileReleaser on fh so HandleTracker decrements once per handle.
+func (d *DriveNode) Release(ctx context.Context, fh gofusefs.FileHandle) syscall.Errno {
+	if fr, ok := fh.(gofusefs.FileReleaser); ok {
+		return fr.Release(ctx)
+	}
 	return 0
 }
 

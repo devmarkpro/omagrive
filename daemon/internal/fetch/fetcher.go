@@ -33,6 +33,8 @@ type Options struct {
 	Blobs                  *store.BlobStore
 	Downloader             RangeDownloader
 	MaxConcurrentDownloads int
+	MaxBackgroundDownloads int
+	OnChunkWritten         func(nodeID, chunkIndex int64)
 	Logger                 *slog.Logger
 }
 
@@ -78,6 +80,8 @@ type flight struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 	waiters  int
+	priority DownloadPriority
+	waiter   *semWaiter
 	canceled bool
 	done     chan struct{}
 	data     []byte // written strictly before close(done)
@@ -88,11 +92,12 @@ type flight struct {
 // Fetcher serves file byte ranges from the sparse BlobStore and coalesces
 // concurrent misses onto bounded 4 MiB aligned Drive Range downloads (INV-FUSE-03, INV-STORE-01).
 type Fetcher struct {
-	store      *store.Store
-	blobs      *store.BlobStore
-	downloader RangeDownloader
-	logger     *slog.Logger
-	sem        chan struct{}
+	store          *store.Store
+	blobs          *store.BlobStore
+	downloader     RangeDownloader
+	logger         *slog.Logger
+	sem            *prioritySem
+	onChunkWritten func(nodeID, chunkIndex int64)
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -111,10 +116,6 @@ func NewFetcher(opts Options) (*Fetcher, error) {
 	if opts.Blobs == nil {
 		return nil, errors.New("fetch.NewFetcher requires non-nil Blobs")
 	}
-	maxConc := opts.MaxConcurrentDownloads
-	if maxConc <= 0 {
-		maxConc = defaultMaxConcurrentDownloads
-	}
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, config.NewLoggerOptions(slog.LevelInfo)))
@@ -122,14 +123,15 @@ func NewFetcher(opts Options) (*Fetcher, error) {
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &Fetcher{
-		store:      opts.Store,
-		blobs:      opts.Blobs,
-		downloader: opts.Downloader,
-		logger:     logger,
-		sem:        make(chan struct{}, maxConc),
-		baseCtx:    baseCtx,
-		baseCancel: baseCancel,
-		flights:    make(map[chunkKey]*flight),
+		store:          opts.Store,
+		blobs:          opts.Blobs,
+		downloader:     opts.Downloader,
+		logger:         logger,
+		sem:            newPrioritySem(opts.MaxConcurrentDownloads, opts.MaxBackgroundDownloads),
+		onChunkWritten: opts.OnChunkWritten,
+		baseCtx:        baseCtx,
+		baseCancel:     baseCancel,
+		flights:        make(map[chunkKey]*flight),
 	}, nil
 }
 
@@ -208,11 +210,13 @@ func (f *Fetcher) ReadAt(ctx context.Context, node store.Node, dst []byte, offse
 		needInChunk := min(remaining, expectedChunkLen-inChunkStart)
 
 		sliceData, err := f.blobs.ReadChunkRangeExpected(ctx, node.NodeID, chunkIdx, inChunkStart, needInChunk, expect)
-		if err != nil {
+		if err == nil {
+			f.store.TouchChunkAccess(node.NodeID, chunkIdx, time.Now().UnixNano())
+		} else {
 			if !errors.Is(err, store.ErrChunkNotCached) {
 				return written, mapReadError(ctx, err, f.isClosed())
 			}
-			sliceData, err = f.fetchChunkSlice(ctx, node, chunkIdx, expectedChunkLen, inChunkStart, needInChunk)
+			sliceData, err = f.fetchChunkSlice(ctx, node, chunkIdx, expectedChunkLen, inChunkStart, needInChunk, PriorityInteractive)
 			if err != nil {
 				return written, err
 			}
@@ -229,6 +233,65 @@ func (f *Fetcher) ReadAt(ctx context.Context, node store.Node, dst []byte, offse
 	}
 
 	return written, nil
+}
+
+// HydrateFile downloads all missing 4 MiB chunks of node at PriorityBackground,
+// invokes preChunkCheck before each missing chunk, and verifies full-file MD5
+// when node.RemoteMD5 is non-empty (INV-DATA-04, INV-STORE-01).
+func (f *Fetcher) HydrateFile(ctx context.Context, node store.Node, preChunkCheck func() error) error {
+	if ctx == nil {
+		return fmt.Errorf("hydrate file: context must not be nil: %w", syscall.EINVAL)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if node.IsDir || node.IsWorkspaceStub {
+		return nil
+	}
+	if node.Dirty {
+		return fmt.Errorf("%w: node %d", store.ErrDirtyNode, node.NodeID)
+	}
+	if !node.CanDownload {
+		return fmt.Errorf("download disabled for node %d: %w", node.NodeID, syscall.EACCES)
+	}
+	if node.Size <= 0 {
+		return nil
+	}
+
+	missing, err := f.blobs.ListMissingChunkIndices(ctx, node.NodeID, node.Size)
+	if err != nil {
+		return err
+	}
+	for _, chunkIdx := range missing {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if preChunkCheck != nil {
+			if err := preChunkCheck(); err != nil {
+				return err
+			}
+		}
+		chunkStart := chunkIdx * store.ChunkSize
+		expectedChunkLen := min(store.ChunkSize, node.Size-chunkStart)
+		if _, err := f.fetchChunkSlice(ctx, node, chunkIdx, expectedChunkLen, 0, 0, PriorityBackground); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			return err
+		}
+	}
+
+	remaining, err := f.blobs.ListMissingChunkIndices(ctx, node.NodeID, node.Size)
+	if err != nil {
+		return err
+	}
+	if len(remaining) > 0 {
+		return fmt.Errorf("%w: node %d missing %d chunks after hydration", store.ErrIncompleteHydration, node.NodeID, len(remaining))
+	}
+	if md5Hex := strings.TrimSpace(node.RemoteMD5); md5Hex != "" {
+		return f.blobs.VerifyFullHydrationMD5(ctx, node.NodeID, md5Hex)
+	}
+	return nil
 }
 
 func (f *Fetcher) readStub(node store.Node, dst []byte, offset int64) (int, error) {
@@ -252,7 +315,7 @@ func (f *Fetcher) readStub(node store.Node, dst []byte, offset int64) (int, erro
 	return n, nil
 }
 
-func (f *Fetcher) fetchChunkSlice(ctx context.Context, node store.Node, chunkIdx, expectedChunkLen, inChunkStart, needInChunk int64) ([]byte, error) {
+func (f *Fetcher) fetchChunkSlice(ctx context.Context, node store.Node, chunkIdx, expectedChunkLen, inChunkStart, needInChunk int64, prio DownloadPriority) ([]byte, error) {
 	key := chunkKey{nodeID: node.NodeID, chunkIndex: chunkIdx}
 	wantStamp := stampFromNode(node)
 	expect := wantStamp.chunkExpectation()
@@ -260,6 +323,9 @@ func (f *Fetcher) fetchChunkSlice(ctx context.Context, node store.Node, chunkIdx
 	for {
 		cachedSlice, err := f.blobs.ReadChunkRangeExpected(ctx, node.NodeID, chunkIdx, inChunkStart, needInChunk, expect)
 		if err == nil {
+			if prio == PriorityInteractive {
+				f.store.TouchChunkAccess(node.NodeID, chunkIdx, time.Now().UnixNano())
+			}
 			return cachedSlice, nil
 		}
 		if !errors.Is(err, store.ErrChunkNotCached) {
@@ -282,6 +348,10 @@ func (f *Fetcher) fetchChunkSlice(ctx context.Context, node store.Node, chunkIdx
 					return nil, mapReadError(ctx, ctx.Err(), f.isClosed())
 				}
 			}
+			if prio == PriorityInteractive && existing.priority == PriorityBackground {
+				existing.priority = PriorityInteractive
+				f.sem.Promote(existing.waiter)
+			}
 			existing.waiters++
 			fl := existing
 			f.mu.Unlock()
@@ -299,12 +369,14 @@ func (f *Fetcher) fetchChunkSlice(ctx context.Context, node store.Node, chunkIdx
 
 		flightCtx, flightCancel := context.WithCancel(f.baseCtx)
 		fl := &flight{
-			key:     key,
-			ctx:     flightCtx,
-			cancel:  flightCancel,
-			waiters: 1,
-			done:    make(chan struct{}),
-			stamp:   wantStamp,
+			key:      key,
+			ctx:      flightCtx,
+			cancel:   flightCancel,
+			waiters:  1,
+			priority: prio,
+			waiter:   f.sem.NewWaiter(prio),
+			done:     make(chan struct{}),
+			stamp:    wantStamp,
 		}
 		f.flights[key] = fl
 		f.wg.Add(1)
@@ -361,7 +433,7 @@ func (f *Fetcher) runFlight(key chunkKey, fl *flight, expectedChunkLen int64) {
 	defer f.wg.Done()
 	defer fl.cancel()
 
-	data, err := f.downloadAndStoreChunk(fl.ctx, key, fl.stamp, expectedChunkLen)
+	data, err := f.downloadAndStoreChunk(fl.ctx, key, fl.stamp, expectedChunkLen, fl.waiter)
 	if err != nil {
 		fl.err = err
 	} else {
@@ -377,13 +449,12 @@ func (f *Fetcher) runFlight(key chunkKey, fl *flight, expectedChunkLen int64) {
 	close(fl.done)
 }
 
-func (f *Fetcher) downloadAndStoreChunk(ctx context.Context, key chunkKey, wantStamp nodeContentStamp, expectedChunkLen int64) ([]byte, error) {
-	select {
-	case f.sem <- struct{}{}:
-		defer func() { <-f.sem }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
+func (f *Fetcher) downloadAndStoreChunk(ctx context.Context, key chunkKey, wantStamp nodeContentStamp, expectedChunkLen int64, w *semWaiter) ([]byte, error) {
+	ticket, err := f.sem.AcquireWaiter(ctx, w)
+	if err != nil {
+		return nil, err
 	}
+	defer ticket.Release()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -440,6 +511,10 @@ func (f *Fetcher) downloadAndStoreChunk(ctx context.Context, key chunkKey, wantS
 	if err := f.blobs.WriteChunkExpected(ctx, key.nodeID, key.chunkIndex, chunk, expect); err != nil {
 		return nil, err
 	}
+	ticket.Release()
+	if f.onChunkWritten != nil {
+		f.onChunkWritten(key.nodeID, key.chunkIndex)
+	}
 	return chunk, nil
 }
 
@@ -454,7 +529,7 @@ func mapReadError(callerCtx context.Context, err error, fetcherClosed bool) erro
 		return fmt.Errorf("%s: %w", config.RedactString(err.Error()), syscall.EACCES)
 	}
 	if errors.Is(err, store.ErrNotFound) {
-		return fmt.Errorf("%s: %w", config.RedactString(err.Error()), syscall.ENOENT)
+		return fmt.Errorf("%w: %s: %w", store.ErrNotFound, config.RedactString(err.Error()), syscall.ENOENT)
 	}
 	if errors.Is(err, store.ErrStaleNodeVersion) {
 		return fmt.Errorf("%w: %w", store.ErrStaleNodeVersion, syscall.EIO)
@@ -465,8 +540,14 @@ func mapReadError(callerCtx context.Context, err error, fetcherClosed bool) erro
 	if !fetcherClosed && callerCtx.Err() != nil && errors.Is(callerCtx.Err(), context.Canceled) {
 		return fmt.Errorf("read canceled: %w", syscall.EINTR)
 	}
+	if errors.Is(err, syscall.ENOSPC) {
+		return err
+	}
 	if errors.Is(err, drive.ErrOffline) {
 		return fmt.Errorf("%w: %s: %w", drive.ErrOffline, config.RedactString(err.Error()), syscall.EIO)
+	}
+	if errors.Is(err, auth.ErrAccountMismatch) {
+		return fmt.Errorf("%w: %w: %s: %w", auth.ErrAccountMismatch, auth.ErrAuthRequired, config.RedactString(err.Error()), syscall.EIO)
 	}
 	if errors.Is(err, auth.ErrAuthRequired) {
 		return fmt.Errorf("%w: %s: %w", auth.ErrAuthRequired, config.RedactString(err.Error()), syscall.EIO)

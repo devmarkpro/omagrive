@@ -1,0 +1,460 @@
+package cache
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/devmarkpro/omagrive/daemon/internal/store"
+)
+
+// ChunkRef identifies a specific cached 4 MiB chunk to protect from immediate
+// sliding-window hole-punching during an active read or write cycle.
+type ChunkRef struct {
+	NodeID     int64
+	ChunkIndex int64
+}
+
+// EvictionStats reports allocated clean unpinned usage and reclaimed items from an Evict pass.
+type EvictionStats struct {
+	BeforeBytes      int64
+	AfterBytes       int64
+	EvictedBlobs     int
+	PunchedChunks    int
+	SkippedProtected int
+	FreedBytes       int64
+}
+
+// EvictorOptions configures the bounded LRU cache Evictor.
+type EvictorOptions struct {
+	Store      *store.Store
+	Blobs      *store.BlobStore
+	LimitBytes int64
+	Logger     *slog.Logger
+	RetryBase  time.Duration
+	RetryMax   time.Duration
+}
+
+// Evictor enforces the clean unpinned streaming cache cap measured in sparse
+// st_blocks * 512 (INV-STORE-03) while keeping pinned, dirty, and open-handle
+// files safe (INV-DATA-02).
+type Evictor struct {
+	cacheDeps
+	limitBytes atomic.Int64
+	retryBase  time.Duration
+	retryMax   time.Duration
+
+	evictMu sync.Mutex
+
+	openMu     sync.Mutex
+	openCounts map[int64]int
+	openEpoch  map[int64]uint64
+
+	trigMu         sync.Mutex
+	pendingProtect map[ChunkRef]struct{}
+
+	worker *cacheWorker
+}
+
+// NewEvictor validates dependencies and constructs an Evictor.
+func NewEvictor(opts EvictorOptions) (*Evictor, error) {
+	if opts.LimitBytes < 0 {
+		return nil, errors.New("cache.NewEvictor requires non-negative LimitBytes")
+	}
+	deps, err := validateCacheDeps("cache.NewEvictor", opts.Store, opts.Blobs, opts.Logger)
+	if err != nil {
+		return nil, err
+	}
+	retryBase := positiveOrDefault(opts.RetryBase, defaultOfflineRetryBase)
+	retryMax := max(positiveOrDefault(opts.RetryMax, defaultOfflineRetryMax), retryBase)
+
+	e := &Evictor{
+		cacheDeps:      deps,
+		retryBase:      retryBase,
+		retryMax:       retryMax,
+		openCounts:     make(map[int64]int),
+		openEpoch:      make(map[int64]uint64),
+		pendingProtect: make(map[ChunkRef]struct{}),
+		worker:         newCacheWorker(),
+	}
+	e.limitBytes.Store(opts.LimitBytes)
+	return e, nil
+}
+
+// SetLimitBytes updates the clean unpinned streaming cache limit and triggers
+// background eviction if the cap was lowered.
+func (e *Evictor) SetLimitBytes(limit int64) {
+	if limit < 0 {
+		limit = 0
+	}
+	prev := e.limitBytes.Swap(limit)
+	if limit < prev {
+		e.Trigger()
+	}
+}
+
+// LimitBytes returns the current clean unpinned streaming cache limit in bytes.
+func (e *Evictor) LimitBytes() int64 {
+	return e.limitBytes.Load()
+}
+
+// OnOpen records an active open handle for nodeID (implements fs.OpenHandleTracker).
+func (e *Evictor) OnOpen(nodeID int64) {
+	if nodeID <= store.RootNodeID {
+		return
+	}
+	e.openMu.Lock()
+	e.openCounts[nodeID]++
+	e.openEpoch[nodeID]++
+	e.openMu.Unlock()
+}
+
+// OnRelease decrements the open handle count for nodeID and triggers eviction
+// when the last handle closes so open-file overages can be reclaimed lazily.
+func (e *Evictor) OnRelease(nodeID int64) {
+	if nodeID <= store.RootNodeID {
+		return
+	}
+	e.openMu.Lock()
+	cur := e.openCounts[nodeID]
+	if cur <= 1 {
+		delete(e.openCounts, nodeID)
+		cur = 0
+	} else {
+		cur--
+		e.openCounts[nodeID] = cur
+	}
+	e.openMu.Unlock()
+	if cur == 0 {
+		e.Trigger()
+	}
+}
+
+// OpenCount returns the current number of open FUSE handles tracked for nodeID.
+func (e *Evictor) OpenCount(nodeID int64) int {
+	e.openMu.Lock()
+	defer e.openMu.Unlock()
+	return e.openCounts[nodeID]
+}
+
+func (e *Evictor) closedEpochSnapshot(nodeID int64) (uint64, bool) {
+	e.openMu.Lock()
+	defer e.openMu.Unlock()
+	if e.openCounts[nodeID] > 0 {
+		return 0, false
+	}
+	return e.openEpoch[nodeID], true
+}
+
+func (e *Evictor) isStillClosedAtEpoch(nodeID int64, epoch uint64) bool {
+	e.openMu.Lock()
+	defer e.openMu.Unlock()
+	return e.openCounts[nodeID] == 0 && e.openEpoch[nodeID] == epoch
+}
+
+// CleanUnpinnedAllocatedBytes sums st_blocks * 512 strictly across active clean,
+// unpinned, non-directory, non-stub files that have allocated blobs on disk
+// (INV-STORE-03), including leftover zero-chunk blobs from interrupted eviction.
+func (e *Evictor) CleanUnpinnedAllocatedBytes(ctx context.Context) (int64, error) {
+	if ctx == nil {
+		return 0, errors.New("clean unpinned allocated bytes: context must not be nil")
+	}
+	nodes, err := e.store.ListCleanUnpinnedNodes(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if len(nodes) == 0 {
+		return 0, nil
+	}
+	sizes, err := e.blobs.AllocatedBlobSizes()
+	if err != nil {
+		return 0, err
+	}
+	var total int64
+	for _, n := range nodes {
+		total += sizes[n.NodeID]
+	}
+	return total, nil
+}
+
+// Evict flushes access times and reclaims LRU clean unpinned closed blobs first,
+// followed by aggregate sliding-window hole-punching on open clean unpinned
+// files (skipping protect chunks) until usage is within limitBytes (INV-DATA-02).
+func (e *Evictor) Evict(ctx context.Context, protect ...ChunkRef) (EvictionStats, error) {
+	if ctx == nil {
+		return EvictionStats{}, errors.New("evict: context must not be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return EvictionStats{}, err
+	}
+
+	e.evictMu.Lock()
+	defer e.evictMu.Unlock()
+
+	if err := e.store.FlushAccessTimes(ctx); err != nil {
+		return EvictionStats{}, err
+	}
+
+	curBytes, err := e.CleanUnpinnedAllocatedBytes(ctx)
+	if err != nil {
+		return EvictionStats{}, err
+	}
+	stats := EvictionStats{
+		BeforeBytes: curBytes,
+		AfterBytes:  curBytes,
+	}
+	limit := e.limitBytes.Load()
+	if curBytes <= limit {
+		return stats, nil
+	}
+
+	if curBytes, err = e.evictClosedBlobsLocked(ctx, limit, curBytes, &stats); err != nil {
+		stats.AfterBytes = curBytes
+		return stats, err
+	}
+	if curBytes <= limit {
+		stats.AfterBytes = curBytes
+		return stats, nil
+	}
+
+	protectSet := make(map[ChunkRef]struct{}, len(protect))
+	for _, ref := range protect {
+		protectSet[ref] = struct{}{}
+	}
+	curBytes, err = e.punchOpenFileChunksLocked(ctx, limit, curBytes, protectSet, &stats)
+	stats.AfterBytes = curBytes
+	return stats, err
+}
+
+func (e *Evictor) accountReclaimedAndCheckLimit(ctx context.Context, limit, freed int64, curBytes, estBytes *int64, stats *EvictionStats) (bool, error) {
+	if freed > 0 {
+		stats.FreedBytes += freed
+		*estBytes -= freed
+	}
+	if *estBytes > limit {
+		return false, nil
+	}
+	actual, err := e.CleanUnpinnedAllocatedBytes(ctx)
+	if err != nil {
+		return false, err
+	}
+	*curBytes = actual
+	*estBytes = actual
+	return actual <= limit, nil
+}
+
+func (e *Evictor) evictableAllocatedNodes(ctx context.Context) ([]store.EvictionNodeCandidate, map[int64]int64, error) {
+	sizes, err := e.blobs.AllocatedBlobSizes()
+	if err != nil {
+		return nil, nil, err
+	}
+	cands, err := e.store.ListEvictableCleanUnpinnedNodes(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cands, sizes, nil
+}
+
+func (e *Evictor) evictClosedBlobsLocked(ctx context.Context, limit, curBytes int64, stats *EvictionStats) (int64, error) {
+	cands, sizes, err := e.evictableAllocatedNodes(ctx)
+	if err != nil {
+		return curBytes, err
+	}
+	estBytes := curBytes
+	for _, cand := range cands {
+		if err := ctx.Err(); err != nil {
+			return curBytes, err
+		}
+		if alloc, onDisk := sizes[cand.NodeID]; !onDisk || alloc <= 0 {
+			continue
+		}
+		epoch, closed := e.closedEpochSnapshot(cand.NodeID)
+		if !closed {
+			continue
+		}
+		freed, evicted, evErr := e.blobs.EvictCleanBlobIf(ctx, cand.NodeID, func() bool {
+			return e.isStillClosedAtEpoch(cand.NodeID, epoch)
+		})
+		if evErr != nil {
+			return curBytes, evErr
+		}
+		if !evicted {
+			continue
+		}
+		stats.EvictedBlobs++
+		if done, mErr := e.accountReclaimedAndCheckLimit(ctx, limit, freed, &curBytes, &estBytes, stats); mErr != nil || done {
+			return curBytes, mErr
+		}
+	}
+	if stats.EvictedBlobs > 0 {
+		return e.CleanUnpinnedAllocatedBytes(ctx)
+	}
+	return curBytes, nil
+}
+
+func (e *Evictor) reclaimOpenZeroChunkBlobsLocked(
+	ctx context.Context,
+	limit, curBytes int64,
+	chunks []store.EvictionChunkCandidate,
+	stats *EvictionStats,
+) (int64, bool, error) {
+	cands, sizes, err := e.evictableAllocatedNodes(ctx)
+	if err != nil {
+		return curBytes, false, err
+	}
+	hasChunks := make(map[int64]struct{}, len(chunks))
+	for _, c := range chunks {
+		hasChunks[c.NodeID] = struct{}{}
+	}
+
+	estBytes := curBytes
+	reclaimedAny := false
+	for _, cand := range cands {
+		if err := ctx.Err(); err != nil {
+			return curBytes, false, err
+		}
+		if _, hasChunk := hasChunks[cand.NodeID]; hasChunk || sizes[cand.NodeID] <= 0 {
+			continue
+		}
+		freed, reclaimed, rErr := e.blobs.ReclaimCleanZeroChunkBlob(ctx, cand.NodeID)
+		if rErr != nil {
+			return curBytes, false, rErr
+		}
+		if !reclaimed || freed <= 0 {
+			continue
+		}
+		reclaimedAny = true
+		stats.EvictedBlobs++
+		if done, mErr := e.accountReclaimedAndCheckLimit(ctx, limit, freed, &curBytes, &estBytes, stats); mErr != nil || done {
+			return curBytes, done, mErr
+		}
+	}
+	if reclaimedAny {
+		curBytes, err = e.CleanUnpinnedAllocatedBytes(ctx)
+		if err != nil {
+			return curBytes, false, err
+		}
+		return curBytes, curBytes <= limit, nil
+	}
+	return curBytes, false, nil
+}
+
+func (e *Evictor) punchOpenFileChunksLocked(
+	ctx context.Context,
+	limit, curBytes int64,
+	protectSet map[ChunkRef]struct{},
+	stats *EvictionStats,
+) (int64, error) {
+	chunks, err := e.store.ListEvictableCleanUnpinnedChunks(ctx)
+	if err != nil {
+		return curBytes, err
+	}
+	curBytes, done, err := e.reclaimOpenZeroChunkBlobsLocked(ctx, limit, curBytes, chunks, stats)
+	if err != nil || done {
+		return curBytes, err
+	}
+
+	estBytes := curBytes
+	for _, c := range chunks {
+		if err := ctx.Err(); err != nil {
+			return curBytes, err
+		}
+		if _, protected := protectSet[ChunkRef{NodeID: c.NodeID, ChunkIndex: c.ChunkIndex}]; protected {
+			stats.SkippedProtected++
+			continue
+		}
+		beforeAlloc, allocErr := e.blobs.AllocatedBytes(c.NodeID)
+		if allocErr != nil {
+			return curBytes, allocErr
+		}
+		if pErr := e.blobs.PunchHole(ctx, c.NodeID, c.ChunkIndex); pErr != nil {
+			if errors.Is(pErr, store.ErrDirtyNode) || errors.Is(pErr, store.ErrPinnedNode) || errors.Is(pErr, store.ErrPendingUpload) || errors.Is(pErr, store.ErrNotFound) {
+				continue
+			}
+			return curBytes, pErr
+		}
+		stats.PunchedChunks++
+		var freed int64
+		if afterAlloc, aErr := e.blobs.AllocatedBytes(c.NodeID); aErr == nil && beforeAlloc > afterAlloc {
+			freed = beforeAlloc - afterAlloc
+		}
+		if done, mErr := e.accountReclaimedAndCheckLimit(ctx, limit, freed, &curBytes, &estBytes, stats); mErr != nil || done {
+			return curBytes, mErr
+		}
+	}
+	if stats.PunchedChunks > 0 {
+		return e.CleanUnpinnedAllocatedBytes(ctx)
+	}
+	return curBytes, nil
+}
+
+// Start launches the background coalesced eviction worker.
+func (e *Evictor) Start(ctx context.Context) error {
+	return e.worker.start(ctx, "evictor", e.run)
+}
+
+// Stop cancels the background eviction worker and waits for any active pass to finish.
+func (e *Evictor) Stop() {
+	e.worker.stop(nil)
+}
+
+// Trigger queues an asynchronous coalesced eviction pass while protecting protect.
+func (e *Evictor) Trigger(protect ...ChunkRef) {
+	if len(protect) > 0 {
+		e.trigMu.Lock()
+		if len(e.pendingProtect) > 256 {
+			clear(e.pendingProtect)
+		}
+		for _, ref := range protect {
+			e.pendingProtect[ref] = struct{}{}
+		}
+		e.trigMu.Unlock()
+	}
+	e.worker.wake()
+}
+
+func (e *Evictor) drainProtect() []ChunkRef {
+	e.trigMu.Lock()
+	defer e.trigMu.Unlock()
+	if len(e.pendingProtect) == 0 {
+		return nil
+	}
+	refs := make([]ChunkRef, 0, len(e.pendingProtect))
+	for ref := range e.pendingProtect {
+		refs = append(refs, ref)
+	}
+	clear(e.pendingProtect)
+	return refs
+}
+
+func (e *Evictor) run(ctx context.Context) {
+	retryDelay := e.retryBase
+
+	for {
+		seq := e.worker.seq()
+		protect := e.drainProtect()
+		stats, err := e.Evict(ctx, protect...)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			e.logger.Warn("cache eviction failed", "error", err)
+			if !e.worker.waitIntervalOrWakeSince(ctx, retryDelay, seq) {
+				return
+			}
+			retryDelay = min(retryDelay*2, e.retryMax)
+			continue
+		}
+		retryDelay = e.retryBase
+		if stats.SkippedProtected > 0 && stats.AfterBytes > e.LimitBytes() &&
+			(len(protect) > 0 || stats.EvictedBlobs > 0 || stats.PunchedChunks > 0 || e.worker.seq() != seq) {
+			continue
+		}
+		if !e.worker.waitWakeOrDoneSince(ctx, seq) {
+			return
+		}
+	}
+}

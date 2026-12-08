@@ -369,7 +369,9 @@ func IsNetworkError(err error) bool {
 	}
 	var netErr net.Error
 	if errors.As(err, &netErr) {
-		return true
+		if _, isErrno := netErr.(syscall.Errno); !isErrno {
+			return true
+		}
 	}
 	for _, errno := range []syscall.Errno{
 		syscall.ECONNREFUSED,

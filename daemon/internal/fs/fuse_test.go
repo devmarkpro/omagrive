@@ -617,3 +617,123 @@ func TestFUSE_VerifierFailureReturnsEIO(t *testing.T) {
 		t.Fatalf("chunk cached despite verifier failure: (%v, %v)", has, hErr)
 	}
 }
+
+type testHandleTracker struct {
+	mu       sync.Mutex
+	counts   map[int64]int
+	opens    int
+	releases int
+}
+
+func newTestHandleTracker() *testHandleTracker {
+	return &testHandleTracker{counts: make(map[int64]int)}
+}
+
+func (tr *testHandleTracker) OnOpen(nodeID int64) {
+	tr.mu.Lock()
+	tr.counts[nodeID]++
+	tr.opens++
+	tr.mu.Unlock()
+}
+
+func (tr *testHandleTracker) OnRelease(nodeID int64) {
+	tr.mu.Lock()
+	tr.counts[nodeID]--
+	tr.releases++
+	tr.mu.Unlock()
+}
+
+func (tr *testHandleTracker) snapshot(nodeID int64) (count, opens, releases int) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	return tr.counts[nodeID], tr.opens, tr.releases
+}
+
+func TestFUSE_OpenHandleTrackerLifecycle(t *testing.T) {
+	requireFUSE(t)
+	_, _, st, blobs := setupFuseStorage(t)
+	mountpoint := t.TempDir()
+	f, fErr := fetch.NewFetcher(fetch.Options{
+		Store: st, Blobs: blobs,
+		Downloader: fakeRangeFunc(func(_ context.Context, _ string, _, _ int64) ([]byte, error) {
+			return []byte("tracked-open-content"), nil
+		}),
+	})
+	if fErr != nil {
+		t.Fatalf("NewFetcher: %v", fErr)
+	}
+	t.Cleanup(f.Close)
+
+	dir := insertNode(t, st, store.RootNodeID, "drv-track-dir", "Docs", "", "application/vnd.google-apps.folder", 0, true, false, true, true, true, "", "")
+	fileNode := insertNode(t, st, dir.NodeID, "drv-track-file", "track.bin", "", "application/octet-stream", 20, false, false, true, true, true, "", "")
+
+	tracker := newTestHandleTracker()
+	var mfs *MountedFS
+	registerMountCleanup(t, mountpoint, &mfs)
+	ctx, cancel := newTestShutdownContext()
+	defer cancel()
+	var err error
+	if mfs, err = Mount(ctx, MountOptions{Mountpoint: mountpoint, Store: st, Reader: f, HandleTracker: tracker, AccessFlushInterval: 100 * time.Millisecond}); err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+
+	// Opening/reading directory must NOT notify HandleTracker.
+	if entries, rErr := os.ReadDir(filepath.Join(mountpoint, "Docs")); rErr != nil || len(entries) != 1 {
+		t.Fatalf("ReadDir Docs = (%d, %v), want 1", len(entries), rErr)
+	}
+	if cnt, opens, releases := tracker.snapshot(dir.NodeID); cnt != 0 || opens != 0 || releases != 0 {
+		t.Fatalf("Opendir touched HandleTracker: count=%d opens=%d releases=%d", cnt, opens, releases)
+	}
+
+	// Two simultaneous opens on the same file increment count to 2.
+	p := filepath.Join(mountpoint, "Docs", "track.bin")
+	fh1, err := os.Open(p)
+	if err != nil {
+		t.Fatalf("open fh1: %v", err)
+	}
+	fh2, err := os.Open(p)
+	if err != nil {
+		_ = fh1.Close()
+		t.Fatalf("open fh2: %v", err)
+	}
+	if cnt, opens, _ := tracker.snapshot(fileNode.NodeID); cnt != 2 || opens != 2 {
+		_ = fh1.Close()
+		_ = fh2.Close()
+		t.Fatalf("after 2 simultaneous opens: count=%d opens=%d, want 2/2", cnt, opens)
+	}
+
+	buf := make([]byte, 20)
+	if n, rErr := io.ReadFull(fh1, buf); rErr != nil || n != 20 {
+		_ = fh1.Close()
+		_ = fh2.Close()
+		t.Fatalf("ReadFull fh1 = (%d, %v)", n, rErr)
+	}
+
+	waitCount := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if cnt, _, _ := tracker.snapshot(fileNode.NodeID); cnt == want {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		cnt, opens, releases := tracker.snapshot(fileNode.NodeID)
+		t.Fatalf("timed out waiting for open count = %d (got count=%d opens=%d releases=%d)", want, cnt, opens, releases)
+	}
+
+	if err := fh1.Close(); err != nil {
+		_ = fh2.Close()
+		t.Fatalf("close fh1: %v", err)
+	}
+	waitCount(1)
+
+	if err := fh2.Close(); err != nil {
+		t.Fatalf("close fh2: %v", err)
+	}
+	waitCount(0)
+
+	if _, opens, releases := tracker.snapshot(fileNode.NodeID); opens != 2 || releases != 2 {
+		t.Fatalf("final tracker totals: opens=%d releases=%d, want 2/2", opens, releases)
+	}
+}

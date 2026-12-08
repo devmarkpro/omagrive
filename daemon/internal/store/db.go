@@ -180,17 +180,23 @@ func (g *rwGate) releaseExclusive() {
 	g.mu.Unlock()
 }
 
+type chunkAccessKey struct {
+	nodeID     int64
+	chunkIndex int64
+}
+
 // Store owns the single-writer SQLite WAL connection and concurrent reader pool
 // (INV-STORE-02), plus coalesced access-time batching.
 type Store struct {
 	writer *sql.DB
 	reader *sql.DB
 
-	flushGate     chan struct{}
-	accessMu      sync.Mutex
-	pendingAccess map[int64]int64
-	nodeMu        [64]sync.Mutex
-	pinGate       *rwGate
+	flushGate          chan struct{}
+	accessMu           sync.Mutex
+	pendingAccess      map[int64]int64
+	pendingChunkAccess map[chunkAccessKey]int64
+	nodeMu             [64]sync.Mutex
+	pinGate            *rwGate
 
 	flushBeforeWriteHook    func(ctx context.Context) error
 	flushBeforeGateWaitHook func()
@@ -264,13 +270,14 @@ func Open(dbPath string) (*Store, error) {
 	closeGate <- struct{}{}
 
 	return &Store{
-		writer:        writer,
-		reader:        reader,
-		flushGate:     flushGate,
-		pendingAccess: make(map[int64]int64),
-		pinGate:       newRWGate(),
-		closeGate:     closeGate,
-		closeTimeout:  5 * time.Second,
+		writer:             writer,
+		reader:             reader,
+		flushGate:          flushGate,
+		pendingAccess:      make(map[int64]int64),
+		pendingChunkAccess: make(map[chunkAccessKey]int64),
+		pinGate:            newRWGate(),
+		closeGate:          closeGate,
+		closeTimeout:       5 * time.Second,
 	}, nil
 }
 
@@ -633,30 +640,48 @@ func (s *Store) LookupChild(ctx context.Context, parentID int64, localName strin
 	return n, nil
 }
 
-// ListChildren returns all active (non-trashed) children of parentID ordered deterministically.
-func (s *Store) ListChildren(ctx context.Context, parentID int64) ([]Node, error) {
-	rows, err := s.reader.QueryContext(
-		ctx,
-		`SELECT `+nodeSelectColumns+` FROM nodes WHERE parent_id = ? AND trashed = 0 ORDER BY local_name ASC, node_id ASC`,
-		parentID,
-	)
+func queryRows[T any](
+	ctx context.Context,
+	q queryRunner,
+	label, query string,
+	scanFn func(rowScanner) (T, error),
+	args ...any,
+) ([]T, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("%s: context must not be nil", label)
+	}
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, fmt.Errorf("list children of %d: %w", parentID, err)
+		return nil, fmt.Errorf("%s: %w", label, err)
 	}
 	defer func() { _ = rows.Close() }()
 
-	var out []Node
+	var out []T
 	for rows.Next() {
-		n, scanErr := scanNode(rows)
+		item, scanErr := scanFn(rows)
 		if scanErr != nil {
-			return nil, fmt.Errorf("scan child of %d: %w", parentID, scanErr)
+			return nil, fmt.Errorf("%s scan: %w", label, scanErr)
 		}
-		out = append(out, n)
+		out = append(out, item)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate children of %d: %w", parentID, err)
+		return nil, fmt.Errorf("%s iterate: %w", label, err)
 	}
 	return out, nil
+}
+
+func (s *Store) queryNodes(ctx context.Context, label, query string, args ...any) ([]Node, error) {
+	return queryRows(ctx, s.reader, label, query, scanNode, args...)
+}
+
+// ListChildren returns all active (non-trashed) children of parentID ordered deterministically.
+func (s *Store) ListChildren(ctx context.Context, parentID int64) ([]Node, error) {
+	return s.queryNodes(
+		ctx,
+		fmt.Sprintf("list children of %d", parentID),
+		`SELECT `+nodeSelectColumns+` FROM nodes WHERE parent_id = ? AND trashed = 0 ORDER BY local_name ASC, node_id ASC`,
+		parentID,
+	)
 }
 
 // InsertLocalNode inserts a node preserving its exact LocalName (used for local
