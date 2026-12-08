@@ -33,7 +33,10 @@ const (
 	defaultLowDiskRetryInterval = 15 * time.Second
 )
 
-var errHydrationPaused = errors.New("pin hydration paused")
+var (
+	errHydrationPaused   = errors.New("pin hydration paused")
+	errHydrationUnpinned = errors.New("pin hydration target unpinned")
+)
 
 // HydrationStatus captures the observable state of background pin hydration.
 type HydrationStatus struct {
@@ -100,6 +103,7 @@ type Hydrator struct {
 	deferred   map[int64]deferredFileState
 	verified   map[int64]hydrationStamp
 	passCancel context.CancelFunc
+	passDone   chan struct{}
 }
 
 func positiveOrDefault(d, fallback time.Duration) time.Duration {
@@ -170,6 +174,11 @@ func (h *Hydrator) Notify() {
 	h.worker.wake()
 }
 
+// Wake schedules a hydrator re-scan without clearing per-file error backoffs.
+func (h *Hydrator) Wake() {
+	h.worker.wake()
+}
+
 // SetPaused pauses or resumes background pin hydration without affecting
 // interactive FUSE reads.
 func (h *Hydrator) SetPaused(paused bool) {
@@ -213,21 +222,55 @@ func (h *Hydrator) setStatus(fn func(*HydrationStatus)) {
 	fn(&h.status)
 }
 
-func (h *Hydrator) beginPassCtx(parent context.Context) (context.Context, func()) {
-	passCtx, cancel := context.WithCancel(parent)
+// InterruptPassAndWait cancels any active hydration scan or download pass and
+// waits for that pass to exit without pausing future passes.
+func (h *Hydrator) InterruptPassAndWait(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("interrupt hydrator pass: context must not be nil")
+	}
+	h.mu.Lock()
+	cancel := h.passCancel
+	done := h.passDone
+	h.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done == nil {
+		return ctx.Err()
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (h *Hydrator) beginCycle(parent context.Context) (context.Context, func()) {
+	cycleCtx, cancel := context.WithCancel(parent)
+	done := make(chan struct{})
+	var once sync.Once
 	h.mu.Lock()
 	if h.paused {
 		cancel()
 	} else {
 		h.passCancel = cancel
+		h.passDone = done
 	}
 	h.mu.Unlock()
-	return passCtx, func() {
-		cancel()
-		h.mu.Lock()
-		h.passCancel = nil
-		h.mu.Unlock()
+	end := func() {
+		once.Do(func() {
+			cancel()
+			h.mu.Lock()
+			if h.passDone == done {
+				h.passCancel = nil
+				h.passDone = nil
+			}
+			h.mu.Unlock()
+			close(done)
+		})
 	}
+	return cycleCtx, end
 }
 
 func (h *Hydrator) run(ctx context.Context) {
@@ -263,10 +306,16 @@ func (h *Hydrator) run(ctx context.Context) {
 			continue
 		}
 
-		scan, scanErr := h.scanPinnedFiles(ctx, avail)
+		cycleCtx, endCycle := h.beginCycle(ctx)
+		scan, scanErr := h.scanPinnedFiles(cycleCtx, avail)
 		if scanErr != nil {
+			interrupted := cycleCtx.Err() != nil && ctx.Err() == nil
+			endCycle()
 			if ctx.Err() != nil {
 				return
+			}
+			if interrupted || h.isPaused() {
+				continue
 			}
 			h.logger.Warn("scan pinned files for hydration failed", "error", scanErr)
 			if !h.worker.waitIntervalOrWakeSince(ctx, offlineDelay, passSeq) {
@@ -276,6 +325,11 @@ func (h *Hydrator) run(ctx context.Context) {
 			continue
 		}
 		if len(scan.todo) == 0 {
+			interrupted := cycleCtx.Err() != nil && ctx.Err() == nil && !h.isPaused()
+			endCycle()
+			if interrupted {
+				continue
+			}
 			offlineDelay = h.offlineRetryBase
 			h.setStatus(func(st *HydrationStatus) {
 				st.State = HydrationIdle
@@ -305,8 +359,23 @@ func (h *Hydrator) run(ctx context.Context) {
 			st.PendingFiles = len(scan.todo) + scan.deferredCount
 		})
 
-		offlineDelay = h.hydrateBatch(ctx, passSeq, scan.todo, scan.hydratedCount, scan.deferredCount, offlineDelay)
+		offlineDelay = h.hydrateBatch(ctx, cycleCtx, endCycle, passSeq, scan.todo, scan.hydratedCount, scan.deferredCount, offlineDelay)
 	}
+}
+
+func (h *Hydrator) checkStillPinned(ctx context.Context, nodeID int64) error {
+	direct, inherited, err := h.store.IsEffectivelyPinned(ctx, nodeID)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && !direct && !inherited) {
+		return errHydrationUnpinned
+	}
+	return err
+}
+
+func (h *Hydrator) clearNodeTracking(nodeID int64) {
+	h.mu.Lock()
+	delete(h.deferred, nodeID)
+	delete(h.verified, nodeID)
+	h.mu.Unlock()
 }
 
 func (h *Hydrator) markHydrated(file store.Node) {
@@ -444,21 +513,44 @@ func isGlobalHydrationError(err error) bool {
 		drive.IsNetworkError(err)
 }
 
-func (h *Hydrator) hydrateBatch(ctx context.Context, passSeq uint64, todo []store.Node, hydratedCount, deferredCount int, offlineDelay time.Duration) time.Duration {
-	passCtx, endPass := h.beginPassCtx(ctx)
-	defer endPass()
+func (h *Hydrator) skipUnpinnedFile(nodeID int64, pending int) {
+	h.clearNodeTracking(nodeID)
+	h.setStatus(func(st *HydrationStatus) {
+		st.PendingFiles = pending
+	})
+}
+
+func (h *Hydrator) hydrateBatch(ctx, cycleCtx context.Context, endCycle func(), passSeq uint64, todo []store.Node, hydratedCount, deferredCount int, offlineDelay time.Duration) time.Duration {
+	defer endCycle()
 
 	for i, file := range todo {
-		if h.isPaused() || ctx.Err() != nil {
+		if h.isPaused() || cycleCtx.Err() != nil || ctx.Err() != nil {
 			return offlineDelay
+		}
+		pending := len(todo) - (i + 1) + deferredCount
+		if pinErr := h.checkStillPinned(cycleCtx, file.NodeID); pinErr != nil {
+			if errors.Is(pinErr, errHydrationUnpinned) {
+				h.skipUnpinnedFile(file.NodeID, pending)
+				continue
+			}
+			if h.isPaused() || cycleCtx.Err() != nil || ctx.Err() != nil {
+				return offlineDelay
+			}
+			h.logger.Warn("deferring pinned file after pin-state check failure", "node_id", file.NodeID, "error", config.RedactString(pinErr.Error()))
+			h.deferFile(file)
+			deferredCount++
+			continue
 		}
 
 		preChunkCheck := func() error {
 			if h.isPaused() {
 				return errHydrationPaused
 			}
-			if err := ctx.Err(); err != nil {
+			if err := cycleCtx.Err(); err != nil {
 				return err
+			}
+			if pinErr := h.checkStillPinned(cycleCtx, file.NodeID); pinErr != nil {
+				return pinErr
 			}
 			curAvail, ok, spaceErr := h.diskGuard.CheckLowWater(h.blobsDir)
 			if spaceErr != nil {
@@ -473,11 +565,17 @@ func (h *Hydrator) hydrateBatch(ctx context.Context, passSeq uint64, todo []stor
 			return nil
 		}
 
-		err := h.fetcher.HydrateFile(passCtx, file, preChunkCheck)
+		err := h.fetcher.HydrateFile(cycleCtx, file, preChunkCheck)
 		if err == nil {
+			if cycleCtx.Err() != nil || h.checkStillPinned(cycleCtx, file.NodeID) != nil {
+				h.skipUnpinnedFile(file.NodeID, pending)
+				if cycleCtx.Err() != nil {
+					return offlineDelay
+				}
+				continue
+			}
 			h.markHydrated(file)
 			hydratedCount++
-			pending := len(todo) - (i + 1) + deferredCount
 			h.setStatus(func(st *HydrationStatus) {
 				st.HydratedFiles = hydratedCount
 				st.PendingFiles = pending
@@ -486,11 +584,15 @@ func (h *Hydrator) hydrateBatch(ctx context.Context, passSeq uint64, todo []stor
 			continue
 		}
 
-		if h.isPaused() || errors.Is(err, errHydrationPaused) || ctx.Err() != nil {
+		if errors.Is(err, errHydrationUnpinned) {
+			h.skipUnpinnedFile(file.NodeID, pending)
+			continue
+		}
+		if h.isPaused() || errors.Is(err, errHydrationPaused) || cycleCtx.Err() != nil || ctx.Err() != nil {
 			return offlineDelay
 		}
 		if isGlobalHydrationError(err) {
-			endPass()
+			endCycle()
 			return h.handleGlobalHydrationError(ctx, passSeq, err, offlineDelay)
 		}
 

@@ -10,18 +10,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"golang.org/x/oauth2"
+	"golang.org/x/sys/unix"
 
 	"github.com/devmarkpro/omagrive/daemon/internal/cache"
 	"github.com/devmarkpro/omagrive/daemon/internal/config"
@@ -280,14 +284,17 @@ func TestFUSE_DaemonLifecycle(t *testing.T) {
 	}
 
 	// Phase 2: restart offline -> cached tree and cached hello.txt remain readable without network.
-	offlineClient := &http.Client{
+	runOnce(newOfflineHTTPClient(), false)
+}
+
+func newOfflineHTTPClient() *http.Client {
+	return &http.Client{
 		Transport: &http.Transport{
 			DialContext: func(_ context.Context, network, _ string) (net.Conn, error) {
 				return nil, &net.OpError{Op: "dial", Net: network, Err: errors.New("offline")}
 			},
 		},
 	}
-	runOnce(offlineClient, false)
 }
 
 func hijackAndCloseConn(w http.ResponseWriter) {
@@ -499,38 +506,54 @@ func TestFUSE_RemoteRevisionMismatchDoesNotCache(t *testing.T) {
 	}
 }
 
-func newMultiFileMockDrive(t *testing.T, files map[string][]byte) *httptest.Server {
+type mockDriveTreeItem struct {
+	ID          string
+	Name        string
+	MimeType    string
+	Parents     []string
+	WebViewLink string
+	Body        []byte
+}
+
+func newMockDriveTreeServer(t *testing.T, rootID string, items []mockDriveTreeItem) *httptest.Server {
 	t.Helper()
 	type fileMeta struct {
 		ID           string          `json:"id"`
 		Name         string          `json:"name"`
 		MimeType     string          `json:"mimeType"`
 		Parents      []string        `json:"parents"`
-		Size         string          `json:"size"`
-		MD5Checksum  string          `json:"md5Checksum"`
-		HeadRevID    string          `json:"headRevisionId"`
+		Size         string          `json:"size,omitempty"`
+		MD5Checksum  string          `json:"md5Checksum,omitempty"`
+		HeadRevID    string          `json:"headRevisionId,omitempty"`
+		WebViewLink  string          `json:"webViewLink,omitempty"`
 		ModifiedTime string          `json:"modifiedTime"`
 		Capabilities map[string]bool `json:"capabilities"`
 	}
-	byID := make(map[string]fileMeta, len(files))
-	dataByID := make(map[string][]byte, len(files))
-	var list []fileMeta
-	for name, body := range files {
-		id := "id-" + name
-		sum := md5.Sum(body) // #nosec G401 -- matches Google Drive v3 md5Checksum
+	byID := make(map[string]fileMeta, len(items))
+	dataByID := make(map[string][]byte, len(items))
+	list := make([]fileMeta, 0, len(items))
+	for _, it := range items {
+		mime := it.MimeType
+		if mime == "" {
+			mime = "application/octet-stream"
+		}
 		meta := fileMeta{
-			ID:           id,
-			Name:         name,
-			MimeType:     "application/octet-stream",
-			Parents:      []string{"root-id"},
-			Size:         strconv.Itoa(len(body)),
-			MD5Checksum:  hex.EncodeToString(sum[:]),
-			HeadRevID:    "rev-1",
+			ID:           it.ID,
+			Name:         it.Name,
+			MimeType:     mime,
+			Parents:      it.Parents,
+			WebViewLink:  it.WebViewLink,
 			ModifiedTime: "2026-01-01T00:00:00Z",
 			Capabilities: map[string]bool{"canDownload": true, "canEdit": true, "canTrash": true},
 		}
-		byID[id] = meta
-		dataByID[id] = body
+		if mime != drive.MimeTypeFolder && !strings.HasPrefix(mime, "application/vnd.google-apps.") {
+			sum := md5.Sum(it.Body) // #nosec G401 -- matches Google Drive v3 md5Checksum
+			meta.Size = strconv.Itoa(len(it.Body))
+			meta.MD5Checksum = hex.EncodeToString(sum[:])
+			meta.HeadRevID = "rev-1"
+			dataByID[it.ID] = it.Body
+		}
+		byID[it.ID] = meta
 		list = append(list, meta)
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -539,9 +562,7 @@ func newMultiFileMockDrive(t *testing.T, files map[string][]byte) *httptest.Serv
 		case r.URL.Path == "/drive/v3/changes/startPageToken":
 			_ = json.NewEncoder(w).Encode(map[string]any{"startPageToken": "tok-1"})
 		case r.URL.Path == "/drive/v3/files/root":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id": "root-id", "name": "My Drive", "mimeType": drive.MimeTypeFolder,
-			})
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": rootID, "name": "My Drive", "mimeType": drive.MimeTypeFolder})
 		case r.URL.Path == "/drive/v3/files":
 			_ = json.NewEncoder(w).Encode(map[string]any{"files": list})
 		case strings.HasPrefix(r.URL.Path, "/drive/v3/files/"):
@@ -580,6 +601,77 @@ func newMultiFileMockDrive(t *testing.T, files map[string][]byte) *httptest.Serv
 	return srv
 }
 
+func newMultiFileMockDrive(t *testing.T, files map[string][]byte) *httptest.Server {
+	t.Helper()
+	items := make([]mockDriveTreeItem, 0, len(files))
+	for name, body := range files {
+		items = append(items, mockDriveTreeItem{
+			ID:      "id-" + name,
+			Name:    name,
+			Parents: []string{"root-id"},
+			Body:    body,
+		})
+	}
+	return newMockDriveTreeServer(t, "root-id", items)
+}
+
+func deterministicPattern(n int, seed byte) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte((i*17 + int(seed)) % 251)
+	}
+	return b
+}
+
+func newPermissiveMockDiskGuard() *cache.DiskGuard {
+	return cache.NewDiskGuard(cache.DiskGuardOptions{
+		StatfsFn: func(string) (int64, error) { return 10 * 1024 * 1024 * 1024, nil },
+	})
+}
+
+func statMountNodeID(t *testing.T, path string) int64 {
+	t.Helper()
+	var st unix.Stat_t
+	if err := unix.Stat(path, &st); err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	return int64(st.Ino)
+}
+
+func openTestStoreAndBlobs(t *testing.T, paths config.Paths, acctID string) (*store.Store, *store.BlobStore) {
+	t.Helper()
+	dbPath, err := paths.IndexDBPath(acctID)
+	if err != nil {
+		t.Fatalf("IndexDBPath: %v", err)
+	}
+	blobsDir, err := paths.BlobsDir(acctID)
+	if err != nil {
+		t.Fatalf("BlobsDir: %v", err)
+	}
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	blobs, err := store.NewBlobStore(blobsDir, st)
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("NewBlobStore: %v", err)
+	}
+	return st, blobs
+}
+
+func streamAndVerifyFiles(t *testing.T, mountDir string, items map[string][]byte) {
+	t.Helper()
+	for _, name := range slices.Sorted(maps.Keys(items)) {
+		want := items[name]
+		got, readErr := os.ReadFile(filepath.Join(mountDir, name))
+		if readErr != nil || !bytes.Equal(got, want) {
+			t.Fatalf("read %s through FUSE: len=%d err=%v match=%v", name, len(got), readErr, bytes.Equal(got, want))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 func pollDaemonCond(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
 	t.Helper()
 	if cond() {
@@ -601,23 +693,74 @@ func pollDaemonCond(t *testing.T, timeout time.Duration, desc string, cond func(
 	}
 }
 
+type mountedCacheDaemon struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	handle *testDaemonHandle
+	crawl  <-chan daemonCrawlOutcome
+	ev     *cache.Evictor
+	hy     *cache.Hydrator
+	pm     *cache.PinManager
+}
+
+func startCacheTestDaemon(t *testing.T, mountDir string, srv *httptest.Server, streamLimit int64, mockDG *cache.DiskGuard) *mountedCacheDaemon {
+	t.Helper()
+	evCh := make(chan *cache.Evictor, 1)
+	hyCh := make(chan *cache.Hydrator, 1)
+	pmCh := make(chan *cache.PinManager, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	h, mounted, crawl := startTestDaemon(t, ctx, cancel, mountDir, &daemonHooks{
+		driveEndpoint:     srv.URL,
+		httpClient:        srv.Client(),
+		cacheLimitBytes:   streamLimit,
+		diskGuard:         mockDG,
+		accessFlushPeriod: 35 * time.Millisecond,
+		onCacheReady: func(ev *cache.Evictor, hy *cache.Hydrator) {
+			evCh <- ev
+			hyCh <- hy
+		},
+		onPinManagerReady: func(pm *cache.PinManager) {
+			pmCh <- pm
+		},
+	})
+	waitDaemonMounted(t, h, mounted)
+	return &mountedCacheDaemon{
+		ctx:    ctx,
+		cancel: cancel,
+		handle: h,
+		crawl:  crawl,
+		ev:     <-evCh,
+		hy:     <-hyCh,
+		pm:     <-pmCh,
+	}
+}
+
+func startOfflineTestDaemon(t *testing.T, mountDir, endpoint string, streamLimit int64, mockDG *cache.DiskGuard, offlineBase time.Duration) (context.CancelFunc, *testDaemonHandle) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	h, mounted, _ := startTestDaemon(t, ctx, cancel, mountDir, &daemonHooks{
+		driveEndpoint:   endpoint,
+		httpClient:      newOfflineHTTPClient(),
+		cacheLimitBytes: streamLimit,
+		diskGuard:       mockDG,
+		offlineBase:     offlineBase,
+	})
+	waitDaemonMounted(t, h, mounted)
+	return cancel, h
+}
+
 func TestFUSE_PinnedHydrationAndStreamingEviction(t *testing.T) {
 	requireDaemonFUSE(t)
 
-	pattern := func(n int, seed byte) []byte {
-		b := make([]byte, n)
-		for i := range b {
-			b[i] = byte((i*17 + int(seed)) % 251)
-		}
-		return b
-	}
 	files := map[string][]byte{
-		"pinned.bin":  pattern(7*1024*1024, 1),
-		"stream1.bin": pattern(3*1024*1024, 2),
-		"stream2.bin": pattern(3*1024*1024, 3),
-		"stream3.bin": pattern(3*1024*1024, 4),
-		"open1.bin":   pattern(2*int(store.ChunkSize), 5),
-		"open2.bin":   pattern(2*int(store.ChunkSize), 6),
+		"pinned.bin":  deterministicPattern(7*1024*1024, 1),
+		"stream1.bin": deterministicPattern(3*1024*1024, 2),
+		"stream2.bin": deterministicPattern(3*1024*1024, 3),
+		"stream3.bin": deterministicPattern(3*1024*1024, 4),
+		"open1.bin":   deterministicPattern(2*int(store.ChunkSize), 5),
+		"open2.bin":   deterministicPattern(2*int(store.ChunkSize), 6),
 	}
 	srv := newMultiFileMockDrive(t, files)
 
@@ -627,32 +770,14 @@ func TestFUSE_PinnedHydrationAndStreamingEviction(t *testing.T) {
 	seedAuthenticatedAccount(t, paths, acctID, "m2@example.com")
 
 	const streamLimit int64 = 6 * 1024 * 1024
-	mockDG := cache.NewDiskGuard(cache.DiskGuardOptions{
-		StatfsFn: func(string) (int64, error) { return 10 * 1024 * 1024 * 1024, nil },
-	})
+	mockDG := newPermissiveMockDiskGuard()
 
 	// Phase 1: Initial crawl populates SQLite metadata for all files.
-	ctx1, cancel1 := context.WithCancel(context.Background())
-	defer cancel1()
-	h1, mounted1, crawl1 := startTestDaemon(t, ctx1, cancel1, mountDir, &daemonHooks{
-		driveEndpoint:     srv.URL,
-		httpClient:        srv.Client(),
-		cacheLimitBytes:   streamLimit,
-		diskGuard:         mockDG,
-		accessFlushPeriod: 35 * time.Millisecond,
-	})
-	waitDaemonMounted(t, h1, mounted1)
-	waitDaemonCrawl(t, crawl1, len(files))
-	h1.waitCleanExit(t, cancel1, mountDir)
+	d1 := startCacheTestDaemon(t, mountDir, srv, streamLimit, mockDG)
+	waitDaemonCrawl(t, d1.crawl, len(files))
+	d1.handle.waitCleanExit(t, d1.cancel, mountDir)
 
-	dbPath, err := paths.IndexDBPath(acctID)
-	if err != nil {
-		t.Fatalf("IndexDBPath: %v", err)
-	}
-	st, err := store.Open(dbPath)
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
+	st, _ := openTestStoreAndBlobs(t, paths, acctID)
 	pinnedNode, err := st.GetByDriveID(context.Background(), "id-pinned.bin")
 	if err != nil {
 		_ = st.Close()
@@ -667,43 +792,23 @@ func TestFUSE_PinnedHydrationAndStreamingEviction(t *testing.T) {
 	}
 
 	// Phase 2: Warm daemon startup hydrates pinned.bin (> cap) and bounds streamed unpinned reads.
-	evCh := make(chan *cache.Evictor, 1)
-	hyCh := make(chan *cache.Hydrator, 1)
-	ctx2, cancel2 := context.WithCancel(context.Background())
-	defer cancel2()
-	h2, mounted2, _ := startTestDaemon(t, ctx2, cancel2, mountDir, &daemonHooks{
-		driveEndpoint:     srv.URL,
-		httpClient:        srv.Client(),
-		cacheLimitBytes:   streamLimit,
-		diskGuard:         mockDG,
-		accessFlushPeriod: 35 * time.Millisecond,
-		onCacheReady: func(ev *cache.Evictor, hy *cache.Hydrator) {
-			evCh <- ev
-			hyCh <- hy
-		},
-	})
-	waitDaemonMounted(t, h2, mounted2)
-	ev := <-evCh
-	hy := <-hyCh
-
+	d2 := startCacheTestDaemon(t, mountDir, srv, streamLimit, mockDG)
 	pollDaemonCond(t, 10*time.Second, "startup hydration of pinned.bin", func() bool {
-		st := hy.Status()
+		st := d2.hy.Status()
 		return st.State == cache.HydrationIdle && st.HydratedFiles == 1 && st.PendingFiles == 0
 	})
-	if cur, err := ev.CleanUnpinnedAllocatedBytes(context.Background()); err != nil || cur != 0 {
+	if cur, err := d2.ev.CleanUnpinnedAllocatedBytes(context.Background()); err != nil || cur != 0 {
 		t.Fatalf("CleanUnpinnedAllocatedBytes before reads = (%d, %v), want 0 (pinned is exempt)", cur, err)
 	}
 
-	for _, name := range []string{"stream1.bin", "stream2.bin", "stream3.bin"} {
-		got, readErr := os.ReadFile(filepath.Join(mountDir, name))
-		if readErr != nil || !bytes.Equal(got, files[name]) {
-			t.Fatalf("read %s through FUSE: len=%d err=%v match=%v", name, len(got), readErr, bytes.Equal(got, files[name]))
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	streamAndVerifyFiles(t, mountDir, map[string][]byte{
+		"stream1.bin": files["stream1.bin"],
+		"stream2.bin": files["stream2.bin"],
+		"stream3.bin": files["stream3.bin"],
+	})
 
 	pollDaemonCond(t, 10*time.Second, "evictor enforces clean unpinned cap on closed files", func() bool {
-		cur, err := ev.CleanUnpinnedAllocatedBytes(context.Background())
+		cur, err := d2.ev.CleanUnpinnedAllocatedBytes(context.Background())
 		return err == nil && cur > 0 && cur <= streamLimit
 	})
 
@@ -738,27 +843,15 @@ func TestFUSE_PinnedHydrationAndStreamingEviction(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	pollDaemonCond(t, 10*time.Second, "sliding-window hole punching bounds concurrent open files", func() bool {
-		cur, err := ev.CleanUnpinnedAllocatedBytes(context.Background())
+		cur, err := d2.ev.CleanUnpinnedAllocatedBytes(context.Background())
 		return err == nil && cur > 0 && cur <= streamLimit
 	})
 	_ = fh1.Close()
 	_ = fh2.Close()
 
-	h2.waitCleanExit(t, cancel2, mountDir)
+	d2.handle.waitCleanExit(t, d2.cancel, mountDir)
 
-	blobsDir, err := paths.BlobsDir(acctID)
-	if err != nil {
-		t.Fatalf("BlobsDir: %v", err)
-	}
-	stCheck, err := store.Open(dbPath)
-	if err != nil {
-		t.Fatalf("reopen store: %v", err)
-	}
-	blobsCheck, err := store.NewBlobStore(blobsDir, stCheck)
-	if err != nil {
-		_ = stCheck.Close()
-		t.Fatalf("NewBlobStore: %v", err)
-	}
+	stCheck, blobsCheck := openTestStoreAndBlobs(t, paths, acctID)
 	stream1Node, err := stCheck.GetByDriveID(context.Background(), "id-stream1.bin")
 	if err != nil {
 		_ = stCheck.Close()
@@ -776,18 +869,142 @@ func TestFUSE_PinnedHydrationAndStreamingEviction(t *testing.T) {
 
 	// Phase 3: Offline restart with Drive server shut down still serves pinned.bin intact via FUSE.
 	srv.Close()
-	ctx3, cancel3 := context.WithCancel(context.Background())
-	defer cancel3()
-	h3, mounted3, _ := startTestDaemon(t, ctx3, cancel3, mountDir, &daemonHooks{
-		driveEndpoint:   srv.URL,
-		cacheLimitBytes: streamLimit,
-		diskGuard:       mockDG,
-	})
-	waitDaemonMounted(t, h3, mounted3)
-
+	cancel3, h3 := startOfflineTestDaemon(t, mountDir, srv.URL, streamLimit, mockDG, 0)
 	offlinePinned, err := os.ReadFile(filepath.Join(mountDir, "pinned.bin"))
 	if err != nil || !bytes.Equal(offlinePinned, files["pinned.bin"]) {
 		t.Fatalf("offline FUSE read of pinned.bin failed: len=%d err=%v match=%v", len(offlinePinned), err, bytes.Equal(offlinePinned, files["pinned.bin"]))
 	}
 	h3.waitCleanExit(t, cancel3, mountDir)
+}
+
+func TestFUSE_PinUnpinAndOfflineReboot(t *testing.T) {
+	requireDaemonFUSE(t)
+
+	alphaData := deterministicPattern(3*1024*1024, 11)
+	betaData := deterministicPattern(5*1024*1024, 12)
+	streamFiles := map[string][]byte{
+		"stream1.bin": deterministicPattern(3*1024*1024, 13),
+		"stream2.bin": deterministicPattern(3*1024*1024, 14),
+		"stream3.bin": deterministicPattern(3*1024*1024, 15),
+	}
+	items := []mockDriveTreeItem{
+		{ID: "id-dir-a", Name: "A", MimeType: drive.MimeTypeFolder, Parents: []string{"root-reboot"}},
+		{ID: "id-dir-b", Name: "B", MimeType: drive.MimeTypeFolder, Parents: []string{"id-dir-a"}},
+		{ID: "id-alpha", Name: "alpha.bin", Parents: []string{"id-dir-a"}, Body: alphaData},
+		{ID: "id-doc", Name: "Doc", MimeType: drive.MimeTypeDocument, Parents: []string{"id-dir-a"}, WebViewLink: "https://docs.google.com/document/d/id-doc/edit"},
+		{ID: "id-beta", Name: "beta.bin", Parents: []string{"id-dir-b"}, Body: betaData},
+	}
+	for name, body := range streamFiles {
+		items = append(items, mockDriveTreeItem{
+			ID:      "id-" + name,
+			Name:    name,
+			Parents: []string{"root-reboot"},
+			Body:    body,
+		})
+	}
+	srv := newMockDriveTreeServer(t, "root-reboot", items)
+
+	paths := isolateDaemonEnv(t)
+	mountDir := paths.MountDir
+	const acctID = "acct-m2-reboot"
+	seedAuthenticatedAccount(t, paths, acctID, "m2-reboot@example.com")
+
+	const streamLimit int64 = 4 * 1024 * 1024
+	mockDG := newPermissiveMockDiskGuard()
+
+	d1 := startCacheTestDaemon(t, mountDir, srv, streamLimit, mockDG)
+	waitDaemonCrawl(t, d1.crawl, len(items))
+
+	dirAID := statMountNodeID(t, filepath.Join(mountDir, "A"))
+	dirBID := statMountNodeID(t, filepath.Join(mountDir, "A", "B"))
+	docID := statMountNodeID(t, filepath.Join(mountDir, "A", "Doc.gdoc"))
+
+	// Workspace stub pin is a safe no-op without setting direct_pin.
+	stubRes, err := d1.pm.Pin(d1.ctx, docID)
+	if err != nil || !stubRes.NoOp || stubRes.QueuedHydration {
+		t.Fatalf("Pin(Doc.gdoc) = (%+v, %v), want NoOp", stubRes, err)
+	}
+
+	// Pin nested folders A and A/B and wait until both alpha.bin and beta.bin hydrate.
+	if _, err := d1.pm.Pin(d1.ctx, dirAID); err != nil {
+		t.Fatalf("Pin(A): %v", err)
+	}
+	if _, err := d1.pm.Pin(d1.ctx, dirBID); err != nil {
+		t.Fatalf("Pin(A/B): %v", err)
+	}
+	pollDaemonCond(t, 10*time.Second, "nested A and A/B hydration complete", func() bool {
+		st := d1.hy.Status()
+		return st.State == cache.HydrationIdle && st.HydratedFiles == 2 && st.PendingFiles == 0
+	})
+
+	// Unpin(A/B) is refused with *cache.PinnedByAncestorError naming A.
+	_, unpinBErr := d1.pm.Unpin(d1.ctx, dirBID)
+	var ancErr *cache.PinnedByAncestorError
+	if !errors.Is(unpinBErr, cache.ErrPinnedByAncestor) || !errors.As(unpinBErr, &ancErr) ||
+		ancErr.AncestorID != dirAID || ancErr.AncestorName != "A" || !strings.Contains(unpinBErr.Error(), "A") {
+		t.Fatalf("Unpin(A/B) err = %v, want *cache.PinnedByAncestorError naming A", unpinBErr)
+	}
+
+	// Unpin(A) removes clean alpha.bin while keeping A/B/beta.bin pinned and intact.
+	unpinARes, err := d1.pm.Unpin(d1.ctx, dirAID)
+	if err != nil || unpinARes.RemovedCount != 1 || unpinARes.FreedBytes <= 0 || unpinARes.KeptPinnedCount != 1 || unpinARes.KeptDirtyCount != 0 {
+		t.Fatalf("Unpin(A) = (%+v, %v), want Removed=1 KeptPinned=1", unpinARes, err)
+	}
+
+	// Heavy streaming past cache cap enforces LRU eviction without touching A/B/beta.bin (INV-DATA-02).
+	streamAndVerifyFiles(t, mountDir, streamFiles)
+	pollDaemonCond(t, 10*time.Second, "evictor enforces cap after heavy streaming", func() bool {
+		cur, cErr := d1.ev.CleanUnpinnedAllocatedBytes(context.Background())
+		return cErr == nil && cur > 0 && cur <= streamLimit
+	})
+	d1.handle.waitCleanExit(t, d1.cancel, mountDir)
+
+	// Verify on-disk state between restarts: alpha.bin evicted, beta.bin intact with MD5 verified, stub unpinned.
+	stCheck, blobsCheck := openTestStoreAndBlobs(t, paths, acctID)
+	defer func() { _ = stCheck.Close() }()
+	docNode, err := stCheck.GetByDriveID(context.Background(), "id-doc")
+	if err != nil || docNode.DirectPin {
+		t.Fatalf("Doc.gdoc state = (%+v, %v), want DirectPin=false", docNode, err)
+	}
+	alphaNode, err := stCheck.GetByDriveID(context.Background(), "id-alpha")
+	if err != nil {
+		t.Fatalf("GetByDriveID(alpha): %v", err)
+	}
+	betaNode, err := stCheck.GetByDriveID(context.Background(), "id-beta")
+	if err != nil {
+		t.Fatalf("GetByDriveID(beta): %v", err)
+	}
+	if ok, hErr := blobsCheck.HasChunk(context.Background(), alphaNode.NodeID, 0); hErr != nil || ok {
+		t.Fatalf("expected unpinned alpha.bin chunk removed, HasChunk=(%v, %v)", ok, hErr)
+	}
+	if err := blobsCheck.VerifyFullHydrationMD5(context.Background(), betaNode.NodeID, betaNode.RemoteMD5); err != nil {
+		t.Fatalf("beta.bin MD5 integrity check failed: %v", err)
+	}
+	if err := stCheck.Close(); err != nil {
+		t.Fatalf("stCheck.Close: %v", err)
+	}
+
+	// Offline reboot: shut down mock Drive server completely and start a fresh daemon on the same state dir.
+	srv.Close()
+	cancel2, h2 := startOfflineTestDaemon(t, mountDir, srv.URL, streamLimit, mockDG, 5*time.Millisecond)
+
+	gotBeta, err := os.ReadFile(filepath.Join(mountDir, "A", "B", "beta.bin"))
+	if err != nil || !bytes.Equal(gotBeta, betaData) {
+		t.Fatalf("offline FUSE read of A/B/beta.bin failed: len=%d err=%v match=%v", len(gotBeta), err, bytes.Equal(gotBeta, betaData))
+	}
+	gotDoc, err := os.ReadFile(filepath.Join(mountDir, "A", "Doc.gdoc"))
+	if err != nil || !strings.Contains(string(gotDoc), "https://docs.google.com/document/d/id-doc/edit") {
+		t.Fatalf("offline FUSE read of A/Doc.gdoc failed: (%q, %v)", gotDoc, err)
+	}
+
+	readStart := time.Now()
+	_, alphaErr := os.ReadFile(filepath.Join(mountDir, "A", "alpha.bin"))
+	elapsed := time.Since(readStart)
+	if !errors.Is(alphaErr, syscall.EIO) {
+		t.Fatalf("offline unhydrated A/alpha.bin err = %v, want syscall.EIO", alphaErr)
+	}
+	if elapsed >= time.Second {
+		t.Fatalf("offline unhydrated A/alpha.bin took %v, expected prompt EIO", elapsed)
+	}
+	h2.waitCleanExit(t, cancel2, mountDir)
 }
