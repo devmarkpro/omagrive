@@ -1237,8 +1237,6 @@ func (b *BlobStore) OpenLocalBlobForUpload(ctx context.Context, nodeID, opID, ex
 	if opID <= 0 || expectedGen <= 0 {
 		return nil, 0, fmt.Errorf("open upload snapshot for node %d: invalid op=%d gen=%d: %w", nodeID, opID, expectedGen, syscall.EINVAL)
 	}
-	b.reconcileMu.RLock()
-	defer b.reconcileMu.RUnlock()
 
 	unlock := b.lockNode(nodeID)
 	defer unlock()

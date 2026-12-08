@@ -8,8 +8,10 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func seedCleanDriveFileNode(t *testing.T, st *Store, ctx context.Context, name string, size int64) Node {
@@ -629,4 +631,90 @@ func (f *atomicBoolFlag) set(b bool) {
 
 func (f *atomicBoolFlag) get() bool {
 	return f.v != 0
+}
+
+func TestOpenLocalBlobForUploadConcurrentWithReconcile(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	dir := t.TempDir()
+	st, err := Open(filepath.Join(dir, "concurrent_reconcile.db"))
+	if err != nil {
+		t.Fatalf("Open db: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	bs, err := NewBlobStore(filepath.Join(dir, "blobs"), st)
+	if err != nil {
+		t.Fatalf("NewBlobStore failed: %v", err)
+	}
+
+	node, err := st.CreateLocalNode(ctx, RootNodeID, "concurrent-snap.bin", false, 1000, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode: %v", err)
+	}
+	_, cur, err := bs.WriteLocalAt(ctx, node.NodeID, []byte("concurrent-upload-reconcile"), 0, 2000)
+	if err != nil {
+		t.Fatalf("WriteLocalAt: %v", err)
+	}
+	opID, err := st.EnqueueOrCoalesceContentUpload(ctx, node.NodeID, 0)
+	if err != nil {
+		t.Fatalf("EnqueueOrCoalesceContentUpload: %v", err)
+	}
+
+	const workers = 4
+	const iters = 40
+	errCh := make(chan error, workers*iters)
+	var wg sync.WaitGroup
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		if w%2 == 0 {
+			go func() {
+				defer wg.Done()
+				for i := 0; i < iters; i++ {
+					snap, size, oErr := bs.OpenLocalBlobForUpload(ctx, node.NodeID, opID, cur.Generation)
+					if oErr != nil {
+						errCh <- oErr
+						return
+					}
+					if size != cur.Size {
+						_ = snap.Close()
+						errCh <- errors.New("unexpected snapshot size")
+						return
+					}
+					if cErr := snap.Close(); cErr != nil {
+						errCh <- cErr
+						return
+					}
+				}
+			}()
+		} else {
+			go func() {
+				defer wg.Done()
+				for i := 0; i < iters; i++ {
+					if rErr := bs.Reconcile(ctx); rErr != nil {
+						errCh <- rErr
+						return
+					}
+				}
+			}()
+		}
+	}
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(12 * time.Second):
+		t.Fatal("deadlock detected running OpenLocalBlobForUpload concurrently with Reconcile")
+	}
+	close(errCh)
+	for workerErr := range errCh {
+		t.Fatalf("concurrent worker error: %v", workerErr)
+	}
 }
