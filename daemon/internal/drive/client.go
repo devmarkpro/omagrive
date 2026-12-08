@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -33,6 +34,65 @@ const (
 	listPageSize     int64 = 1000
 	maxErrorBodyRead int64 = 64 * 1024
 )
+
+type bodyErrTrackerKey struct{}
+
+type bodyErrTracker struct {
+	mu      sync.Mutex
+	readErr error
+}
+
+func (t *bodyErrTracker) record(err error) {
+	if err == nil || errors.Is(err, io.EOF) {
+		return
+	}
+	t.mu.Lock()
+	if t.readErr == nil {
+		t.readErr = err
+	}
+	t.mu.Unlock()
+}
+
+func (t *bodyErrTracker) err() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.readErr
+}
+
+type trackingReadCloser struct {
+	rc      io.ReadCloser
+	tracker *bodyErrTracker
+}
+
+func (r *trackingReadCloser) Read(p []byte) (int, error) {
+	n, err := r.rc.Read(p)
+	if err != nil {
+		r.tracker.record(err)
+	}
+	return n, err
+}
+
+func (r *trackingReadCloser) Close() error {
+	return r.rc.Close()
+}
+
+type bodyErrorTrackingTransport struct {
+	base http.RoundTripper
+}
+
+func (t *bodyErrorTrackingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil || resp == nil || resp.Body == nil {
+		return resp, err
+	}
+	if tracker, ok := req.Context().Value(bodyErrTrackerKey{}).(*bodyErrTracker); ok && tracker != nil {
+		resp.Body = &trackingReadCloser{
+			rc:      resp.Body,
+			tracker: tracker,
+		}
+	}
+	return resp, nil
+}
 
 // RemoteFile holds normalized Google Drive v3 file metadata used across sync/crawl.
 type RemoteFile struct {
@@ -93,6 +153,13 @@ func NewClient(ctx context.Context, opts ClientOptions) (*Client, error) {
 	if hc == nil {
 		hc = NewHTTPClient(nil, nil)
 	}
+	hcCopy := *hc
+	if hcCopy.Transport == nil {
+		hcCopy.Transport = http.DefaultTransport
+	}
+	hcCopy.Transport = &bodyErrorTrackingTransport{base: hcCopy.Transport}
+	hc = &hcCopy
+
 	pacer := opts.Pacer
 	if pacer == nil {
 		pacer = NewPacer(PacerOptions{})
@@ -285,19 +352,53 @@ func (c *Client) DownloadRange(ctx context.Context, driveID string, start, end i
 	rangeHeader := fmt.Sprintf("bytes=%d-%d", start, end)
 	wantMax := end - start + 1
 
-	for attempt := 0; ; attempt++ {
+	var result []byte
+	if err := c.retryLoop(ctx, func() (bool, time.Duration, error) {
 		data, retryable, retryAfter, err := c.downloadRangeAttempt(ctx, cleanID, reqURL, rangeHeader, start, end, wantMax)
 		if err == nil {
-			return data, nil
+			result = data
 		}
-		if !retryable || attempt >= c.pacer.maxRetries {
-			return nil, err
-		}
-		delay := c.pacer.nextDelay(attempt, retryAfter)
-		if sleepErr := c.pacer.sleep(ctx, delay); sleepErr != nil {
-			return nil, sleepErr
-		}
+		return retryable, retryAfter, err
+	}); err != nil {
+		return nil, err
 	}
+	return result, nil
+}
+
+func (c *Client) prepareAttempt(ctx context.Context) (attemptCtx context.Context, cancel context.CancelFunc, attemptGen uint64, releaseProbe func(), err error) {
+	if allowed, retryIn := c.offline.Allow(); !allowed {
+		return nil, nil, 0, nil, fmt.Errorf("%w (retry in %s)", ErrOffline, retryIn.Round(time.Millisecond))
+	}
+	if waitErr := c.pacer.Wait(ctx); waitErr != nil {
+		return nil, nil, 0, nil, waitErr
+	}
+	allowed, retryIn, attemptGen, releaseProbe := c.offline.AcquireProbe()
+	if !allowed {
+		return nil, nil, 0, nil, fmt.Errorf("%w (retry in %s)", ErrOffline, retryIn.Round(time.Millisecond))
+	}
+	attemptCtx, cancel = context.WithTimeout(ctx, c.rangeAttemptTimeout)
+	return attemptCtx, cancel, attemptGen, releaseProbe, nil
+}
+
+func (c *Client) classifyBodyReadError(
+	ctx, attemptCtx context.Context,
+	cleanID, action string,
+	attemptGen uint64,
+	readErr error,
+	recordOnOther bool,
+) error {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return context.Canceled
+	}
+	if (attemptCtx.Err() != nil && ctx.Err() == nil) || IsNetworkError(readErr) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		backoff := c.offline.RecordNetworkFailure()
+		c.logger.Warn(action, "drive_id", cleanID, "backoff", backoff)
+		return fmt.Errorf("%w: %w", ErrOffline, readErr)
+	}
+	if recordOnOther {
+		c.offline.RecordSuccess(attemptGen)
+	}
+	return readErr
 }
 
 func (c *Client) downloadRangeAttempt(
@@ -305,21 +406,12 @@ func (c *Client) downloadRangeAttempt(
 	cleanID, reqURL, rangeHeader string,
 	start, end, wantMax int64,
 ) (data []byte, retryable bool, retryAfter time.Duration, err error) {
-	allow, retryIn, attemptGen, probeToken, releaseProbe := c.offline.AcquireProbe()
-	if !allow {
-		return nil, false, 0, fmt.Errorf("%w: retry in %s", ErrOffline, retryIn.Round(time.Millisecond))
+	attemptCtx, cancelAttempt, attemptGen, releaseProbe, prepErr := c.prepareAttempt(ctx)
+	if prepErr != nil {
+		return nil, false, 0, prepErr
 	}
 	defer releaseProbe()
-
-	attemptCtx, cancelAttempt := context.WithTimeout(ctx, c.rangeAttemptTimeout)
 	defer cancelAttempt()
-
-	if waitErr := c.pacer.Wait(attemptCtx); waitErr != nil {
-		return nil, false, 0, waitErr
-	}
-	if admitted, rem := c.offline.CheckAdmitted(probeToken); !admitted {
-		return nil, false, 0, fmt.Errorf("%w (retry in %s)", ErrOffline, rem.Round(time.Millisecond))
-	}
 
 	req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, reqURL, nil)
 	if err != nil {
@@ -349,16 +441,7 @@ func (c *Client) downloadRangeAttempt(
 	case http.StatusPartialContent:
 		body, readErr := readPartialRangeBody(resp, start, end)
 		if readErr != nil {
-			if errors.Is(ctx.Err(), context.Canceled) {
-				return nil, false, 0, context.Canceled
-			}
-			if (attemptCtx.Err() != nil && ctx.Err() == nil) || IsNetworkError(readErr) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				backoff := c.offline.RecordNetworkFailure()
-				c.logger.Warn("drive range body read offline", "drive_id", cleanID, "backoff", backoff)
-				return nil, false, 0, fmt.Errorf("%w: %w", ErrOffline, readErr)
-			}
-			c.offline.RecordSuccess(attemptGen)
-			return nil, false, 0, readErr
+			return nil, false, 0, c.classifyBodyReadError(ctx, attemptCtx, cleanID, "drive range body read offline", attemptGen, readErr, true)
 		}
 		c.offline.RecordSuccess(attemptGen)
 		return body, false, 0, nil
@@ -366,41 +449,31 @@ func (c *Client) downloadRangeAttempt(
 	case http.StatusOK:
 		body, readErr := readFullOKRangeSlice(resp, start, wantMax)
 		if readErr != nil {
-			if errors.Is(ctx.Err(), context.Canceled) {
-				return nil, false, 0, context.Canceled
-			}
 			if errors.Is(readErr, io.EOF) {
+				if errors.Is(ctx.Err(), context.Canceled) {
+					return nil, false, 0, context.Canceled
+				}
 				c.offline.RecordSuccess(attemptGen)
 				return nil, false, 0, readErr
 			}
-			if (attemptCtx.Err() != nil && ctx.Err() == nil) || IsNetworkError(readErr) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				backoff := c.offline.RecordNetworkFailure()
-				c.logger.Warn("drive 200 range body read offline", "drive_id", cleanID, "backoff", backoff)
-				return nil, false, 0, fmt.Errorf("%w: %w", ErrOffline, readErr)
-			}
-			c.offline.RecordSuccess(attemptGen)
-			return nil, false, 0, readErr
+			return nil, false, 0, c.classifyBodyReadError(ctx, attemptCtx, cleanID, "drive 200 range body read offline", attemptGen, readErr, true)
 		}
 		c.offline.RecordSuccess(attemptGen)
 		return body, false, 0, nil
 
 	case http.StatusRequestedRangeNotSatisfiable:
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyRead))
+		if _, drainErr := io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyRead)); drainErr != nil {
+			wrapped := fmt.Errorf("read HTTP %d error body: %w", resp.StatusCode, drainErr)
+			return nil, false, 0, c.classifyBodyReadError(ctx, attemptCtx, cleanID, "drive 416 error body read offline", attemptGen, wrapped, false)
+		}
 		c.offline.RecordSuccess(attemptGen)
 		return nil, false, 0, fmt.Errorf("download range %d-%d: %w", start, end, io.EOF)
 
 	default:
 		errBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyRead))
 		if readErr != nil {
-			if errors.Is(ctx.Err(), context.Canceled) {
-				return nil, false, 0, context.Canceled
-			}
-			if (attemptCtx.Err() != nil && ctx.Err() == nil) || IsNetworkError(readErr) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				backoff := c.offline.RecordNetworkFailure()
-				c.logger.Warn("drive HTTP error body read offline", "drive_id", cleanID, "status", resp.StatusCode, "backoff", backoff)
-				return nil, false, 0, fmt.Errorf("%w: %w", ErrOffline, readErr)
-			}
-			return nil, false, 0, fmt.Errorf("read HTTP %d error body: %w", resp.StatusCode, readErr)
+			wrapped := fmt.Errorf("read HTTP %d error body: %w", resp.StatusCode, readErr)
+			return nil, false, 0, c.classifyBodyReadError(ctx, attemptCtx, cleanID, "drive HTTP error body read offline", attemptGen, wrapped, false)
 		}
 		c.offline.RecordSuccess(attemptGen)
 
@@ -414,9 +487,14 @@ func (c *Client) doAPI(ctx context.Context, fn func(context.Context) error) erro
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	return c.retryLoop(ctx, func() (bool, time.Duration, error) {
+		return c.doAPIAttempt(ctx, fn)
+	})
+}
 
+func (c *Client) retryLoop(ctx context.Context, attemptFn func() (bool, time.Duration, error)) error {
 	for attempt := 0; ; attempt++ {
-		retryable, retryAfter, err := c.doAPIAttempt(ctx, fn)
+		retryable, retryAfter, err := attemptFn()
 		if err == nil {
 			return nil
 		}
@@ -431,32 +509,41 @@ func (c *Client) doAPI(ctx context.Context, fn func(context.Context) error) erro
 }
 
 func (c *Client) doAPIAttempt(ctx context.Context, fn func(context.Context) error) (retryable bool, retryAfter time.Duration, err error) {
-	allow, retryIn, attemptGen, probeToken, releaseProbe := c.offline.AcquireProbe()
-	if !allow {
-		return false, 0, fmt.Errorf("%w: retry in %s", ErrOffline, retryIn.Round(time.Millisecond))
+	attemptCtx, cancelAttempt, attemptGen, releaseProbe, prepErr := c.prepareAttempt(ctx)
+	if prepErr != nil {
+		return false, 0, prepErr
 	}
 	defer releaseProbe()
-
-	attemptCtx, cancelAttempt := context.WithTimeout(ctx, c.rangeAttemptTimeout)
 	defer cancelAttempt()
 
-	if waitErr := c.pacer.Wait(attemptCtx); waitErr != nil {
-		return false, 0, waitErr
-	}
-	if admitted, rem := c.offline.CheckAdmitted(probeToken); !admitted {
-		return false, 0, fmt.Errorf("%w (retry in %s)", ErrOffline, rem.Round(time.Millisecond))
-	}
+	tracker := &bodyErrTracker{}
+	trackedCtx := context.WithValue(attemptCtx, bodyErrTrackerKey{}, tracker)
 
-	callErr := fn(attemptCtx)
-	if callErr == nil {
+	callErr := fn(trackedCtx)
+	bodyErr := tracker.err()
+
+	if errors.Is(ctx.Err(), context.Canceled) ||
+		(callErr != nil && errors.Is(callErr, context.Canceled) && ctx.Err() != nil) ||
+		(bodyErr != nil && errors.Is(bodyErr, context.Canceled) && ctx.Err() != nil) {
+		return false, 0, context.Canceled
+	}
+	if callErr == nil && bodyErr == nil {
 		c.offline.RecordSuccess(attemptGen)
 		return false, 0, nil
 	}
-	if errors.Is(callErr, auth.ErrAuthRequired) {
+	if errors.Is(callErr, auth.ErrAuthRequired) || auth.IsInvalidGrant(callErr) {
 		return false, 0, fmt.Errorf("%w", auth.ErrAuthRequired)
 	}
-	if errors.Is(ctx.Err(), context.Canceled) || (errors.Is(callErr, context.Canceled) && ctx.Err() != nil) {
-		return false, 0, context.Canceled
+	if bodyErr != nil || IsNetworkError(callErr) || errors.Is(ctx.Err(), context.DeadlineExceeded) || (attemptCtx.Err() != nil && ctx.Err() == nil) {
+		cause := callErr
+		if bodyErr != nil {
+			cause = bodyErr
+		} else if attemptCtx.Err() != nil && ctx.Err() == nil {
+			cause = attemptCtx.Err()
+		}
+		backoff := c.offline.RecordNetworkFailure()
+		c.logger.Warn("drive API request offline", "backoff", backoff)
+		return false, 0, fmt.Errorf("%w: %s", ErrOffline, config.RedactString(cause.Error()))
 	}
 
 	var gErr *googleapi.Error
@@ -466,15 +553,6 @@ func (c *Client) doAPIAttempt(ctx context.Context, fn func(context.Context) erro
 		return canRetry, after, mapped
 	}
 
-	if auth.IsInvalidGrant(callErr) {
-		return false, 0, fmt.Errorf("%w", auth.ErrAuthRequired)
-	}
-
-	if IsNetworkError(callErr) || errors.Is(ctx.Err(), context.DeadlineExceeded) || (attemptCtx.Err() != nil && ctx.Err() == nil) {
-		backoff := c.offline.RecordNetworkFailure()
-		c.logger.Warn("drive API request offline", "backoff", backoff)
-		return false, 0, fmt.Errorf("%w: %s", ErrOffline, config.RedactString(callErr.Error()))
-	}
 	return false, 0, fmt.Errorf("google drive request failed: %s", config.RedactString(callErr.Error()))
 }
 

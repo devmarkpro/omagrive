@@ -742,15 +742,25 @@ func TestFlowManager_PreflightConfigAndPersistenceRollback(t *testing.T) {
 			}
 
 			wantSaveErr := errors.New("injected config save failure")
+			installAfterRenameHook := func(targetFile string) {
+				var fired atomic.Bool
+				mgr.SetBeforeSyncDirAfterRenameHookForTest(func(targetName string) error {
+					if targetName == targetFile && fired.CompareAndSwap(false, true) {
+						return wantSaveErr
+					}
+					return nil
+				})
+				t.Cleanup(func() { mgr.SetBeforeSyncDirAfterRenameHookForTest(nil) })
+			}
 			switch hookStage {
 			case "before_config":
 				fm.beforeSaveConfigHookForTest = func() error { return wantSaveErr }
 			case "after_creds":
-				fm.afterSaveCredentialsHookForTest = func() error { return wantSaveErr }
+				installAfterRenameHook("credentials.json")
 			case "after_token":
-				fm.afterSaveTokenHookForTest = func() error { return wantSaveErr }
+				installAfterRenameHook("token.json")
 			case "after_config":
-				fm.afterSaveConfigHookForTest = func() error { return wantSaveErr }
+				installAfterRenameHook("config.json")
 			default:
 				t.Fatalf("unknown hookStage %q", hookStage)
 			}
@@ -815,6 +825,116 @@ func TestFlowManager_PreflightConfigAndPersistenceRollback(t *testing.T) {
 		t.Run("post_rename_config_failure_fresh", func(t *testing.T) {
 			runRollbackCase(t, false, "after_config")
 		})
+	})
+
+	t.Run("symlinked_config_preserved_on_failed_sign_in_rollback", func(t *testing.T) {
+		mgr, paths := newTestConfigManager(t)
+		if err := os.MkdirAll(paths.ConfigDir, 0o700); err != nil {
+			t.Fatalf("MkdirAll ConfigDir: %v", err)
+		}
+		dotfilesDir := filepath.Join(t.TempDir(), "dotfiles")
+		if err := os.MkdirAll(dotfilesDir, 0o700); err != nil {
+			t.Fatalf("MkdirAll dotfilesDir: %v", err)
+		}
+		symTarget := filepath.Join(dotfilesDir, "config.json")
+		if err := os.WriteFile(symTarget, []byte("{\n  \"account_id\": \"acct-sym-prior\",\n  \"account_email\": \"symprior@example.com\"\n}\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile symTarget: %v", err)
+		}
+		if err := os.Symlink(symTarget, paths.ConfigFilePath()); err != nil {
+			t.Fatalf("Symlink config.json: %v", err)
+		}
+
+		priorCreds := config.Credentials{ClientID: "prior-sym-cid", ClientSecret: "GOCSPX-prior-sym"}
+		priorTok := config.Token{
+			AccessToken:  "ya29.prior-sym-access",
+			TokenType:    "Bearer",
+			RefreshToken: "1//prior-sym-refresh",
+			Expiry:       time.Now().Add(time.Hour).Round(time.Second),
+			AccountID:    "acct-sym-prior",
+			AccountEmail: "symprior@example.com",
+		}
+		if err := mgr.SaveCredentials(priorCreds); err != nil {
+			t.Fatalf("SaveCredentials prior: %v", err)
+		}
+		if err := mgr.SaveToken(priorTok); err != nil {
+			t.Fatalf("SaveToken prior: %v", err)
+		}
+
+		tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "ya29.new-sym-access",
+				"token_type":    "Bearer",
+				"refresh_token": "1//new-sym-refresh",
+				"expires_in":    3600,
+			})
+		}))
+		defer tokenSrv.Close()
+
+		newCreds := config.Credentials{ClientID: "new-sym-cid", ClientSecret: "GOCSPX-new-sym"}
+		fm, err := NewFlowManager(FlowOptions{
+			ConfigManager: mgr,
+			Credentials:   &newCreds,
+			Endpoint: oauth2.Endpoint{
+				AuthURL:  "https://accounts.google.com/o/oauth2/v2/auth",
+				TokenURL: tokenSrv.URL + "/token",
+			},
+			HTTPClient: tokenSrv.Client(),
+			BrowserOpener: func(ctx context.Context, rawAuthURL string) error {
+				parsed, _ := url.Parse(rawAuthURL)
+				q := parsed.Query()
+				redir, _ := url.Parse(q.Get("redirect_uri"))
+				cbq := redir.Query()
+				cbq.Set("state", q.Get("state"))
+				cbq.Set("code", "4/0A-sym-rollback")
+				redir.RawQuery = cbq.Encode()
+				req, _ := http.NewRequestWithContext(ctx, http.MethodGet, redir.String(), nil)
+				resp, reqErr := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+				if reqErr != nil {
+					return reqErr
+				}
+				_ = resp.Body.Close()
+				return nil
+			},
+			AccountResolver: func(context.Context, oauth2.TokenSource) (AccountInfo, error) {
+				return AccountInfo{AccountID: "acct-sym-new", Email: "symnew@example.com"}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewFlowManager: %v", err)
+		}
+
+		wantCfgErr := errors.New("injected config syncDir failure on symlink")
+		var fired atomic.Bool
+		mgr.SetBeforeSyncDirAfterRenameHookForTest(func(targetName string) error {
+			if targetName == "config.json" && fired.CompareAndSwap(false, true) {
+				return wantCfgErr
+			}
+			return nil
+		})
+		t.Cleanup(func() { mgr.SetBeforeSyncDirAfterRenameHookForTest(nil) })
+
+		if _, startErr := fm.Start(context.Background()); !errors.Is(startErr, wantCfgErr) {
+			t.Fatalf("Start err = %v, want %v", startErr, wantCfgErr)
+		}
+
+		info, lErr := os.Lstat(paths.ConfigFilePath())
+		if lErr != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("expected config.json symlink restored after rollback, lstat=(%v, %v)", info, lErr)
+		}
+		gotTarget, rlErr := os.Readlink(paths.ConfigFilePath())
+		if rlErr != nil || gotTarget != symTarget {
+			t.Fatalf("Readlink config.json = (%q, %v), want %q", gotTarget, rlErr, symTarget)
+		}
+		if gotCfg, cfgErr := mgr.LoadConfig(); cfgErr != nil || gotCfg.AccountID != "acct-sym-prior" {
+			t.Fatalf("LoadConfig after symlink rollback = (%+v, %v)", gotCfg, cfgErr)
+		}
+		if gotCreds, cErr := mgr.LoadCredentials(); cErr != nil || gotCreds != priorCreds {
+			t.Fatalf("LoadCredentials after symlink rollback = (%+v, %v)", gotCreds, cErr)
+		}
+		if gotTok, tErr := mgr.LoadToken(); tErr != nil || gotTok.RefreshToken != priorTok.RefreshToken {
+			t.Fatalf("LoadToken after symlink rollback = (%+v, %v)", gotTok, tErr)
+		}
 	})
 
 	t.Run("corrupt_regular_auth_files_replaced_on_login_and_restored_on_rollback", func(t *testing.T) {

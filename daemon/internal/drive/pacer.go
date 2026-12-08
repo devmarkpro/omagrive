@@ -63,6 +63,7 @@ type Pacer struct {
 	now         func() time.Time
 	sleep       func(ctx context.Context, d time.Duration) error
 	jitter      func(d time.Duration) time.Duration
+	waitForTest func(ctx context.Context) error
 }
 
 // NewPacer constructs a Pacer with sensible defaults for Drive v3 requests.
@@ -118,6 +119,11 @@ func NewPacer(opts PacerOptions) *Pacer {
 func (p *Pacer) Wait(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if p.waitForTest != nil {
+		if err := p.waitForTest(ctx); err != nil {
+			return err
+		}
 	}
 	return p.limiter.Wait(ctx)
 }

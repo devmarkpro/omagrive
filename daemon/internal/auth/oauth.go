@@ -110,10 +110,7 @@ type FlowManager struct {
 	active     bool
 	activeFlow *activeFlow
 
-	beforeSaveConfigHookForTest     func() error
-	afterSaveCredentialsHookForTest func() error
-	afterSaveTokenHookForTest       func() error
-	afterSaveConfigHookForTest      func() error
+	beforeSaveConfigHookForTest func() error
 }
 
 // NewFlowManager constructs a FlowManager after validating required dependencies.
@@ -125,18 +122,9 @@ func NewFlowManager(opts FlowOptions) (*FlowManager, error) {
 		return nil, errors.New("FlowManager requires non-nil AccountResolver")
 	}
 
-	endpoint := opts.Endpoint
-	if endpoint.AuthURL == "" && endpoint.TokenURL == "" {
-		endpoint = google.Endpoint
-	}
-	if endpoint.AuthURL == "" || endpoint.TokenURL == "" {
-		return nil, errors.New("FlowManager Endpoint requires both AuthURL and TokenURL")
-	}
-	if _, err := validateEndpointURL(endpoint.AuthURL); err != nil {
-		return nil, fmt.Errorf("invalid Endpoint.AuthURL: %w", err)
-	}
-	if _, err := validateEndpointURL(endpoint.TokenURL); err != nil {
-		return nil, fmt.Errorf("invalid Endpoint.TokenURL: %w", err)
+	endpoint, httpClient, logger, err := resolveAuthDependencies("FlowManager", opts.Endpoint, opts.HTTPClient, opts.Logger)
+	if err != nil {
+		return nil, err
 	}
 
 	revokeURL := strings.TrimSpace(opts.RevokeURL)
@@ -147,11 +135,6 @@ func NewFlowManager(opts FlowOptions) (*FlowManager, error) {
 		return nil, fmt.Errorf("invalid RevokeURL: %w", err)
 	}
 
-	httpClient := opts.HTTPClient
-	if httpClient == nil {
-		httpClient = defaultAuthHTTPClient()
-	}
-
 	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = DefaultTimeout
@@ -160,11 +143,6 @@ func NewFlowManager(opts FlowOptions) (*FlowManager, error) {
 	opener := opts.BrowserOpener
 	if opener == nil {
 		opener = OpenBrowser
-	}
-
-	logger := opts.Logger
-	if logger == nil {
-		logger = slog.New(slog.NewTextHandler(io.Discard, config.NewLoggerOptions(slog.LevelInfo)))
 	}
 
 	var pendingCreds *config.Credentials
@@ -185,6 +163,33 @@ func NewFlowManager(opts FlowOptions) (*FlowManager, error) {
 		onAuthURL:       opts.OnAuthURL,
 		pendingCreds:    pendingCreds,
 	}, nil
+}
+
+func resolveAuthDependencies(
+	component string,
+	endpoint oauth2.Endpoint,
+	httpClient *http.Client,
+	logger *slog.Logger,
+) (oauth2.Endpoint, *http.Client, *slog.Logger, error) {
+	if endpoint.AuthURL == "" && endpoint.TokenURL == "" {
+		endpoint = google.Endpoint
+	}
+	if endpoint.AuthURL == "" || endpoint.TokenURL == "" {
+		return oauth2.Endpoint{}, nil, nil, fmt.Errorf("%s Endpoint requires both AuthURL and TokenURL", component)
+	}
+	if _, err := validateEndpointURL(endpoint.AuthURL); err != nil {
+		return oauth2.Endpoint{}, nil, nil, fmt.Errorf("invalid Endpoint.AuthURL: %w", err)
+	}
+	if _, err := validateEndpointURL(endpoint.TokenURL); err != nil {
+		return oauth2.Endpoint{}, nil, nil, fmt.Errorf("invalid Endpoint.TokenURL: %w", err)
+	}
+	if httpClient == nil {
+		httpClient = defaultAuthHTTPClient()
+	}
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, config.NewLoggerOptions(slog.LevelInfo)))
+	}
+	return endpoint, httpClient, logger, nil
 }
 
 var defaultBrowserOpeners = []string{
@@ -463,29 +468,20 @@ func (m *FlowManager) Start(ctx context.Context) (AccountInfo, error) {
 		authCode = res.code
 	case opErr := <-openerErrCh:
 		shutdownServer()
-		if flow.canceled.Load() || errors.Is(ctx.Err(), context.Canceled) {
-			return AccountInfo{}, ErrFlowCanceled
-		}
-		if errors.Is(flowCtx.Err(), context.DeadlineExceeded) {
-			return AccountInfo{}, ErrFlowTimedOut
+		if termErr, ok := flowTerminationErr(ctx, flowCtx, flow); ok {
+			return AccountInfo{}, termErr
 		}
 		return AccountInfo{}, fmt.Errorf("open browser: %s", scrubSecrets(opErr.Error(), creds.ClientSecret, verifier, state))
 	case srvErr := <-serverErrCh:
 		shutdownServer()
-		if flow.canceled.Load() || errors.Is(ctx.Err(), context.Canceled) {
-			return AccountInfo{}, ErrFlowCanceled
-		}
-		if errors.Is(flowCtx.Err(), context.DeadlineExceeded) {
-			return AccountInfo{}, ErrFlowTimedOut
+		if termErr, ok := flowTerminationErr(ctx, flowCtx, flow); ok {
+			return AccountInfo{}, termErr
 		}
 		return AccountInfo{}, fmt.Errorf("oauth loopback server: %s", scrubSecrets(srvErr.Error(), creds.ClientSecret, verifier, state))
 	case <-flowCtx.Done():
 		shutdownServer()
-		if flow.canceled.Load() || errors.Is(ctx.Err(), context.Canceled) {
-			return AccountInfo{}, ErrFlowCanceled
-		}
-		if errors.Is(flowCtx.Err(), context.DeadlineExceeded) {
-			return AccountInfo{}, ErrFlowTimedOut
+		if termErr, ok := flowTerminationErr(ctx, flowCtx, flow); ok {
+			return AccountInfo{}, termErr
 		}
 		return AccountInfo{}, ErrFlowCanceled
 	}
@@ -497,11 +493,8 @@ func (m *FlowManager) Start(ctx context.Context) (AccountInfo, error) {
 
 	oauthTok, err := oauthCfg.Exchange(exchangeCtx, authCode, oauth2.VerifierOption(verifier))
 	if err != nil {
-		if flow.canceled.Load() || errors.Is(ctx.Err(), context.Canceled) {
-			return AccountInfo{}, ErrFlowCanceled
-		}
-		if errors.Is(flowCtx.Err(), context.DeadlineExceeded) {
-			return AccountInfo{}, ErrFlowTimedOut
+		if termErr, ok := flowTerminationErr(ctx, flowCtx, flow); ok {
+			return AccountInfo{}, termErr
 		}
 		if IsInvalidGrant(err) {
 			return AccountInfo{}, fmt.Errorf("%w: authorization exchange rejected (invalid_grant)", ErrAuthRequired)
@@ -512,11 +505,8 @@ func (m *FlowManager) Start(ctx context.Context) (AccountInfo, error) {
 	ts := oauthCfg.TokenSource(exchangeCtx, oauthTok)
 	acct, err := m.accountResolver(flowCtx, ts)
 	if err != nil {
-		if flow.canceled.Load() || errors.Is(ctx.Err(), context.Canceled) {
-			return AccountInfo{}, ErrFlowCanceled
-		}
-		if errors.Is(flowCtx.Err(), context.DeadlineExceeded) {
-			return AccountInfo{}, ErrFlowTimedOut
+		if termErr, ok := flowTerminationErr(ctx, flowCtx, flow); ok {
+			return AccountInfo{}, termErr
 		}
 		return AccountInfo{}, fmt.Errorf(
 			"resolve google account: %s",
@@ -527,11 +517,8 @@ func (m *FlowManager) Start(ctx context.Context) (AccountInfo, error) {
 		return AccountInfo{}, fmt.Errorf("invalid resolved account id: %w", err)
 	}
 
-	if flow.canceled.Load() || errors.Is(ctx.Err(), context.Canceled) {
-		return AccountInfo{}, ErrFlowCanceled
-	}
-	if errors.Is(flowCtx.Err(), context.DeadlineExceeded) {
-		return AccountInfo{}, ErrFlowTimedOut
+	if termErr, ok := flowTerminationErr(ctx, flowCtx, flow); ok {
+		return AccountInfo{}, termErr
 	}
 
 	if err := m.persistSignInResult(creds, saveCreds, oauthTok, acct); err != nil {
@@ -540,6 +527,16 @@ func (m *FlowManager) Start(ctx context.Context) (AccountInfo, error) {
 
 	m.logger.Info("oauth sign-in completed", "account_id", acct.AccountID, "account_email", acct.Email)
 	return acct, nil
+}
+
+func flowTerminationErr(ctx, flowCtx context.Context, flow *activeFlow) (error, bool) {
+	if (flow != nil && flow.canceled.Load()) || errors.Is(ctx.Err(), context.Canceled) {
+		return ErrFlowCanceled, true
+	}
+	if errors.Is(flowCtx.Err(), context.DeadlineExceeded) {
+		return ErrFlowTimedOut, true
+	}
+	return nil, false
 }
 
 func (m *FlowManager) persistSignInResult(
@@ -585,12 +582,10 @@ func (m *FlowManager) persistSignInResult(
 	if saveCreds {
 		credTouched = true
 		if err := m.cfgMgr.SaveCredentials(creds); err != nil {
-			return rollback(fmt.Errorf("save oauth credentials: %s", scrubSecrets(err.Error(), creds.ClientSecret)))
-		}
-		if m.afterSaveCredentialsHookForTest != nil {
-			if err := m.afterSaveCredentialsHookForTest(); err != nil {
-				return rollback(fmt.Errorf("save oauth credentials: %w", err))
-			}
+			return rollback(&redactedError{
+				msg: "save oauth credentials: " + scrubSecrets(err.Error(), creds.ClientSecret),
+				err: err,
+			})
 		}
 	}
 
@@ -603,15 +598,10 @@ func (m *FlowManager) persistSignInResult(
 		AccountID:    acct.AccountID,
 		AccountEmail: acct.Email,
 	}); err != nil {
-		return rollback(fmt.Errorf(
-			"save oauth token: %s",
-			scrubSecrets(err.Error(), creds.ClientSecret, oauthTok.AccessToken, oauthTok.RefreshToken),
-		))
-	}
-	if m.afterSaveTokenHookForTest != nil {
-		if err := m.afterSaveTokenHookForTest(); err != nil {
-			return rollback(fmt.Errorf("save oauth token: %w", err))
-		}
+		return rollback(&redactedError{
+			msg: "save oauth token: " + scrubSecrets(err.Error(), creds.ClientSecret, oauthTok.AccessToken, oauthTok.RefreshToken),
+			err: err,
+		})
 	}
 
 	cfg.AccountID = acct.AccountID
@@ -624,11 +614,6 @@ func (m *FlowManager) persistSignInResult(
 	}
 	if err := m.cfgMgr.SaveConfig(cfg); err != nil {
 		return rollback(fmt.Errorf("save config after sign-in: %w", err))
-	}
-	if m.afterSaveConfigHookForTest != nil {
-		if err := m.afterSaveConfigHookForTest(); err != nil {
-			return rollback(fmt.Errorf("save config after sign-in: %w", err))
-		}
 	}
 
 	return nil

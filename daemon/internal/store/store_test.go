@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1889,6 +1890,13 @@ func TestINV_DATA_03_ApplyInitialCrawlBusyCheckpointCommitsTree(t *testing.T) {
 		t.Fatalf("insert chunk row: %v", err)
 	}
 
+	if _, err := st.Writer().ExecContext(ctx, `PRAGMA busy_timeout = 10`); err != nil {
+		t.Fatalf("set short busy_timeout: %v", err)
+	}
+	defer func() {
+		_, _ = st.Writer().ExecContext(context.Background(), `PRAGMA busy_timeout = 5000`)
+	}()
+
 	// Hold an active reader WAL snapshot across ApplyInitialCrawl so PRAGMA wal_checkpoint(FULL) returns busy.
 	rtx, err := st.Reader().BeginTx(ctx, nil)
 	if err != nil {
@@ -1900,7 +1908,6 @@ func TestINV_DATA_03_ApplyInitialCrawlBusyCheckpointCommitsTree(t *testing.T) {
 		t.Fatalf("reader snapshot query: %v", err)
 	}
 
-	// Pass Short deadline or busy WAL: PRAGMA wal_checkpoint(FULL) does not wait for external reader lock.
 	res2, err := st.ApplyInitialCrawl(ctx, "root-busy", "tok-busy-committed", []CrawlEntry{
 		{ParentDriveID: "root-busy", Node: Node{DriveID: strPtr("new-committed"), DriveName: "fresh.txt", Size: 12}},
 	})
@@ -1910,8 +1917,8 @@ func TestINV_DATA_03_ApplyInitialCrawlBusyCheckpointCommitsTree(t *testing.T) {
 	if !res2.Committed || res2.Applied != 1 {
 		t.Fatalf("ApplyCrawlResult = %+v, want Committed=true Applied=1", res2)
 	}
-	if res2.CheckpointErr == nil {
-		t.Fatal("expected non-nil CheckpointErr while reader snapshot prevented full WAL checkpoint")
+	if res2.CheckpointErr == nil || !strings.Contains(strings.ToLower(res2.CheckpointErr.Error()), "busy") {
+		t.Fatalf("CheckpointErr = %v, want non-nil SQLite busy error", res2.CheckpointErr)
 	}
 
 	// Verify the new tree and start_page_token are already durably committed and readable.
@@ -1925,5 +1932,77 @@ func TestINV_DATA_03_ApplyInitialCrawlBusyCheckpointCommitsTree(t *testing.T) {
 	ss, err := st.GetSyncState(ctx)
 	if err != nil || ss.StartPageToken != "tok-busy-committed" {
 		t.Fatalf("sync_state after committed crawl = (%+v, %v)", ss, err)
+	}
+}
+
+func TestINV_DATA_03_ApplyInitialCrawlReclaimsFreedAncestorName(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	// Pass 1: dir-old ("Reports") holds pinned file-1, alongside surviving duplicate siblings dup-1 ("Dup") and dup-2 ("Dup (2)").
+	if _, err := st.ApplyInitialCrawl(ctx, "root-reclaim", "tok-1", []CrawlEntry{
+		{ParentDriveID: "root-reclaim", Node: Node{DriveID: strPtr("dir-old"), DriveName: "Reports", IsDir: true}},
+		{ParentDriveID: "dir-old", Node: Node{DriveID: strPtr("file-1"), DriveName: "pinned.txt", Size: 16}},
+		{ParentDriveID: "root-reclaim", Node: Node{DriveID: strPtr("dup-1"), DriveName: "Dup", Size: 8}},
+		{ParentDriveID: "root-reclaim", Node: Node{DriveID: strPtr("dup-2"), DriveName: "Dup", Size: 8}},
+	}); err != nil {
+		t.Fatalf("ApplyInitialCrawl pass 1: %v", err)
+	}
+
+	pinnedFile, err := st.GetByDriveID(ctx, "file-1")
+	if err != nil {
+		t.Fatalf("GetByDriveID file-1: %v", err)
+	}
+	if err := st.SetDirectPin(ctx, pinnedFile.NodeID, true); err != nil {
+		t.Fatalf("SetDirectPin file-1: %v", err)
+	}
+
+	// Pass 2: pinned file-1 moves to Archive, freeing old folder dir-old ONLY after upsert,
+	// while new folder dir-new named "Reports" appears under root and surviving dup-1/dup-2 remain.
+	pass2Entries := []CrawlEntry{
+		{ParentDriveID: "root-reclaim", Node: Node{DriveID: strPtr("arch-dir"), DriveName: "Archive", IsDir: true}},
+		{ParentDriveID: "arch-dir", Node: Node{DriveID: strPtr("file-1"), DriveName: "pinned.txt", Size: 16}},
+		{ParentDriveID: "root-reclaim", Node: Node{DriveID: strPtr("dir-new"), DriveName: "Reports", IsDir: true}},
+		{ParentDriveID: "root-reclaim", Node: Node{DriveID: strPtr("dup-1"), DriveName: "Dup", Size: 8}},
+		{ParentDriveID: "root-reclaim", Node: Node{DriveID: strPtr("dup-2"), DriveName: "Dup", Size: 8}},
+	}
+	res2, err := st.ApplyInitialCrawl(ctx, "root-reclaim", "tok-2", pass2Entries)
+	if err != nil || !res2.Committed {
+		t.Fatalf("ApplyInitialCrawl pass 2 = (%+v, %v)", res2, err)
+	}
+
+	if _, gErr := st.GetByDriveID(ctx, "dir-old"); !errors.Is(gErr, ErrNotFound) {
+		t.Fatalf("dir-old survived post-upsert pruning: err=%v", gErr)
+	}
+	dirNew, err := st.LookupChild(ctx, RootNodeID, "Reports")
+	if err != nil || dirNew.DriveID == nil || *dirNew.DriveID != "dir-new" {
+		t.Fatalf("LookupChild(RootNodeID, Reports) = (%+v, %v), want dir-new", dirNew, err)
+	}
+
+	d1, err := st.GetByDriveID(ctx, "dup-1")
+	if err != nil || d1.LocalName != "Dup" {
+		t.Fatalf("dup-1 after pass 2 = (%+v, %v), want LocalName=Dup", d1, err)
+	}
+	d2, err := st.GetByDriveID(ctx, "dup-2")
+	if err != nil || d2.LocalName != "Dup (2)" {
+		t.Fatalf("dup-2 after pass 2 = (%+v, %v), want LocalName='Dup (2)'", d2, err)
+	}
+
+	// Pass 3: repeat crawl leaves dir-new at "Reports" and keeps dup-1 / dup-2 intact.
+	res3, err := st.ApplyInitialCrawl(ctx, "root-reclaim", "tok-3", pass2Entries)
+	if err != nil || !res3.Committed {
+		t.Fatalf("ApplyInitialCrawl pass 3 = (%+v, %v)", res3, err)
+	}
+	dirNewRepeat, err := st.LookupChild(ctx, RootNodeID, "Reports")
+	if err != nil || dirNewRepeat.DriveID == nil || *dirNewRepeat.DriveID != "dir-new" {
+		t.Fatalf("LookupChild(RootNodeID, Reports) after repeat = (%+v, %v), want dir-new", dirNewRepeat, err)
+	}
+	d1Repeat, err := st.GetByDriveID(ctx, "dup-1")
+	if err != nil || d1Repeat.LocalName != "Dup" {
+		t.Fatalf("dup-1 after repeat = (%+v, %v), want Dup", d1Repeat, err)
+	}
+	d2Repeat, err := st.GetByDriveID(ctx, "dup-2")
+	if err != nil || d2Repeat.LocalName != "Dup (2)" {
+		t.Fatalf("dup-2 after repeat = (%+v, %v), want 'Dup (2)'", d2Repeat, err)
 	}
 }

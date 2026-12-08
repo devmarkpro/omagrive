@@ -151,13 +151,22 @@ func (t Token) GoString() string {
 // Manager is the sole-writer persistence coordinator separating non-secret
 // configuration from 0600 secret OAuth credentials and tokens (INV-SEC-01).
 type Manager struct {
-	mu    sync.Mutex
-	paths Paths
+	mu                           sync.Mutex
+	paths                        Paths
+	beforeSyncDirAfterRenameHook func(targetName string) error
 }
 
 // NewManager constructs a sole-writer persistence Manager for paths.
 func NewManager(paths Paths) *Manager {
 	return &Manager{paths: paths}
+}
+
+// SetBeforeSyncDirAfterRenameHookForTest registers an optional hook invoked
+// inside atomicWriteFile right after os.Rename succeeds and before syncDir.
+func (m *Manager) SetBeforeSyncDirAfterRenameHookForTest(fn func(targetName string) error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.beforeSyncDirAfterRenameHook = fn
 }
 
 // Paths returns a copy of the configured Paths.
@@ -202,7 +211,7 @@ func (m *Manager) SaveConfig(cfg Config) error {
 	}
 	data = append(data, '\n')
 
-	return atomicWriteFile(m.paths.ConfigDir, configFileName, data, dirMode, fileMode, false)
+	return m.atomicWriteFile(m.paths.ConfigDir, configFileName, data, dirMode, fileMode, false)
 }
 
 // LoadCredentials reads OAuth client credentials from <StateDir>/credentials.json.
@@ -246,7 +255,7 @@ func (m *Manager) SaveCredentials(creds Credentials) error {
 	}
 	data = append(data, '\n')
 
-	return atomicWriteFile(m.paths.StateDir, credsFileName, data, dirMode, fileMode, true)
+	return m.atomicWriteFile(m.paths.StateDir, credsFileName, data, dirMode, fileMode, true)
 }
 
 // ClearCredentials removes <StateDir>/credentials.json if present.
@@ -305,7 +314,7 @@ func (m *Manager) SaveToken(tok Token) error {
 	}
 	data = append(data, '\n')
 
-	return atomicWriteFile(m.paths.StateDir, tokenFileName, data, dirMode, fileMode, true)
+	return m.atomicWriteFile(m.paths.StateDir, tokenFileName, data, dirMode, fileMode, true)
 }
 
 // ClearToken removes <StateDir>/token.json if present.
@@ -316,17 +325,9 @@ func (m *Manager) ClearToken() error {
 	return removeStateFile(m.paths.StateDir, m.paths.TokenFilePath())
 }
 
-// ClearConfig removes <ConfigDir>/config.json if present.
-func (m *Manager) ClearConfig() error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	return removeConfigFile(m.paths.ConfigDir, m.paths.ConfigFilePath())
-}
-
 // AuthSnapshot holds an opaque pre-update snapshot of raw credentials, token,
-// and config file bytes so failed auth persistence can roll back touched files
-// without exposing secret material outside package config (INV-SEC-01, INV-SEC-02).
+// and config file/symlink state so failed auth persistence can roll back touched
+// files without exposing secret material outside package config (INV-SEC-01, INV-SEC-02).
 type AuthSnapshot struct {
 	hasCreds  bool
 	credsData []byte
@@ -334,8 +335,10 @@ type AuthSnapshot struct {
 	hasToken  bool
 	tokenData []byte
 
-	hasConfig  bool
-	configData []byte
+	hasConfig           bool
+	configData          []byte
+	configIsSymlink     bool
+	configSymlinkTarget string
 }
 
 // String implements fmt.Stringer with redacted secrets (INV-SEC-02).
@@ -367,7 +370,7 @@ func (s *AuthSnapshot) HasConfig() bool {
 
 // SnapshotAuthFiles captures the raw on-disk state of credentials.json,
 // token.json, and config.json without parsing JSON so even corrupt or truncated
-// regular auth files can be snapshotted and replaced safely (INV-SEC-01).
+// regular auth files (and symlinked config.json) can be snapshotted and restored safely (INV-SEC-01).
 func (m *Manager) SnapshotAuthFiles() (*AuthSnapshot, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -392,11 +395,26 @@ func (m *Manager) SnapshotAuthFiles() (*AuthSnapshot, error) {
 		return nil, fmt.Errorf("snapshot token: %w", err)
 	}
 
-	if data, err := readRegularFile(m.paths.ConfigFilePath(), false); err == nil {
-		snap.hasConfig = true
-		snap.configData = data
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("snapshot config: %w", err)
+	cfgPath := m.paths.ConfigFilePath()
+	cfgInfo, lstatErr := os.Lstat(cfgPath)
+	if lstatErr == nil {
+		if cfgInfo.Mode()&os.ModeSymlink != 0 {
+			target, linkErr := os.Readlink(cfgPath)
+			if linkErr != nil {
+				return nil, fmt.Errorf("snapshot config symlink: %w", linkErr)
+			}
+			snap.hasConfig = true
+			snap.configIsSymlink = true
+			snap.configSymlinkTarget = target
+		}
+		if data, err := readRegularFile(cfgPath, false); err == nil {
+			snap.hasConfig = true
+			snap.configData = data
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("snapshot config: %w", err)
+		}
+	} else if !errors.Is(lstatErr, os.ErrNotExist) {
+		return nil, fmt.Errorf("snapshot config: %w", lstatErr)
 	}
 
 	return snap, nil
@@ -417,33 +435,35 @@ func (m *Manager) RestoreAuthFiles(snap *AuthSnapshot, credTouched, tokTouched b
 
 	var errs []error
 	if credTouched {
-		if snap.hasCreds {
-			if err := m.ensureStateIsolatedFromConfig(); err != nil {
-				errs = append(errs, fmt.Errorf("restore credentials: %w", err))
-			} else if err := atomicWriteFile(m.paths.StateDir, credsFileName, snap.credsData, dirMode, fileMode, true); err != nil {
-				errs = append(errs, fmt.Errorf("restore credentials: %w", err))
-			}
-		} else if err := removeStateFile(m.paths.StateDir, m.paths.CredentialsFilePath()); err != nil {
-			errs = append(errs, fmt.Errorf("remove credentials: %w", err))
+		if err := m.restoreStateFileLocked("credentials", credsFileName, m.paths.CredentialsFilePath(), snap.hasCreds, snap.credsData); err != nil {
+			errs = append(errs, err)
 		}
 	}
-
 	if tokTouched {
-		if snap.hasToken {
-			if err := m.ensureStateIsolatedFromConfig(); err != nil {
-				errs = append(errs, fmt.Errorf("restore token: %w", err))
-			} else if err := atomicWriteFile(m.paths.StateDir, tokenFileName, snap.tokenData, dirMode, fileMode, true); err != nil {
-				errs = append(errs, fmt.Errorf("restore token: %w", err))
-			}
-		} else if err := removeStateFile(m.paths.StateDir, m.paths.TokenFilePath()); err != nil {
-			errs = append(errs, fmt.Errorf("remove token: %w", err))
+		if err := m.restoreStateFileLocked("token", tokenFileName, m.paths.TokenFilePath(), snap.hasToken, snap.tokenData); err != nil {
+			errs = append(errs, err)
 		}
 	}
-
 	return errors.Join(errs...)
 }
 
-// RestoreConfig restores config.json from snap, or removes it if absent before.
+func (m *Manager) restoreStateFileLocked(label, fileName, filePath string, existed bool, data []byte) error {
+	if existed {
+		if err := m.ensureStateIsolatedFromConfig(); err != nil {
+			return fmt.Errorf("restore %s: %w", label, err)
+		}
+		if err := m.atomicWriteFile(m.paths.StateDir, fileName, data, dirMode, fileMode, true); err != nil {
+			return fmt.Errorf("restore %s: %w", label, err)
+		}
+		return nil
+	}
+	if err := removeStateFile(m.paths.StateDir, filePath); err != nil {
+		return fmt.Errorf("remove %s: %w", label, err)
+	}
+	return nil
+}
+
+// RestoreConfig restores config.json from snap (preserving symlinks), or removes it if absent before.
 func (m *Manager) RestoreConfig(snap *AuthSnapshot) error {
 	if snap == nil {
 		return errors.New("restore config: snapshot must not be nil")
@@ -453,7 +473,13 @@ func (m *Manager) RestoreConfig(snap *AuthSnapshot) error {
 	defer m.mu.Unlock()
 
 	if snap.hasConfig {
-		if err := atomicWriteFile(m.paths.ConfigDir, configFileName, snap.configData, dirMode, fileMode, false); err != nil {
+		if snap.configIsSymlink {
+			if err := atomicWriteSymlink(m.paths.ConfigDir, configFileName, snap.configSymlinkTarget, dirMode); err != nil {
+				return fmt.Errorf("restore config symlink: %w", err)
+			}
+			return nil
+		}
+		if err := m.atomicWriteFile(m.paths.ConfigDir, configFileName, snap.configData, dirMode, fileMode, false); err != nil {
 			return fmt.Errorf("restore config: %w", err)
 		}
 		return nil
@@ -671,7 +697,7 @@ func readRegularFile(path string, rejectSymlink bool) ([]byte, error) {
 	return os.ReadFile(filepath.Clean(path))
 }
 
-func atomicWriteFile(dir, targetName string, data []byte, dirPerm, perm os.FileMode, rejectSymlink bool) error {
+func (m *Manager) atomicWriteFile(dir, targetName string, data []byte, dirPerm, perm os.FileMode, rejectSymlink bool) error {
 	if err := ensureSecureDir(dir, dirPerm, rejectSymlink); err != nil {
 		return err
 	}
@@ -690,11 +716,10 @@ func atomicWriteFile(dir, targetName string, data []byte, dirPerm, perm os.FileM
 		}
 	}
 
-	var rnd [12]byte
-	if _, err := rand.Read(rnd[:]); err != nil {
-		return fmt.Errorf("generate temp suffix: %w", err)
+	tmpPath, err := newTempSiblingPath(dir, targetName)
+	if err != nil {
+		return err
 	}
-	tmpPath := filepath.Join(dir, fmt.Sprintf(".tmp-%s-%s", targetName, hex.EncodeToString(rnd[:])))
 
 	// INV-SEC-01: Create directly with 0600 (never 0644 + chmod) and enforce via fd chmod before writing.
 	// #nosec G304 -- tmpPath is constructed inside verified dir with random suffix.
@@ -731,7 +756,49 @@ func atomicWriteFile(dir, targetName string, data []byte, dirPerm, perm os.FileM
 	}
 	cleanup = false
 
+	if m != nil && m.beforeSyncDirAfterRenameHook != nil {
+		if err := m.beforeSyncDirAfterRenameHook(targetName); err != nil {
+			return err
+		}
+	}
+
 	return syncDir(dir)
+}
+
+func atomicWriteSymlink(dir, targetName, symlinkTarget string, dirPerm os.FileMode) error {
+	if err := ensureSecureDir(dir, dirPerm, false); err != nil {
+		return err
+	}
+
+	tmpPath, err := newTempSiblingPath(dir, targetName)
+	if err != nil {
+		return err
+	}
+	if err := os.Symlink(symlinkTarget, tmpPath); err != nil {
+		return fmt.Errorf("create temp symlink %s: %w", tmpPath, err)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	targetPath := filepath.Join(dir, targetName)
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return fmt.Errorf("rename symlink %s -> %s: %w", tmpPath, targetPath, err)
+	}
+	cleanup = false
+
+	return syncDir(dir)
+}
+
+func newTempSiblingPath(dir, targetName string) (string, error) {
+	var rnd [12]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return "", fmt.Errorf("generate temp suffix: %w", err)
+	}
+	return filepath.Join(dir, fmt.Sprintf(".tmp-%s-%s", targetName, hex.EncodeToString(rnd[:]))), nil
 }
 
 func writeFull(f *os.File, data []byte) error {

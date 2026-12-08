@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -13,7 +12,6 @@ import (
 	"time"
 
 	"golang.org/x/oauth2"
-	"golang.org/x/oauth2/google"
 
 	"github.com/devmarkpro/omagrive/daemon/internal/config"
 )
@@ -48,26 +46,9 @@ func NewPersistentTokenSource(opts TokenSourceOptions) (*PersistentTokenSource, 
 	if opts.ConfigManager == nil {
 		return nil, errors.New("PersistentTokenSource requires non-nil ConfigManager")
 	}
-	endpoint := opts.Endpoint
-	if endpoint.AuthURL == "" && endpoint.TokenURL == "" {
-		endpoint = google.Endpoint
-	}
-	if endpoint.AuthURL == "" || endpoint.TokenURL == "" {
-		return nil, errors.New("PersistentTokenSource Endpoint requires both AuthURL and TokenURL")
-	}
-	if _, err := validateEndpointURL(endpoint.AuthURL); err != nil {
-		return nil, fmt.Errorf("invalid Endpoint.AuthURL: %w", err)
-	}
-	if _, err := validateEndpointURL(endpoint.TokenURL); err != nil {
-		return nil, fmt.Errorf("invalid Endpoint.TokenURL: %w", err)
-	}
-	httpClient := opts.HTTPClient
-	if httpClient == nil {
-		httpClient = defaultAuthHTTPClient()
-	}
-	logger := opts.Logger
-	if logger == nil {
-		logger = slog.New(slog.NewTextHandler(io.Discard, config.NewLoggerOptions(slog.LevelInfo)))
+	endpoint, httpClient, logger, err := resolveAuthDependencies("PersistentTokenSource", opts.Endpoint, opts.HTTPClient, opts.Logger)
+	if err != nil {
+		return nil, err
 	}
 
 	return &PersistentTokenSource{
@@ -86,6 +67,23 @@ func (p *PersistentTokenSource) Token() (*oauth2.Token, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTokenRefreshTimeout)
 	defer cancel()
 	return p.TokenWithContext(ctx)
+}
+
+func (p *PersistentTokenSource) reportAuthFailure(unlock func(), authErr error) error {
+	onErr := p.onAuthError
+	unlock()
+	if onErr != nil {
+		onErr(authErr)
+	}
+	return authErr
+}
+
+func (p *PersistentTokenSource) handleLoadAuthError(unlock func(), what, missingMsg string, err error, secrets ...string) error {
+	if errors.Is(err, os.ErrNotExist) {
+		return p.reportAuthFailure(unlock, fmt.Errorf("%w: %s", ErrAuthRequired, missingMsg))
+	}
+	unlock()
+	return fmt.Errorf("load oauth %s: %s", what, scrubSecrets(err.Error(), secrets...))
 }
 
 // TokenWithContext returns a valid OAuth2 access token using ctx for refresh HTTP calls.
@@ -117,39 +115,15 @@ func (p *PersistentTokenSource) TokenWithContext(ctx context.Context) (*oauth2.T
 
 	creds, err := p.cfgMgr.LoadCredentials()
 	if err != nil {
-		onErr := p.onAuthError
-		unlock()
-		if errors.Is(err, os.ErrNotExist) {
-			authErr := fmt.Errorf("%w: missing OAuth credentials", ErrAuthRequired)
-			if onErr != nil {
-				onErr(authErr)
-			}
-			return nil, authErr
-		}
-		return nil, fmt.Errorf("load oauth credentials: %s", scrubSecrets(err.Error()))
+		return nil, p.handleLoadAuthError(unlock, "credentials", "missing OAuth credentials", err)
 	}
 	if strings.TrimSpace(creds.ClientID) == "" || strings.TrimSpace(creds.ClientSecret) == "" {
-		onErr := p.onAuthError
-		unlock()
-		authErr := fmt.Errorf("%w: empty OAuth credentials", ErrAuthRequired)
-		if onErr != nil {
-			onErr(authErr)
-		}
-		return nil, authErr
+		return nil, p.reportAuthFailure(unlock, fmt.Errorf("%w: empty OAuth credentials", ErrAuthRequired))
 	}
 
 	stored, err := p.cfgMgr.LoadToken()
 	if err != nil {
-		onErr := p.onAuthError
-		unlock()
-		if errors.Is(err, os.ErrNotExist) {
-			authErr := fmt.Errorf("%w: missing stored OAuth token", ErrAuthRequired)
-			if onErr != nil {
-				onErr(authErr)
-			}
-			return nil, authErr
-		}
-		return nil, fmt.Errorf("load oauth token: %s", scrubSecrets(err.Error(), creds.ClientSecret))
+		return nil, p.handleLoadAuthError(unlock, "token", "missing stored OAuth token", err, creds.ClientSecret)
 	}
 
 	seed := &oauth2.Token{
@@ -159,14 +133,9 @@ func (p *PersistentTokenSource) TokenWithContext(ctx context.Context) (*oauth2.T
 		Expiry:       stored.Expiry,
 	}
 	if !seed.Valid() && strings.TrimSpace(seed.RefreshToken) == "" {
-		onErr := p.onAuthError
-		unlock()
 		authErr := fmt.Errorf("%w: token expired and refresh token missing", ErrAuthRequired)
 		p.logger.Warn("oauth token unusable", "error_code", "AUTH_REQUIRED")
-		if onErr != nil {
-			onErr(authErr)
-		}
-		return nil, authErr
+		return nil, p.reportAuthFailure(unlock, authErr)
 	}
 
 	oauthCfg := &oauth2.Config{
@@ -181,14 +150,9 @@ func (p *PersistentTokenSource) TokenWithContext(ctx context.Context) (*oauth2.T
 	newTok, err := oauthCfg.TokenSource(refreshCtx, seed).Token()
 	if err != nil {
 		if IsInvalidGrant(err) {
-			onErr := p.onAuthError
-			unlock()
 			authErr := fmt.Errorf("%w: refresh token rejected (invalid_grant)", ErrAuthRequired)
 			p.logger.Warn("oauth token refresh rejected", "error_code", "AUTH_REQUIRED", "reason", "invalid_grant")
-			if onErr != nil {
-				onErr(authErr)
-			}
-			return nil, authErr
+			return nil, p.reportAuthFailure(unlock, authErr)
 		}
 		unlock()
 

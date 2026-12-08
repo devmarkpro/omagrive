@@ -781,4 +781,96 @@ func TestINV_SEC_01_AuthSnapshotAndRestore(t *testing.T) {
 	if err != nil || !bytes.Equal(gotRawTok, corruptBytes) {
 		t.Fatalf("restored token bytes = (%q, %v), want %q", string(gotRawTok), err, string(corruptBytes))
 	}
+
+	// 3. Symlinked config.json (inside regular or symlinked ConfigDir) preserves its symlink target across SaveConfig -> RestoreConfig.
+	for _, symConfigDir := range []bool{false, true} {
+		subName := "regular_config_dir"
+		if symConfigDir {
+			subName = "symlinked_config_dir"
+		}
+		t.Run(subName, func(t *testing.T) {
+			root := t.TempDir()
+			p := Paths{
+				ConfigDir:  filepath.Join(root, "config"),
+				StateDir:   filepath.Join(root, "state"),
+				DataDir:    filepath.Join(root, "data"),
+				RuntimeDir: filepath.Join(root, "runtime"),
+				MountDir:   filepath.Join(root, "mount"),
+			}
+			if symConfigDir {
+				realCfgDir := filepath.Join(root, "real-config")
+				if mkErr := os.MkdirAll(realCfgDir, 0o755); mkErr != nil {
+					t.Fatalf("MkdirAll realCfgDir: %v", mkErr)
+				}
+				if slErr := os.Symlink(realCfgDir, p.ConfigDir); slErr != nil {
+					t.Fatalf("Symlink ConfigDir: %v", slErr)
+				}
+			} else if mkErr := os.MkdirAll(p.ConfigDir, 0o700); mkErr != nil {
+				t.Fatalf("MkdirAll ConfigDir: %v", mkErr)
+			}
+
+			dotfilesDir := filepath.Join(root, "dotfiles")
+			if mkErr := os.MkdirAll(dotfilesDir, 0o700); mkErr != nil {
+				t.Fatalf("MkdirAll dotfiles: %v", mkErr)
+			}
+			targetFile := filepath.Join(dotfilesDir, "omagdrive-config.json")
+			if wrErr := os.WriteFile(targetFile, []byte("{\n  \"account_id\": \"acct-symlink\",\n  \"account_email\": \"sym@example.com\"\n}\n"), 0o600); wrErr != nil {
+				t.Fatalf("WriteFile symlink target: %v", wrErr)
+			}
+			if slErr := os.Symlink(targetFile, p.ConfigFilePath()); slErr != nil {
+				t.Fatalf("Symlink config.json: %v", slErr)
+			}
+
+			m := NewManager(p)
+			symSnap, sErr := m.SnapshotAuthFiles()
+			if sErr != nil {
+				t.Fatalf("SnapshotAuthFiles symlink config: %v", sErr)
+			}
+			if !symSnap.HasConfig() {
+				t.Fatal("HasConfig unexpectedly false on symlinked config.json")
+			}
+
+			// Simulate SaveConfig replacing config.json during sign-in (with an after-rename hook test too).
+			hookErr := errors.New("injected syncDir error")
+			m.SetBeforeSyncDirAfterRenameHookForTest(func(target string) error {
+				if target == configFileName {
+					return hookErr
+				}
+				return nil
+			})
+			saveErr := m.SaveConfig(Config{CacheLimitBytes: DefaultCacheLimitBytes, PollIntervalSec: DefaultPollIntervalSec, LogLevel: DefaultLogLevel, AccountID: "acct-new"})
+			m.SetBeforeSyncDirAfterRenameHookForTest(nil)
+			if !errors.Is(saveErr, hookErr) {
+				t.Fatalf("SaveConfig hook err = %v, want %v", saveErr, hookErr)
+			}
+
+			// Verify SaveConfig replaced config.json with a regular file before rollback.
+			midInfo, lErr := os.Lstat(p.ConfigFilePath())
+			if lErr != nil {
+				t.Fatalf("Lstat config.json after SaveConfig: %v", lErr)
+			}
+			if midInfo.Mode()&os.ModeSymlink != 0 {
+				t.Fatal("expected SaveConfig atomicWriteFile to overwrite config.json symlink with regular file before RestoreConfig")
+			}
+
+			if rErr := m.RestoreConfig(symSnap); rErr != nil {
+				t.Fatalf("RestoreConfig symlink: %v", rErr)
+			}
+			restoredInfo, lErr := os.Lstat(p.ConfigFilePath())
+			if lErr != nil {
+				t.Fatalf("Lstat config.json after RestoreConfig: %v", lErr)
+			}
+			if restoredInfo.Mode()&os.ModeSymlink == 0 {
+				t.Fatal("expected RestoreConfig to restore config.json as a symlink")
+			}
+			gotTarget, rlErr := os.Readlink(p.ConfigFilePath())
+			if rlErr != nil || gotTarget != targetFile {
+				t.Fatalf("Readlink config.json = (%q, %v), want %q", gotTarget, rlErr, targetFile)
+			}
+			gotCfg, lcErr := m.LoadConfig()
+			if lcErr != nil || gotCfg.AccountID != "acct-symlink" || gotCfg.AccountEmail != "sym@example.com" {
+				t.Fatalf("LoadConfig after symlink restore = (%+v, %v)", gotCfg, lcErr)
+			}
+		})
+	}
 }

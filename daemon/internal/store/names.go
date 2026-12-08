@@ -146,6 +146,32 @@ func formatCollisionName(base string, n int) string {
 	return truncateUTF8(stem, budget) + suffix + ext
 }
 
+func collisionRank(baseName, localName string) (int, bool) {
+	if !IsValidPOSIXName(baseName) {
+		baseName = EscapePOSIXName(baseName, "")
+	}
+	if localName == baseName {
+		return 1, true
+	}
+	_, ext := splitStemExt(baseName)
+	trimmed := localName
+	if ext != "" && strings.HasSuffix(trimmed, ext) {
+		trimmed = strings.TrimSuffix(trimmed, ext)
+	}
+	if len(trimmed) < 4 || trimmed[len(trimmed)-1] != ')' {
+		return 0, false
+	}
+	openIdx := strings.LastIndex(trimmed[:len(trimmed)-1], " (")
+	if openIdx < 0 {
+		return 0, false
+	}
+	n, err := strconv.Atoi(trimmed[openIdx+2 : len(trimmed)-1])
+	if err != nil || n < 2 || localName != formatCollisionName(baseName, n) {
+		return 0, false
+	}
+	return n, true
+}
+
 // AllocateUniqueLocalNameTx selects the lowest unused local_name under parentID
 // among active (trashed = 0) siblings inside tx, keeping the plain escaped name
 // when available and using "stem (N)ext" (N >= 2) <= 255 bytes on collisions

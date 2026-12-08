@@ -97,9 +97,15 @@ func (t *contextBearerTransport) RoundTrip(req *http.Request) (*http.Response, e
 		tok, err = t.ts.Token()
 	}
 	if err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
 		return nil, err
 	}
 	if tok == nil || strings.TrimSpace(tok.AccessToken) == "" {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
 		return nil, fmt.Errorf("%w: token source returned empty access token", auth.ErrAuthRequired)
 	}
 	clone := req.Clone(req.Context())
@@ -237,51 +243,31 @@ func (o *OfflineTracker) Allow() (bool, time.Duration) {
 
 // AcquireProbe checks backoff state and, when a probe is needed after expiry,
 // atomically reserves the single in-flight probe slot and returns the current
-// attempt generation, probe token, and a release callback that safely frees that slot.
-func (o *OfflineTracker) AcquireProbe() (allowed bool, retryIn time.Duration, attemptGen uint64, probeToken uint64, release func()) {
+// attempt generation plus a release callback that safely frees that slot.
+func (o *OfflineTracker) AcquireProbe() (allowed bool, retryIn time.Duration, attemptGen uint64, release func()) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
 	if o.failures == 0 {
-		return true, 0, o.stateGen, 0, func() {}
+		return true, 0, o.stateGen, func() {}
 	}
 	now := o.now()
 	if now.Before(o.backoffUntil) {
-		return false, o.backoffUntil.Sub(now), o.stateGen, 0, func() {}
+		return false, o.backoffUntil.Sub(now), o.stateGen, func() {}
 	}
 	if o.probeInFlight {
-		return false, o.base, o.stateGen, 0, func() {}
+		return false, o.base, o.stateGen, func() {}
 	}
 	o.probeInFlight = true
 	o.probeGen++
 	gen := o.probeGen
 	attemptGen = o.stateGen
 	var once sync.Once
-	return true, 0, attemptGen, gen, func() {
+	return true, 0, attemptGen, func() {
 		once.Do(func() {
 			o.releaseProbeGen(gen)
 		})
 	}
-}
-
-// CheckAdmitted verifies immediately before dialing/sending that an attempt
-// admitted before rate-limit pacing is still allowed under current offline
-// backoff and single-probe rules.
-func (o *OfflineTracker) CheckAdmitted(probeToken uint64) (bool, time.Duration) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-
-	if o.failures == 0 {
-		return true, 0
-	}
-	now := o.now()
-	if now.Before(o.backoffUntil) {
-		return false, o.backoffUntil.Sub(now)
-	}
-	if o.probeInFlight && (probeToken == 0 || probeToken != o.probeGen) {
-		return false, o.base
-	}
-	return true, 0
 }
 
 // RecordSuccess clears sticky offline backoff only if no newer network failure
