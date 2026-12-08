@@ -617,8 +617,8 @@ func (b *BlobStore) CreateEmptyDirtyBlob(ctx context.Context, nodeID int64) erro
 
 const (
 	undoJournalMagic      = "OMAGUNDO"
-	undoJournalVersion    = uint32(2)
-	undoJournalHeaderSize = 72
+	undoJournalVersion    = uint32(3)
+	undoJournalHeaderSize = 80
 	copyBufSize           = 32 * 1024
 
 	undoModePatch     uint8 = 0
@@ -634,6 +634,7 @@ type undoJournalHeader struct {
 	OrigGen     int64
 	OrigSize    int64
 	OrigMTime   int64
+	OrigDBMTime int64
 	TargetMTime int64
 	PatchOffset int64
 	PatchLen    int64
@@ -1102,6 +1103,7 @@ func (b *BlobStore) UpdateNodeMTimeSynced(ctx context.Context, nodeID, mtimeNano
 				NodeID:      nodeID,
 				OrigGen:     node.Generation,
 				OrigMTime:   origMTime,
+				OrigDBMTime: node.MTime,
 				TargetMTime: mtimeNano,
 			}
 			jPath := b.undoJournalPath(nodeID)
@@ -1569,6 +1571,19 @@ func (b *BlobStore) ApplyUploadConflictResult(
 	if remoteMeta.Name != "" {
 		origName = remoteMeta.Name
 	}
+	parentID := RootNodeID
+	if node.ParentID != nil && *node.ParentID >= RootNodeID {
+		parentID = *node.ParentID
+	}
+	origLocalName := node.LocalName
+	if !remoteMeta.Trashed && origName != node.DriveName {
+		desiredOrigLocal := EscapePOSIXName(origName, workspaceStubExtension(node))
+		allocOrigLocal, allocOrigErr := AllocateUniqueLocalNameTx(ctx, tx, parentID, desiredOrigLocal, nodeID)
+		if allocOrigErr != nil {
+			return false, allocOrigErr
+		}
+		origLocalName = allocOrigLocal
+	}
 	origMime := node.MimeType
 	if remoteMeta.MimeType != "" {
 		origMime = remoteMeta.MimeType
@@ -1581,10 +1596,12 @@ func (b *BlobStore) ApplyUploadConflictResult(
 	if remoteMeta.WebViewLink != "" {
 		origWebLink = remoteMeta.WebViewLink
 	}
+	remoteTrashedInt := boolToInt(remoteMeta.Trashed)
 	if _, err := tx.ExecContext(
 		ctx,
 		`UPDATE nodes SET
 			drive_name = ?,
+			local_name = ?,
 			mime_type = ?,
 			size = ?,
 			mtime = ?,
@@ -1595,9 +1612,11 @@ func (b *BlobStore) ApplyUploadConflictResult(
 			web_view_link = ?,
 			dirty = 0,
 			remote_changed = 0,
-			trashed = ?
+			trashed = ?,
+			direct_pin = CASE WHEN ? != 0 THEN 0 ELSE direct_pin END
 		WHERE node_id = ?`,
 		origName,
+		origLocalName,
 		origMime,
 		remoteMeta.Size,
 		origMTime,
@@ -1606,7 +1625,8 @@ func (b *BlobStore) ApplyUploadConflictResult(
 		remoteMeta.HeadRevisionID,
 		remoteMeta.MD5Checksum,
 		origWebLink,
-		boolToInt(remoteMeta.Trashed),
+		remoteTrashedInt,
+		remoteTrashedInt,
 		nodeID,
 	); err != nil {
 		return false, fmt.Errorf("refresh conflicted original node %d: %w", nodeID, err)
@@ -1616,10 +1636,6 @@ func (b *BlobStore) ApplyUploadConflictResult(
 		return false, fmt.Errorf("clear chunks on conflicted node %d: %w", nodeID, err)
 	}
 
-	parentID := RootNodeID
-	if node.ParentID != nil && *node.ParentID >= RootNodeID {
-		parentID = *node.ParentID
-	}
 	desiredLocal := EscapePOSIXName(conflictName, "")
 	uniqueLocal, allocErr := AllocateUniqueLocalNameTx(ctx, tx, parentID, desiredLocal, 0)
 	if allocErr != nil {
@@ -1698,6 +1714,7 @@ type undoJournalWire struct {
 	OrigGen     int64
 	OrigSize    int64
 	OrigMTime   int64
+	OrigDBMTime int64
 	TargetMTime int64
 	PatchOffset int64
 	PatchLen    int64
@@ -1715,6 +1732,7 @@ func encodeUndoJournalHeader(hdr undoJournalHeader) [undoJournalHeaderSize]byte 
 	wire.OrigGen = hdr.OrigGen
 	wire.OrigSize = hdr.OrigSize
 	wire.OrigMTime = hdr.OrigMTime
+	wire.OrigDBMTime = hdr.OrigDBMTime
 	wire.TargetMTime = hdr.TargetMTime
 	wire.PatchOffset = hdr.PatchOffset
 	wire.PatchLen = hdr.PatchLen
@@ -1744,6 +1762,7 @@ func decodeUndoJournalHeader(raw []byte) (undoJournalHeader, bool) {
 		OrigGen:     wire.OrigGen,
 		OrigSize:    wire.OrigSize,
 		OrigMTime:   wire.OrigMTime,
+		OrigDBMTime: wire.OrigDBMTime,
 		TargetMTime: wire.TargetMTime,
 		PatchOffset: wire.PatchOffset,
 		PatchLen:    wire.PatchLen,
@@ -1905,7 +1924,7 @@ func (b *BlobStore) resolveUndoJournalPathLocked(ctx context.Context, nodeID int
 	shouldReplay := false
 	if qErr == nil && trashed == 0 {
 		if hdr.Mode == undoModeMTimeOnly {
-			shouldReplay = curMTime != hdr.TargetMTime
+			shouldReplay = curGen == hdr.OrigGen && curMTime == hdr.OrigDBMTime && curMTime != hdr.TargetMTime
 		} else {
 			shouldReplay = curGen == hdr.OrigGen
 		}

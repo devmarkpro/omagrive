@@ -1294,3 +1294,115 @@ func TestUploaderConflictUtimensSupersededLineageAndIdempotentRecovery(t *testin
 		t.Fatalf("expected all ops drained after idempotent conflict recovery, pending=%d err=%v", cnt, err)
 	}
 }
+
+func TestUploaderConflictForkMissingCreatedIDRegeneratesAndRecovers(t *testing.T) {
+	ctx := context.Background()
+	curNow := time.Date(2099, 4, 2, 10, 0, 0, 0, time.UTC)
+	md := &mockDriveWriter{files: make(map[string]drive.FileMeta)}
+	st, blobs, u, _ := setupUploaderHarness(t, md, func(o *UploaderOptions) {
+		o.Now = func() time.Time { return curNow }
+	})
+
+	origRev := "rev-1"
+	rootID := store.RootNodeID
+	n, err := st.UpsertNode(ctx, store.Node{
+		ParentID:         &rootID,
+		DriveID:          strPtr("drv-orig-404"),
+		DriveName:        "notes.txt",
+		MimeType:         "text/plain",
+		Size:             4,
+		MTime:            1000,
+		BaseRevisionID:   origRev,
+		RemoteRevisionID: origRev,
+		CanEdit:          true,
+		CanDownload:      true,
+		CanTrash:         true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+	if err := blobs.WriteChunk(ctx, n.NodeID, 0, []byte("seed")); err != nil {
+		t.Fatalf("WriteChunk: %v", err)
+	}
+	if _, _, err := blobs.WriteLocalAt(ctx, n.NodeID, []byte("mine"), 0, 2000); err != nil {
+		t.Fatalf("WriteLocalAt: %v", err)
+	}
+	dirtyNode, err := st.GetNode(ctx, n.NodeID)
+	if err != nil {
+		t.Fatalf("GetNode: %v", err)
+	}
+	opID, err := st.EnqueueOrCoalesceContentUpload(ctx, dirtyNode.NodeID, 0)
+	if err != nil {
+		t.Fatalf("EnqueueOrCoalesceContentUpload: %v", err)
+	}
+	md.files["drv-orig-404"] = drive.FileMeta{
+		ID:                   "drv-orig-404",
+		Name:                 "notes.txt",
+		MimeType:             "text/plain",
+		Size:                 4,
+		HeadRevisionID:       "rev-2",
+		MD5Checksum:          "remotemd5",
+		ModifiedTimeUnixNano: 3000,
+		CanEdit:              true,
+		CanDownload:          true,
+		CanTrash:             true,
+	}
+
+	var genSeq atomic.Int32
+	md.genIDFn = func(context.Context) (string, error) {
+		return fmt.Sprintf("fresh-conflict-%d", genSeq.Add(1)), nil
+	}
+	stalePayload, err := json.Marshal(conflictUploadPayload{
+		ConflictID:        "gone-conflict-id",
+		ConflictCreatedID: "gone-conflict-id",
+		ConflictName:      "notes.conflicted.txt",
+		ConflictGen:       dirtyNode.Generation,
+	})
+	if err != nil {
+		t.Fatalf("Marshal payload: %v", err)
+	}
+	if err := st.UpdateUploadPayloadJSON(ctx, opID, string(stalePayload)); err != nil {
+		t.Fatalf("UpdateUploadPayloadJSON: %v", err)
+	}
+
+	md.getMetaFn = func(_ context.Context, driveID string) (drive.FileMeta, error) {
+		if driveID == "gone-conflict-id" {
+			return drive.FileMeta{}, fmt.Errorf("%w: gone on Drive", drive.ErrNotFound)
+		}
+		md.mu.Lock()
+		defer md.mu.Unlock()
+		return md.files[driveID], nil
+	}
+	var createdWithID string
+	md.createFn = func(_ context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error) {
+		createdWithID = req.PreGeneratedID
+		meta := drive.FileMeta{
+			ID:                   req.PreGeneratedID,
+			Name:                 req.Name,
+			MimeType:             req.MimeType,
+			Size:                 req.Size,
+			HeadRevisionID:       "rev-conflict-new",
+			MD5Checksum:          "conflictmd5",
+			ModifiedTimeUnixNano: req.ModifiedTime,
+			CanEdit:              true,
+			CanDownload:          true,
+			CanTrash:             true,
+		}
+		md.mu.Lock()
+		md.files[meta.ID] = meta
+		md.mu.Unlock()
+		return meta, nil
+	}
+
+	u.step(ctx)
+
+	if createdWithID != "fresh-conflict-1" {
+		t.Fatalf("expected regenerated ConflictID fresh-conflict-1 on 404, got %q", createdWithID)
+	}
+	if cnt, err := st.CountPendingUploads(ctx); err != nil || cnt != 0 {
+		t.Fatalf("expected conflict op completed after regenerating 404 ConflictCreatedID, pending=%d err=%v", cnt, err)
+	}
+	if _, err := st.GetByDriveID(ctx, "fresh-conflict-1"); err != nil {
+		t.Fatalf("expected fresh-conflict-1 committed locally, err=%v", err)
+	}
+}

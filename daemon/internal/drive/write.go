@@ -736,6 +736,7 @@ func (c *Client) uploadChunksResumable(
 	}
 
 	buf := make([]byte, chunkSize)
+	attempt := 0
 	for offset < totalSize {
 		if err := ctx.Err(); err != nil {
 			return nil, false, err
@@ -750,7 +751,7 @@ func (c *Client) uploadChunksResumable(
 		chunkBytes := buf[:partLen]
 		endByte := offset + partLen - 1
 
-		res, err := c.doUploadHTTP(ctx, true, chunkTimeout, func(callCtx context.Context) (*http.Request, error) {
+		res, retryable, retryAfter, err := c.doUploadHTTPOneAttempt(ctx, true, chunkTimeout, func(callCtx context.Context) (*http.Request, error) {
 			httpReq, err := http.NewRequestWithContext(callCtx, http.MethodPut, sessionURI, bytes.NewReader(chunkBytes))
 			if err != nil {
 				return nil, err
@@ -761,8 +762,36 @@ func (c *Client) uploadChunksResumable(
 			return httpReq, nil
 		})
 		if err != nil {
-			return nil, false, err
+			if !retryable || attempt >= c.pacer.maxRetries {
+				return nil, false, wrapWriteDriveError("drive resumable upload", err)
+			}
+			delay := c.pacer.nextDelay(attempt, retryAfter)
+			if sleepErr := c.pacer.sleep(ctx, delay); sleepErr != nil {
+				return nil, false, sleepErr
+			}
+			attempt++
+
+			probedOffset, doneMeta, expired, probeErr := c.probeResumableSession(ctx, sessionURI, totalSize)
+			if probeErr != nil {
+				return nil, false, probeErr
+			}
+			if expired {
+				return nil, true, nil
+			}
+			if doneMeta != nil {
+				return doneMeta, false, nil
+			}
+			if probedOffset < 0 || probedOffset >= totalSize {
+				return nil, false, fmt.Errorf("resumable probe offset %d out of bounds [0..%d)", probedOffset, totalSize)
+			}
+			if probedOffset > offset {
+				attempt = 0
+			}
+			offset = probedOffset
+			continue
 		}
+		attempt = 0
+
 		if res.statusCode == http.StatusNotFound || res.statusCode == http.StatusGone {
 			return nil, true, nil
 		}
@@ -797,20 +826,48 @@ func (c *Client) doUploadHTTP(
 	if c.httpClient == nil {
 		return uploadHTTPResult{}, errors.New("drive upload: httpClient must not be nil")
 	}
+	if ctx == nil {
+		return uploadHTTPResult{}, errors.New("drive upload: context must not be nil")
+	}
+	var out uploadHTTPResult
+	if err := c.retryLoop(ctx, func() (bool, time.Duration, error) {
+		res, retryable, retryAfter, attemptErr := c.doUploadHTTPOneAttempt(ctx, allowSessionGone, attemptTimeout, buildReq)
+		if attemptErr == nil {
+			out = res
+		}
+		return retryable, retryAfter, attemptErr
+	}); err != nil {
+		return uploadHTTPResult{}, wrapWriteDriveError("drive resumable upload", err)
+	}
+	return out, nil
+}
+
+func (c *Client) doUploadHTTPOneAttempt(
+	ctx context.Context,
+	allowSessionGone bool,
+	attemptTimeout time.Duration,
+	buildReq func(callCtx context.Context) (*http.Request, error),
+) (uploadHTTPResult, bool, time.Duration, error) {
+	if c.httpClient == nil {
+		return uploadHTTPResult{}, false, 0, errors.New("drive upload: httpClient must not be nil")
+	}
+	if ctx == nil {
+		return uploadHTTPResult{}, false, 0, errors.New("drive upload: context must not be nil")
+	}
 	uploadClient := *c.httpClient
 	uploadClient.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
 
 	var out uploadHTTPResult
-	if err := c.doAPIWithTimeout(ctx, attemptTimeout, func(callCtx context.Context) error {
-		httpReq, err := buildReq(callCtx)
-		if err != nil {
-			return err
+	retryable, retryAfter, err := c.doAPIAttemptWithTimeout(ctx, attemptTimeout, func(callCtx context.Context) error {
+		httpReq, reqErr := buildReq(callCtx)
+		if reqErr != nil {
+			return reqErr
 		}
-		resp, err := uploadClient.Do(httpReq)
-		if err != nil {
-			return err
+		resp, doErr := uploadClient.Do(httpReq)
+		if doErr != nil {
+			return doErr
 		}
 		defer func() { _ = resp.Body.Close() }()
 
@@ -844,13 +901,14 @@ func (c *Client) doUploadHTTP(
 			body:       body,
 		}
 		return nil
-	}); err != nil {
-		return uploadHTTPResult{}, wrapWriteDriveError("drive resumable upload", err)
+	})
+	if err != nil {
+		return uploadHTTPResult{}, retryable, retryAfter, err
 	}
 	if out.statusCode >= 300 && out.statusCode < 400 && out.statusCode != http.StatusPermanentRedirect {
-		return uploadHTTPResult{}, fmt.Errorf("%w: unexpected HTTP %d redirect", ErrUploadHostMismatch, out.statusCode)
+		return uploadHTTPResult{}, false, 0, fmt.Errorf("%w: unexpected HTTP %d redirect", ErrUploadHostMismatch, out.statusCode)
 	}
-	return out, nil
+	return out, false, 0, nil
 }
 
 func buildUploadGoogleAPIError(statusCode int, hdr http.Header, body []byte) error {

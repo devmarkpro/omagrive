@@ -45,6 +45,14 @@ type OpenHandleTracker interface {
 	OnRelease(nodeID int64)
 }
 
+// WriteHydrationProtector optionally extends OpenHandleTracker to exempt a
+// node from sliding-window chunk hole-punching while a partial write or
+// non-zero truncate hydrates an uncached clean file (INV-DATA-02).
+type WriteHydrationProtector interface {
+	BeginWriteHydration(nodeID int64)
+	EndWriteHydration(nodeID int64)
+}
+
 // MountOptions configures a live FUSE3 mount for OmaGDrive.
 type MountOptions struct {
 	Mountpoint          string
@@ -273,6 +281,9 @@ func Mount(ctx context.Context, opts MountOptions) (*MountedFS, error) {
 	closeDirFD()
 	if postErr != nil || !stillEmpty {
 		rollbackErr := unmountServerWithFallback(ctx, cleanMount, server)
+		if rollbackErr == nil {
+			mState.stop()
+		}
 		var validationErr error
 		if postErr != nil {
 			validationErr = fmt.Errorf("verify mountpoint %q after attach: %w", cleanMount, postErr)

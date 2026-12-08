@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -418,14 +419,14 @@ func TestLocalBlobZeroCopyTruncateJournalWALAndSnapshots(t *testing.T) {
 		t.Fatalf("lstat orig: %v", err)
 	}
 
-	var copyBytes atomicBoolFlag
-	bs.onUndoByteCopy = func(int64, int64) { copyBytes.set(true) }
+	var copyBytes atomic.Bool
+	bs.onUndoByteCopy = func(int64, int64) { copyBytes.Store(true) }
 	bs.faultCrashBeforeLocalCommit = func(int64) error { return errors.New("crash after zero-copy truncate") }
 	if _, err := bs.TruncateLocal(ctx, zcNode.NodeID, 0, 5000); err == nil {
 		t.Fatal("expected simulated crash error on TruncateLocal(0)")
 	}
 	bs.faultCrashBeforeLocalCommit = nil
-	if copyBytes.get() {
+	if copyBytes.Load() {
 		t.Fatal("TruncateLocal(0) copied file bytes instead of zero-copy swap")
 	}
 	if jInfo, sErr := os.Stat(bs.undoJournalPath(zcNode.NodeID)); sErr != nil || jInfo.Size() != undoJournalHeaderSize {
@@ -446,8 +447,8 @@ func TestLocalBlobZeroCopyTruncateJournalWALAndSnapshots(t *testing.T) {
 	if restoredStat.Ino != origStat.Ino || mtAfterZC != 0 || !bytes.Equal(gotZC, payload) {
 		t.Fatalf("zero-copy rollback mismatch: ino=%d/%d mtime=%d len=%d", restoredStat.Ino, origStat.Ino, mtAfterZC, len(gotZC))
 	}
-	if _, err := bs.TruncateLocal(ctx, zcNode.NodeID, 0, 6000); err != nil || copyBytes.get() {
-		t.Fatalf("clean TruncateLocal(0) = %v copy=%v", err, copyBytes.get())
+	if _, err := bs.TruncateLocal(ctx, zcNode.NodeID, 0, 6000); err != nil || copyBytes.Load() {
+		t.Fatalf("clean TruncateLocal(0) = %v copy=%v", err, copyBytes.Load())
 	}
 	bs.onUndoByteCopy = nil
 
@@ -628,22 +629,6 @@ func TestLocalBlobZeroCopyTruncateJournalWALAndSnapshots(t *testing.T) {
 	if _, err := os.Stat(snap2Path); !os.IsNotExist(err) {
 		t.Fatalf("expected superseded snap2 unlinked immediately upon Close, err=%v", err)
 	}
-}
-
-type atomicBoolFlag struct {
-	v int
-}
-
-func (f *atomicBoolFlag) set(b bool) {
-	if b {
-		f.v = 1
-	} else {
-		f.v = 0
-	}
-}
-
-func (f *atomicBoolFlag) get() bool {
-	return f.v != 0
 }
 
 func TestOpenLocalBlobForUploadConcurrentWithReconcile(t *testing.T) {
@@ -854,5 +839,200 @@ func TestSyncLocalBlobCompletesPendingWALJournalBarrier(t *testing.T) {
 	}
 	if _, err := os.Stat(origPath); !os.IsNotExist(err) {
 		t.Fatalf("expected .orig backup removed after SyncLocalBlob barrier success, err=%v", err)
+	}
+}
+
+func TestApplyUploadConflictResultRemoteRenameAndTrashedUnpin(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := Open(filepath.Join(dir, "index.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	bs, err := NewBlobStore(filepath.Join(dir, "blobs"), st)
+	if err != nil {
+		t.Fatalf("NewBlobStore: %v", err)
+	}
+
+	// Case A: Concurrent remote edit + rename updates both drive_name and local_name on conflict refresh.
+	nodeRename := seedCleanDriveFileNode(t, st, ctx, "before-rename.txt", 4)
+	if err := bs.WriteChunk(ctx, nodeRename.NodeID, 0, []byte("seed")); err != nil {
+		t.Fatalf("WriteChunk rename: %v", err)
+	}
+	if _, _, err := bs.WriteLocalAt(ctx, nodeRename.NodeID, []byte("mine"), 0, 2000); err != nil {
+		t.Fatalf("WriteLocalAt rename: %v", err)
+	}
+	dirtyRename, err := st.GetNode(ctx, nodeRename.NodeID)
+	if err != nil {
+		t.Fatalf("GetNode(dirtyRename): %v", err)
+	}
+	opRenameID, err := st.EnqueueOrCoalesceContentUpload(ctx, dirtyRename.NodeID, 0)
+	if err != nil {
+		t.Fatalf("Enqueue rename: %v", err)
+	}
+	snapRename, _, err := bs.OpenLocalBlobForUpload(ctx, dirtyRename.NodeID, opRenameID, dirtyRename.Generation)
+	if err != nil {
+		t.Fatalf("OpenLocalBlobForUpload rename: %v", err)
+	}
+	_ = snapRename.Close()
+
+	superseded, err := bs.ApplyUploadConflictResult(
+		ctx, dirtyRename.NodeID, opRenameID, dirtyRename.Generation,
+		RemoteFileMeta{
+			ID:                   *dirtyRename.DriveID,
+			Name:                 "after-rename.txt",
+			MimeType:             "text/plain",
+			Size:                 6,
+			ModifiedTimeUnixNano: 3000,
+			HeadRevisionID:       "rev-remote-2",
+			MD5Checksum:          "remotemd5",
+			CanEdit:              true,
+			CanDownload:          true,
+			CanTrash:             true,
+		},
+		RemoteFileMeta{
+			ID:                   "drv-conflict-rename",
+			Name:                 "before-rename.conflicted.txt",
+			MimeType:             "text/plain",
+			Size:                 4,
+			ModifiedTimeUnixNano: 2000,
+			HeadRevisionID:       "rev-conflict-1",
+			MD5Checksum:          "conflictmd5",
+			CanEdit:              true,
+			CanDownload:          true,
+			CanTrash:             true,
+		},
+		"before-rename.conflicted.txt",
+		2000,
+	)
+	if err != nil || superseded {
+		t.Fatalf("ApplyUploadConflictResult(rename) = (%v, %v), want (false, nil)", superseded, err)
+	}
+	refreshed, err := st.GetNode(ctx, dirtyRename.NodeID)
+	if err != nil {
+		t.Fatalf("GetNode(dirtyRename): %v", err)
+	}
+	if refreshed.DriveName != "after-rename.txt" || refreshed.LocalName != "after-rename.txt" {
+		t.Fatalf("expected drive_name and local_name updated to after-rename.txt, got (%q, %q)", refreshed.DriveName, refreshed.LocalName)
+	}
+
+	// Case B: Remote trashed original node clears direct_pin = 0 alongside trashed = 1.
+	nodePin := seedCleanDriveFileNode(t, st, ctx, "pinned-remote-trash.txt", 4)
+	if err := st.SetDirectPin(ctx, nodePin.NodeID, true); err != nil {
+		t.Fatalf("SetDirectPin: %v", err)
+	}
+	if err := bs.WriteChunk(ctx, nodePin.NodeID, 0, []byte("seed")); err != nil {
+		t.Fatalf("WriteChunk pin: %v", err)
+	}
+	if _, _, err := bs.WriteLocalAt(ctx, nodePin.NodeID, []byte("mine"), 0, 2100); err != nil {
+		t.Fatalf("WriteLocalAt pin: %v", err)
+	}
+	dirtyPin, err := st.GetNode(ctx, nodePin.NodeID)
+	if err != nil {
+		t.Fatalf("GetNode(dirtyPin): %v", err)
+	}
+	opPinID, err := st.EnqueueOrCoalesceContentUpload(ctx, dirtyPin.NodeID, 0)
+	if err != nil {
+		t.Fatalf("Enqueue pin: %v", err)
+	}
+	snapPin, _, err := bs.OpenLocalBlobForUpload(ctx, dirtyPin.NodeID, opPinID, dirtyPin.Generation)
+	if err != nil {
+		t.Fatalf("OpenLocalBlobForUpload pin: %v", err)
+	}
+	_ = snapPin.Close()
+
+	superseded, err = bs.ApplyUploadConflictResult(
+		ctx, dirtyPin.NodeID, opPinID, dirtyPin.Generation,
+		RemoteFileMeta{
+			ID:                   *dirtyPin.DriveID,
+			Name:                 "pinned-remote-trash.txt",
+			MimeType:             "text/plain",
+			Size:                 4,
+			ModifiedTimeUnixNano: 3100,
+			HeadRevisionID:       "rev-trashed",
+			Trashed:              true,
+		},
+		RemoteFileMeta{
+			ID:                   "drv-conflict-pin",
+			Name:                 "pinned-remote-trash.conflicted.txt",
+			MimeType:             "text/plain",
+			Size:                 4,
+			ModifiedTimeUnixNano: 2100,
+			HeadRevisionID:       "rev-conflict-pin",
+			CanEdit:              true,
+			CanDownload:          true,
+			CanTrash:             true,
+		},
+		"pinned-remote-trash.conflicted.txt",
+		2100,
+	)
+	if err != nil || superseded {
+		t.Fatalf("ApplyUploadConflictResult(trashed) = (%v, %v), want (false, nil)", superseded, err)
+	}
+	trashedNode, err := st.GetNode(ctx, dirtyPin.NodeID)
+	if err != nil {
+		t.Fatalf("GetNode(nodePin): %v", err)
+	}
+	if !trashedNode.Trashed || trashedNode.DirectPin {
+		t.Fatalf("expected Trashed=true and DirectPin=false, got (%+v)", trashedNode)
+	}
+}
+
+func TestUndoModeMTimeOnlySkipsRevertAfterUploadMTimeUpdate(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := Open(filepath.Join(dir, "index.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	bs, err := NewBlobStore(filepath.Join(dir, "blobs"), st)
+	if err != nil {
+		t.Fatalf("NewBlobStore: %v", err)
+	}
+
+	const (
+		t1 = int64(100_000_000_000)
+		t2 = int64(200_000_000_000)
+		t3 = int64(300_000_000_000)
+	)
+	n, err := st.CreateLocalNode(ctx, RootNodeID, "mtime-guard.txt", false, t1, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode: %v", err)
+	}
+	if _, _, err := bs.WriteLocalAt(ctx, n.NodeID, []byte("abc"), 0, t1); err != nil {
+		t.Fatalf("WriteLocalAt: %v", err)
+	}
+
+	// Simulate WAL checkpoint failure after UpdateNodeMTimeSynced(T2, makeDirty=false) commits SQLite.
+	bs.SetCheckpointWALErrForTest(func() error { return errors.New("busy reader") })
+	if _, err := bs.UpdateNodeMTimeSynced(ctx, n.NodeID, t2, false); err != nil {
+		t.Fatalf("UpdateNodeMTimeSynced(T2): %v", err)
+	}
+	bs.SetCheckpointWALErrForTest(nil)
+
+	jPath := bs.undoJournalPath(n.NodeID)
+	if _, err := os.Stat(jPath); err != nil {
+		t.Fatalf("expected leftover .undo journal after WAL checkpoint failure: %v", err)
+	}
+
+	// Advance SQLite mtime to T3 (e.g., subsequent upload commit) without altering blob mtime.
+	if _, err := st.Writer().ExecContext(ctx, `UPDATE nodes SET mtime = ? WHERE node_id = ?`, t3, n.NodeID); err != nil {
+		t.Fatalf("advance SQLite mtime to T3: %v", err)
+	}
+
+	// Resolving leftover .undo must NOT revert blob mtime back to T1.
+	if err := bs.SyncLocalBlob(ctx, n.NodeID); err != nil {
+		t.Fatalf("SyncLocalBlob: %v", err)
+	}
+	_, gotBlobMTime, exists, err := bs.StatLocalBlob(n.NodeID)
+	if err != nil || !exists || gotBlobMTime != t2 {
+		t.Fatalf("blob mtime after .undo resolve = (%d, exists=%v, err=%v), want %d (must not revert to T1)", gotBlobMTime, exists, err, t2)
+	}
+	if _, err := os.Stat(jPath); !os.IsNotExist(err) {
+		t.Fatalf("expected .undo journal removed after resolve, err=%v", err)
 	}
 }

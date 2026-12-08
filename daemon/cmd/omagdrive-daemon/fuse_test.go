@@ -1281,3 +1281,120 @@ func TestFUSE_DaemonWriteAndUpload(t *testing.T) {
 		t.Fatalf("existing.txt post-upload = (%+v, %v), want clean", existNode, err)
 	}
 }
+
+func TestFUSE_PartialWriteAndTruncateExceedingCacheCap(t *testing.T) {
+	requireDaemonFUSE(t)
+	paths := isolateDaemonEnv(t)
+
+	const (
+		accountID = "acct-write-cap-1"
+		rootID    = "drv-root-cap"
+	)
+	seedAuthenticatedAccount(t, paths, accountID, "cap@example.com")
+
+	partOrig := deterministicPattern(2*int(store.ChunkSize), 31)
+	truncOrig := deterministicPattern(2*int(store.ChunkSize), 32)
+	mockSrv := newStatefulMockDriveTreeServer(t, rootID, []mockDriveTreeItem{
+		{ID: "drv-part-big", Name: "part.bin", Parents: []string{rootID}, Body: partOrig},
+		{ID: "drv-trunc-big", Name: "trunc.bin", Parents: []string{rootID}, Body: truncOrig},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	evCh := make(chan *cache.Evictor, 1)
+	upCh := make(chan *syncer.Uploader, 1)
+	// Cap (4 MiB) equals 1 chunk while both writable files are 8 MiB (2 chunks > cap).
+	h, mountedCh, crawlCh := startTestDaemon(t, ctx, cancel, paths.MountDir, &daemonHooks{
+		endpoint: oauth2.Endpoint{
+			AuthURL:  "https://accounts.google.com/o/oauth2/v2/auth",
+			TokenURL: mockSrv.srv.URL + "/token",
+		},
+		driveEndpoint:     mockSrv.srv.URL,
+		httpClient:        mockSrv.srv.Client(),
+		cacheLimitBytes:   store.ChunkSize,
+		diskGuard:         newPermissiveMockDiskGuard(),
+		accessFlushPeriod: 20 * time.Millisecond,
+		uploadDebounce:    10 * time.Millisecond,
+		onCacheReady: func(ev *cache.Evictor, _ *cache.Hydrator) {
+			evCh <- ev
+		},
+		onUploaderReady: func(up *syncer.Uploader) {
+			upCh <- up
+		},
+	})
+	waitDaemonMounted(t, h, mountedCh)
+	ev := <-evCh
+	up := <-upCh
+	waitDaemonCrawl(t, crawlCh, 2)
+
+	// Drive active background eviction pressure concurrently during both partial mutations.
+	evictStop := make(chan struct{})
+	evictDone := make(chan struct{})
+	go func() {
+		defer close(evictDone)
+		for {
+			select {
+			case <-evictStop:
+				return
+			default:
+				_, _ = ev.Evict(ctx)
+				time.Sleep(2 * time.Millisecond)
+			}
+		}
+	}()
+	stopEvictorLoop := func() {
+		select {
+		case <-evictStop:
+		default:
+			close(evictStop)
+			<-evictDone
+		}
+	}
+	defer stopEvictorLoop()
+
+	patch := []byte("PATCHED-RANGE-OVER-CAP")
+	partPath := filepath.Join(paths.MountDir, "part.bin")
+	// #nosec G304 -- test writes strictly inside isolated t.TempDir() FUSE mount.
+	fh, err := os.OpenFile(partPath, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("OpenFile O_RDWR part.bin: %v", err)
+	}
+	if _, err := fh.WriteAt(patch, 4096); err != nil {
+		_ = fh.Close()
+		t.Fatalf("partial WriteAt on >cap file failed (expected write-hydration exemption): %v", err)
+	}
+	if err := fh.Close(); err != nil {
+		t.Fatalf("Close part.bin: %v", err)
+	}
+
+	const truncTarget = int64(6 * 1024 * 1024)
+	truncPath := filepath.Join(paths.MountDir, "trunc.bin")
+	if err := os.Truncate(truncPath, truncTarget); err != nil {
+		t.Fatalf("non-zero Truncate on >cap file failed (expected write-hydration exemption): %v", err)
+	}
+	stopEvictorLoop()
+
+	wantPart := slices.Clone(partOrig)
+	copy(wantPart[4096:], patch)
+	wantTrunc := truncOrig[:truncTarget]
+
+	gotPart, err := os.ReadFile(partPath)
+	if err != nil || !bytes.Equal(gotPart, wantPart) {
+		t.Fatalf("ReadFile part.bin mismatch: len=%d err=%v", len(gotPart), err)
+	}
+	gotTrunc, err := os.ReadFile(truncPath)
+	if err != nil || !bytes.Equal(gotTrunc, wantTrunc) {
+		t.Fatalf("ReadFile trunc.bin mismatch: len=%d err=%v", len(gotTrunc), err)
+	}
+
+	pollDaemonCond(t, 15*time.Second, "mock Drive receives full modified >cap uploads", func() bool {
+		b1, ok1 := mockSrv.dataByIDCopy("drv-part-big")
+		b2, ok2 := mockSrv.dataByIDCopy("drv-trunc-big")
+		if !ok1 || !ok2 || !bytes.Equal(b1, wantPart) || !bytes.Equal(b2, wantTrunc) {
+			return false
+		}
+		return up.Status(ctx).PendingCount == 0
+	})
+
+	h.waitCleanExit(t, cancel, paths.MountDir)
+}

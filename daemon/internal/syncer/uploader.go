@@ -536,6 +536,14 @@ func isConflictDriveError(err error) bool {
 	return errors.As(err, &gErr) && gErr.Code == http.StatusConflict
 }
 
+func isNotFoundDriveError(err error) bool {
+	if errors.Is(err, drive.ErrNotFound) {
+		return true
+	}
+	var gErr *googleapi.Error
+	return errors.As(err, &gErr) && gErr.Code == http.StatusNotFound
+}
+
 func (u *Uploader) processOp(ctx context.Context, op store.UploadOp) error {
 	switch op.OpType {
 	case store.UploadOpCreate:
@@ -777,10 +785,14 @@ func (u *Uploader) uploadConflictForkOp(
 	var conflictMeta drive.FileMeta
 	if payload.ConflictCreatedID != "" {
 		existing, getErr := u.drive.GetFileMeta(ctx, payload.ConflictCreatedID)
+		missingConflict := false
 		if getErr != nil {
-			return getErr
+			if !isNotFoundDriveError(getErr) {
+				return getErr
+			}
+			missingConflict = true
 		}
-		if !existing.Trashed && existing.MimeType != drive.MimeTypeFolder {
+		if !missingConflict && !existing.Trashed && existing.MimeType != drive.MimeTypeFolder {
 			if existing.ID == "" {
 				existing.ID = payload.ConflictCreatedID
 			}

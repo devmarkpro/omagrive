@@ -621,3 +621,138 @@ func TestWriteSecurityRedactionRedirectLockAndQuota(t *testing.T) {
 		t.Fatalf("UpdateFileResumable quota err = %v, want ErrStorageQuotaExceeded", err)
 	}
 }
+
+func TestResumableUploadReprobesAfterChunk503(t *testing.T) {
+	ctx := context.Background()
+	const (
+		chunkSize = int64(256 * 1024)
+		totalSize = int64(512 * 1024)
+	)
+	payload := make([]byte, totalSize)
+	for i := range payload {
+		payload[i] = byte((i*17 + 5) % 251)
+	}
+
+	type testCase struct {
+		name               string
+		failChunkIndex     int
+		probeDoneAfterFail bool
+	}
+	for _, tc := range []testCase{
+		{name: "mid-chunk 503 reprobes to 308 offset", failChunkIndex: 1, probeDoneAfterFail: false},
+		{name: "final-chunk 503 reprobes to 200 FileMeta", failChunkIndex: 2, probeDoneAfterFail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				mu           sync.Mutex
+				uploaded     []byte
+				putCount     int
+				reSentRange  string
+				probeCalls   int
+				chunk0Header = fmt.Sprintf("bytes 0-%d/%d", chunkSize-1, totalSize)
+			)
+
+			var srv *httptest.Server
+			srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/upload/drive/v3/files") {
+					w.Header().Set("Location", srv.URL+"/upload/sess-503")
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				if r.Method == http.MethodPut && r.URL.Path == "/upload/sess-503" {
+					cr := r.Header.Get("Content-Range")
+					if strings.HasPrefix(cr, "bytes */") {
+						mu.Lock()
+						probeCalls++
+						curLen := len(uploaded)
+						done := tc.probeDoneAfterFail && curLen == int(totalSize)
+						mu.Unlock()
+						if done {
+							w.Header().Set("Content-Type", "application/json")
+							w.WriteHeader(http.StatusOK)
+							_ = json.NewEncoder(w).Encode(map[string]any{
+								"id":             "drv-503-done",
+								"name":           "done.bin",
+								"size":           strconv.FormatInt(totalSize, 10),
+								"headRevisionId": "rev-done",
+							})
+							return
+						}
+						if curLen > 0 {
+							w.Header().Set("Range", fmt.Sprintf("bytes=0-%d", curLen-1))
+						}
+						w.WriteHeader(http.StatusPermanentRedirect)
+						return
+					}
+
+					body, _ := io.ReadAll(r.Body)
+					mu.Lock()
+					putCount++
+					callIdx := putCount
+					if callIdx > 1 && cr == chunk0Header && tc.failChunkIndex == 1 {
+						reSentRange = cr
+						mu.Unlock()
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					uploaded = append(uploaded, body...)
+					curLen := len(uploaded)
+					mu.Unlock()
+
+					if callIdx == tc.failChunkIndex {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					if int64(curLen) < totalSize {
+						w.Header().Set("Range", fmt.Sprintf("bytes=0-%d", curLen-1))
+						w.WriteHeader(http.StatusPermanentRedirect)
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"id":             "drv-503-ok",
+						"name":           "ok.bin",
+						"size":           strconv.FormatInt(totalSize, 10),
+						"headRevisionId": "rev-ok",
+					})
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			defer srv.Close()
+
+			cl := newTestDriveClient(t, ClientOptions{
+				HTTPClient: srv.Client(),
+				Endpoint:   srv.URL,
+			})
+			meta, err := cl.CreateFileResumable(ctx, ResumableUploadRequest{
+				Name:      "reprobe.bin",
+				Size:      totalSize,
+				ChunkSize: chunkSize,
+				Content:   bytes.NewReader(payload),
+			})
+			if err != nil {
+				t.Fatalf("CreateFileResumable: %v", err)
+			}
+			mu.Lock()
+			gotUploaded := append([]byte(nil), uploaded...)
+			gotReSent := reSentRange
+			gotProbes := probeCalls
+			mu.Unlock()
+
+			if gotReSent != "" {
+				t.Fatalf("client re-sent committed chunk range %q instead of probing after 503", gotReSent)
+			}
+			if gotProbes != 1 {
+				t.Fatalf("probeCalls = %d, want 1", gotProbes)
+			}
+			if !bytes.Equal(gotUploaded, payload) {
+				t.Fatalf("uploaded payload mismatch: len=%d want=%d", len(gotUploaded), len(payload))
+			}
+			if tc.probeDoneAfterFail && meta.ID != "drv-503-done" {
+				t.Fatalf("meta.ID = %q, want drv-503-done", meta.ID)
+			}
+		})
+	}
+}

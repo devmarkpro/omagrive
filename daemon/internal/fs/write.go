@@ -414,6 +414,18 @@ func (d *DriveNode) mutateWithHydrationRetry(
 		d.state.handles.OnOpen(d.nodeID)
 		defer d.state.handles.OnRelease(d.nodeID)
 	}
+	var protector WriteHydrationProtector
+	var protectedForHydration bool
+	if allowHydrate && d.state.handles != nil {
+		if wp, ok := d.state.handles.(WriteHydrationProtector); ok {
+			protector = wp
+			defer func() {
+				if protectedForHydration {
+					protector.EndWriteHydration(d.nodeID)
+				}
+			}()
+		}
+	}
 	for attempt := 0; attempt <= maxWriteHydrationRetries; attempt++ {
 		node, errno := d.loadActiveNode(ctx)
 		if errno != 0 {
@@ -445,6 +457,10 @@ func (d *DriveNode) mutateWithHydrationRetry(
 			return store.Node{}, syscall.EACCES
 		}
 		if allowHydrate && !fresh.Dirty && fresh.DriveID != nil {
+			if protector != nil && !protectedForHydration {
+				protector.BeginWriteHydration(d.nodeID)
+				protectedForHydration = true
+			}
 			if hErr := d.state.hydrateForWrite(ctx, fresh); hErr != nil {
 				if !isRetryableWriteErr(hErr) || attempt == maxWriteHydrationRetries-1 {
 					return store.Node{}, hErr
@@ -461,7 +477,7 @@ func (d *DriveNode) Write(ctx context.Context, fh gofusefs.FileHandle, data []by
 	if ctx == nil {
 		return 0, syscall.EINVAL
 	}
-	if h, ok := fh.(*driveFileHandle); ok && !h.writeMode {
+	if h, ok := fh.(*driveFileHandle); ok && h != nil && !h.writeMode {
 		return 0, syscall.EBADF
 	}
 
@@ -490,10 +506,11 @@ func (d *DriveNode) Write(ctx context.Context, fh gofusefs.FileHandle, data []by
 // Fsync flushes dirty local blob bytes/metadata to disk (INV-STORE-01) without
 // waiting on background Drive uploads.
 func (d *DriveNode) Fsync(ctx context.Context, _ gofusefs.FileHandle, _ uint32) syscall.Errno {
-	if _, errno := d.loadActiveNode(ctx); errno != 0 {
+	n, errno := d.loadActiveNode(ctx)
+	if errno != 0 {
 		return errno
 	}
-	if d.state.blobs == nil {
+	if n.IsDir || d.state.blobs == nil {
 		return 0
 	}
 	if err := d.state.blobs.SyncLocalBlob(ctx, d.nodeID); err != nil {
@@ -518,6 +535,11 @@ func (d *DriveNode) Setattr(ctx context.Context, fh gofusefs.FileHandle, in *fus
 
 	newSize, hasSize := in.GetSize()
 	shouldScheduleUpload := false
+	defer func() {
+		if shouldScheduleUpload {
+			d.state.scheduleNodeUpload(ctx, d.nodeID)
+		}
+	}()
 	if hasSize {
 		if node.IsDir {
 			return syscall.EISDIR
@@ -551,9 +573,7 @@ func (d *DriveNode) Setattr(ctx context.Context, fh gofusefs.FileHandle, in *fus
 		node = updated
 	}
 
-	if shouldScheduleUpload {
-		d.state.scheduleNodeUpload(ctx, node.NodeID)
-	} else if hasMTime && !hasSize && node.DriveID != nil && !node.Dirty {
+	if !shouldScheduleUpload && hasMTime && !hasSize && node.DriveID != nil && !node.Dirty {
 		d.state.notifyUpload()
 	}
 
@@ -604,6 +624,8 @@ func mapWriteErrno(ctx context.Context, err error) syscall.Errno {
 		return syscall.EIO
 	case errors.Is(err, syscall.ENOSPC):
 		return syscall.ENOSPC
+	case errors.Is(err, syscall.EFBIG):
+		return syscall.EFBIG
 	case errors.Is(err, syscall.ENAMETOOLONG):
 		return syscall.ENAMETOOLONG
 	case errors.Is(err, syscall.EROFS):

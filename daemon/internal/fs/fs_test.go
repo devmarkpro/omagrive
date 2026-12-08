@@ -3,6 +3,8 @@ package fs
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -562,12 +564,21 @@ func TestWriteErrnoNameValidationAndSpikeS04Open(t *testing.T) {
 }
 
 type stubHandleTracker struct {
-	active map[int64]int
-	opens  map[int64]int
+	active             map[int64]int
+	opens              map[int64]int
+	writeHydrateActive map[int64]int
+	writeHydrateBegins map[int64]int
+	writeHydrateEnds   map[int64]int
 }
 
 func newStubHandleTracker() *stubHandleTracker {
-	return &stubHandleTracker{active: make(map[int64]int), opens: make(map[int64]int)}
+	return &stubHandleTracker{
+		active:             make(map[int64]int),
+		opens:              make(map[int64]int),
+		writeHydrateActive: make(map[int64]int),
+		writeHydrateBegins: make(map[int64]int),
+		writeHydrateEnds:   make(map[int64]int),
+	}
 }
 
 func (s *stubHandleTracker) OnOpen(id int64) {
@@ -579,6 +590,18 @@ func (s *stubHandleTracker) OnRelease(id int64) {
 	if s.active[id] > 0 {
 		s.active[id]--
 	}
+}
+
+func (s *stubHandleTracker) BeginWriteHydration(id int64) {
+	s.writeHydrateActive[id]++
+	s.writeHydrateBegins[id]++
+}
+
+func (s *stubHandleTracker) EndWriteHydration(id int64) {
+	if s.writeHydrateActive[id] > 0 {
+		s.writeHydrateActive[id]--
+	}
+	s.writeHydrateEnds[id]++
 }
 
 func setupWritableUnitHarness(
@@ -744,12 +767,16 @@ func TestFSReviewProbeAttrsMultiHandleSetattrAndEvictorProtection(t *testing.T) 
 		t.Fatalf("after final close: openWriteCount=(%d,%v) notif=%d, want (0,false,%d)", finalCount, hasEntry, notif.count, notifBefore+1)
 	}
 
-	// (f) Setattr(size>0) with fh==nil protects node via HandleTracker across hydration and retries transient states.
+	// (f) Setattr(size>0) with fh==nil protects node via HandleTracker & WriteHydrationProtector across hydration and retries transient states.
 	retryFile := insertCleanWritableDriveFile(t, st, "retry-trunc.txt", "drv-rt", 10, driveMTime)
 	hyd.calls = 0
 	hyd.fn = func(ctx context.Context, node store.Node) error {
 		if tracker.active[node.NodeID] < 1 {
 			t.Errorf("HandleTracker not protecting node %d during HydrateForWrite", node.NodeID)
+		}
+		if tracker.writeHydrateActive[node.NodeID] != 1 {
+			t.Errorf("WriteHydrationProtector not active for node %d during HydrateForWrite (active=%d)",
+				node.NodeID, tracker.writeHydrateActive[node.NodeID])
 		}
 		switch hyd.calls {
 		case 1:
@@ -767,9 +794,11 @@ func TestFSReviewProbeAttrsMultiHandleSetattrAndEvictorProtection(t *testing.T) 
 	if errno := dRetry.Setattr(ctx, nil, &sizeFiveIn, &out); errno != 0 {
 		t.Fatalf("Setattr(size=5) with hydration retries = %v", errno)
 	}
-	if hyd.calls != 3 || out.Size != 5 || tracker.opens[retryFile.NodeID] < 1 || tracker.active[retryFile.NodeID] != 0 {
-		t.Fatalf("unexpected retry/tracker result: calls=%d size=%d opens=%d active=%d",
-			hyd.calls, out.Size, tracker.opens[retryFile.NodeID], tracker.active[retryFile.NodeID])
+	if hyd.calls != 3 || out.Size != 5 || tracker.opens[retryFile.NodeID] < 1 || tracker.active[retryFile.NodeID] != 0 ||
+		tracker.writeHydrateActive[retryFile.NodeID] != 0 || tracker.writeHydrateBegins[retryFile.NodeID] != 1 || tracker.writeHydrateEnds[retryFile.NodeID] != 1 {
+		t.Fatalf("unexpected retry/tracker result: calls=%d size=%d opens=%d active=%d whActive=%d whBegins=%d whEnds=%d",
+			hyd.calls, out.Size, tracker.opens[retryFile.NodeID], tracker.active[retryFile.NodeID],
+			tracker.writeHydrateActive[retryFile.NodeID], tracker.writeHydrateBegins[retryFile.NodeID], tracker.writeHydrateEnds[retryFile.NodeID])
 	}
 }
 
@@ -930,5 +959,88 @@ func TestMountedFSUnmountStopsRetryOnlyAfterSuccess(t *testing.T) {
 	}
 	if err := m.Unmount(ctx); err != nil || unmountCalls.Load() != 2 {
 		t.Fatalf("idempotent third Unmount = (%v, calls=%d), want (nil, 2)", err, unmountCalls.Load())
+	}
+}
+
+func TestFSReview_RootFsyncEFBIGSetattrScheduleAndAbortedHydrationRelease(t *testing.T) {
+	ctx := context.Background()
+	hyd := &stubWriteHydrator{}
+	notif := &stubUploadNotifier{}
+	tracker := newStubHandleTracker()
+	st, blobs, state := setupWritableUnitHarness(t, hyd, notif, tracker)
+
+	// 1. Fsync on RootNodeID and a subdirectory both return 0 (no EIO from blobPath(RootNodeID)).
+	rootNode := newDriveNode(store.RootNodeID, state)
+	if errno := rootNode.Fsync(ctx, nil, 0); errno != 0 {
+		t.Fatalf("Fsync(RootNodeID) = %v, want 0", errno)
+	}
+	subDir, err := st.CreateLocalNode(ctx, store.RootNodeID, "sync-dir", true, 100, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode(dir): %v", err)
+	}
+	if errno := newDriveNode(subDir.NodeID, state).Fsync(ctx, nil, 0); errno != 0 {
+		t.Fatalf("Fsync(subdir) = %v, want 0", errno)
+	}
+
+	// 2. mapWriteErrno preserves EFBIG and Write at math.MaxInt64 offset returns EFBIG.
+	if errno := mapWriteErrno(ctx, fmt.Errorf("offset overflow: %w", syscall.EFBIG)); errno != syscall.EFBIG {
+		t.Fatalf("mapWriteErrno(EFBIG) = %v, want EFBIG", errno)
+	}
+	localFile, err := st.CreateLocalNode(ctx, store.RootNodeID, "efbig.bin", false, 100, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode(efbig): %v", err)
+	}
+	if err := blobs.CreateEmptyDirtyBlob(ctx, localFile.NodeID); err != nil {
+		t.Fatalf("CreateEmptyDirtyBlob(efbig): %v", err)
+	}
+	dFile := newDriveNode(localFile.NodeID, state)
+	if _, errno := dFile.Write(ctx, nil, []byte("ab"), math.MaxInt64); errno != syscall.EFBIG {
+		t.Fatalf("Write at MaxInt64 = %v, want EFBIG", errno)
+	}
+
+	// 3. Setattr carrying both FATTR_SIZE and FATTR_MTIME still schedules upload if mtime update fails.
+	bothFile := insertCleanWritableDriveFile(t, st, "trunc-and-mtime.txt", "drv-tm", 8, 5_000_000_000)
+	if _, err := st.Writer().ExecContext(ctx, `
+		CREATE TRIGGER fail_specific_mtime BEFORE UPDATE OF mtime ON nodes
+		WHEN NEW.mtime = 987654000000000
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated mtime failure');
+		END;
+	`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+	dBoth := newDriveNode(bothFile.NodeID, state)
+	var bothIn fuse.SetAttrIn
+	bothIn.Valid = fuse.FATTR_SIZE | fuse.FATTR_MTIME
+	bothIn.Size = 0
+	bothIn.Mtime = 987654
+	var out fuse.AttrOut
+	notifBefore := notif.count
+	if errno := dBoth.Setattr(ctx, nil, &bothIn, &out); errno == 0 {
+		t.Fatal("expected Setattr with triggered mtime fault to return non-zero errno")
+	}
+	if _, err := st.Writer().ExecContext(ctx, `DROP TRIGGER fail_specific_mtime`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+	if notif.count != notifBefore+1 {
+		t.Fatalf("notif count after Setattr(size+failing mtime) = %d, want %d", notif.count, notifBefore+1)
+	}
+	if pending, pErr := st.CountPendingUploads(ctx); pErr != nil || pending < 1 {
+		t.Fatalf("CountPendingUploads after Setattr(size+failing mtime) = (%d, %v), want >= 1", pending, pErr)
+	}
+
+	// 4. Failed HydrateForWrite always releases WriteHydrationProtector cleanly.
+	abortFile := insertCleanWritableDriveFile(t, st, "abort-hyd.txt", "drv-ah", 12, 5_000_000_000)
+	hyd.fn = func(context.Context, store.Node) error {
+		return errors.New("simulated download error")
+	}
+	if _, errno := newDriveNode(abortFile.NodeID, state).Write(ctx, nil, []byte("x"), 0); errno != syscall.EIO {
+		t.Fatalf("Write after aborted hydration = %v, want EIO", errno)
+	}
+	if tracker.writeHydrateActive[abortFile.NodeID] != 0 ||
+		tracker.writeHydrateBegins[abortFile.NodeID] != 1 ||
+		tracker.writeHydrateEnds[abortFile.NodeID] != 1 {
+		t.Fatalf("WriteHydrationProtector leaked after aborted hydration: active=%d begins=%d ends=%d",
+			tracker.writeHydrateActive[abortFile.NodeID], tracker.writeHydrateBegins[abortFile.NodeID], tracker.writeHydrateEnds[abortFile.NodeID])
 	}
 }
