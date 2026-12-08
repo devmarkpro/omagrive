@@ -1,0 +1,1562 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"testing"
+	"time"
+)
+
+func strPtr(s string) *string { return &s }
+func intPtr(v int64) *int64   { return &v }
+
+func openTestStore(t *testing.T) (*Store, string) {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "index.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open(%q): %v", dbPath, err)
+	}
+	t.Cleanup(func() {
+		_ = st.Close()
+	})
+	return st, dbPath
+}
+
+func assertConnPragmas(t *testing.T, ctx context.Context, q queryRunner, wantQueryOnly int) {
+	t.Helper()
+
+	var busyTimeout int
+	if err := q.QueryRowContext(ctx, `PRAGMA busy_timeout`).Scan(&busyTimeout); err != nil {
+		t.Fatalf("PRAGMA busy_timeout: %v", err)
+	}
+	if busyTimeout != 5000 {
+		t.Fatalf("busy_timeout = %d, want 5000", busyTimeout)
+	}
+
+	var journalMode string
+	if err := q.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&journalMode); err != nil {
+		t.Fatalf("PRAGMA journal_mode: %v", err)
+	}
+	if journalMode != "wal" {
+		t.Fatalf("journal_mode = %q, want wal", journalMode)
+	}
+
+	var synchronous int
+	if err := q.QueryRowContext(ctx, `PRAGMA synchronous`).Scan(&synchronous); err != nil {
+		t.Fatalf("PRAGMA synchronous: %v", err)
+	}
+	if synchronous != 1 {
+		t.Fatalf("synchronous = %d, want 1 (NORMAL)", synchronous)
+	}
+
+	var foreignKeys int
+	if err := q.QueryRowContext(ctx, `PRAGMA foreign_keys`).Scan(&foreignKeys); err != nil {
+		t.Fatalf("PRAGMA foreign_keys: %v", err)
+	}
+	if foreignKeys != 1 {
+		t.Fatalf("foreign_keys = %d, want 1", foreignKeys)
+	}
+
+	var queryOnly int
+	if err := q.QueryRowContext(ctx, `PRAGMA query_only`).Scan(&queryOnly); err != nil {
+		t.Fatalf("PRAGMA query_only: %v", err)
+	}
+	if queryOnly != wantQueryOnly {
+		t.Fatalf("query_only = %d, want %d", queryOnly, wantQueryOnly)
+	}
+}
+
+func TestINV_STORE_02_DSNPragmasAndReaderReadOnly(t *testing.T) {
+	ctx := context.Background()
+	// Include spaces and URI meta-characters in directory path to verify URL escaping.
+	dbPath := filepath.Join(t.TempDir(), "acct #1 dir", "index.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open(%q): %v", dbPath, err)
+	}
+	defer func() {
+		if err := st.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}()
+
+	assertConnPragmas(t, ctx, st.Writer(), 0)
+
+	// Hold max(4, NumCPU) simultaneous connections from Reader() so every pooled
+	// SQLite connection is materialized and verified individually.
+	poolCount := max(4, runtime.NumCPU())
+	conns := make([]*sql.Conn, poolCount)
+	for i := 0; i < poolCount; i++ {
+		c, connErr := st.Reader().Conn(ctx)
+		if connErr != nil {
+			t.Fatalf("Reader().Conn[%d]: %v", i, connErr)
+		}
+		conns[i] = c
+	}
+	for i, c := range conns {
+		assertConnPragmas(t, ctx, c, 1)
+		if _, writeErr := c.ExecContext(
+			ctx,
+			`UPDATE sync_state SET paused = 1 WHERE id = 1`,
+		); writeErr == nil {
+			_ = c.Close()
+			t.Fatalf("reader pool conn[%d] unexpectedly permitted UPDATE despite query_only=1", i)
+		}
+		_ = c.Close()
+	}
+
+	if _, insErr := st.Reader().ExecContext(
+		ctx,
+		`INSERT INTO nodes (parent_id, drive_name, local_name) VALUES (1, 'bad', 'bad')`,
+	); insErr == nil {
+		t.Fatal("Reader() unexpectedly permitted INSERT")
+	}
+}
+
+func TestINV_STORE_02_RootNodeAndReopenPersistence(t *testing.T) {
+	ctx := context.Background()
+	st, dbPath := openTestStore(t)
+
+	var userVersion int
+	if err := st.Reader().QueryRowContext(ctx, `PRAGMA user_version`).Scan(&userVersion); err != nil {
+		t.Fatalf("PRAGMA user_version: %v", err)
+	}
+	if userVersion != SchemaVersion {
+		t.Fatalf("user_version = %d, want %d", userVersion, SchemaVersion)
+	}
+
+	root, err := st.GetNode(ctx, RootNodeID)
+	if err != nil {
+		t.Fatalf("GetNode(1): %v", err)
+	}
+	if root.NodeID != 1 || root.ParentID != nil || !root.IsDir || root.CanTrash {
+		t.Fatalf("unexpected root row: %+v", root)
+	}
+
+	// Child inserts must start after reserved node_id = 1.
+	child, err := st.InsertLocalNode(ctx, Node{
+		ParentID:  intPtr(RootNodeID),
+		LocalName: "notes.txt",
+		Size:      42,
+		MTime:     123456,
+		CanEdit:   true,
+		CanTrash:  true,
+		Dirty:     true,
+	})
+	if err != nil {
+		t.Fatalf("InsertLocalNode: %v", err)
+	}
+	if child.NodeID != 2 {
+		t.Fatalf("first child NodeID = %d, want 2", child.NodeID)
+	}
+
+	// Verify upload_queue op_type CHECK constraint and ON DELETE SET NULL.
+	if _, badOpErr := st.Writer().ExecContext(
+		ctx,
+		`INSERT INTO upload_queue (op_type, node_id, created_at) VALUES ('invalid', ?, 1)`,
+		child.NodeID,
+	); badOpErr == nil {
+		t.Fatal("upload_queue allowed invalid op_type")
+	}
+	if _, opErr := st.Writer().ExecContext(
+		ctx,
+		`INSERT INTO upload_queue (op_type, node_id, target_drive_id, created_at) VALUES ('trash', ?, 'drv-trash-1', 100)`,
+		child.NodeID,
+	); opErr != nil {
+		t.Fatalf("insert upload_queue trash op: %v", opErr)
+	}
+	if _, delErr := st.Writer().ExecContext(ctx, `DELETE FROM nodes WHERE node_id = ?`, child.NodeID); delErr != nil {
+		t.Fatalf("delete child node: %v", delErr)
+	}
+	var opNodeID sql.NullInt64
+	var targetDriveID string
+	if err := st.Reader().QueryRowContext(
+		ctx,
+		`SELECT node_id, target_drive_id FROM upload_queue WHERE target_drive_id = 'drv-trash-1'`,
+	).Scan(&opNodeID, &targetDriveID); err != nil {
+		t.Fatalf("query detached upload_queue op: %v", err)
+	}
+	if opNodeID.Valid {
+		t.Fatalf("expected upload_queue.node_id = NULL after ON DELETE SET NULL, got %d", opNodeID.Int64)
+	}
+
+	// Reinsert Drive-backed child and update sync_state, then reopen DB.
+	driveChild, err := st.UpsertNode(ctx, Node{
+		ParentID:         intPtr(RootNodeID),
+		DriveID:          strPtr("drive-id-1"),
+		DriveName:        "report.pdf",
+		MimeType:         "application/pdf",
+		Size:             4096,
+		MTime:            987654321,
+		CanEdit:          true,
+		CanDownload:      true,
+		CanTrash:         true,
+		BaseRevisionID:   "rev-1",
+		BaseMD5:          "abc123",
+		RemoteRevisionID: "rev-1",
+		RemoteMD5:        "abc123",
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+
+	updatedState, err := st.UpdateSyncState(ctx, func(ss *SyncState) error {
+		ss.RootDriveID = "root-drive-id"
+		ss.StartPageToken = "page-100"
+		ss.Paused = true
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateSyncState: %v", err)
+	}
+	if updatedState.StateGen != 2 {
+		t.Fatalf("StateGen = %d, want 2", updatedState.StateGen)
+	}
+
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen Open: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	gotByID, err := reopened.GetByDriveID(ctx, "drive-id-1")
+	if err != nil {
+		t.Fatalf("GetByDriveID after reopen: %v", err)
+	}
+	if gotByID.NodeID != driveChild.NodeID || gotByID.LocalName != "report.pdf" || gotByID.BaseRevisionID != "rev-1" {
+		t.Fatalf("reopened node mismatch: %+v", gotByID)
+	}
+
+	gotLookup, err := reopened.LookupChild(ctx, RootNodeID, "report.pdf")
+	if err != nil {
+		t.Fatalf("LookupChild after reopen: %v", err)
+	}
+	if gotLookup.NodeID != driveChild.NodeID {
+		t.Fatalf("LookupChild NodeID = %d, want %d", gotLookup.NodeID, driveChild.NodeID)
+	}
+
+	children, err := reopened.ListChildren(ctx, RootNodeID)
+	if err != nil {
+		t.Fatalf("ListChildren after reopen: %v", err)
+	}
+	if len(children) != 1 || children[0].NodeID != driveChild.NodeID {
+		t.Fatalf("ListChildren = %+v, want [report.pdf]", children)
+	}
+
+	gotState, err := reopened.GetSyncState(ctx)
+	if err != nil {
+		t.Fatalf("GetSyncState after reopen: %v", err)
+	}
+	if gotState != updatedState {
+		t.Fatalf("reopened SyncState = %+v, want %+v", gotState, updatedState)
+	}
+
+	if _, err := reopened.GetNode(ctx, 9999); !errors.Is(err, ErrNotFound) || !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("missing GetNode err = %v, want ErrNotFound and sql.ErrNoRows", err)
+	}
+
+	// InsertLocalNode preserves exact intent and rejects duplicate active local_name.
+	if _, dupErr := reopened.InsertLocalNode(ctx, Node{
+		ParentID:  intPtr(RootNodeID),
+		LocalName: "report.pdf",
+		CanEdit:   true,
+	}); dupErr == nil {
+		t.Fatal("InsertLocalNode unexpectedly allowed duplicate active local_name")
+	}
+
+	// CHECK constraint rejects NULL parent_id for node_id > 1.
+	if _, chkErr := reopened.Writer().ExecContext(
+		ctx,
+		`INSERT INTO nodes (parent_id, drive_name, local_name) VALUES (NULL, 'orphan', 'orphan')`,
+	); chkErr == nil {
+		t.Fatal("nodes CHECK constraint unexpectedly allowed parent_id=NULL for node_id > 1")
+	}
+}
+
+func TestINV_STORE_02_ConcurrentReaderWriterStress(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	folder, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(RootNodeID),
+		DriveID:     strPtr("folder-stress"),
+		DriveName:   "Stress",
+		IsDir:       true,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode folder: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	// 2 writer goroutines: upserts + sync_state updates + access flushes.
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			id := fmt.Sprintf("drv-%d", i)
+			node, upErr := st.UpsertNode(ctx, Node{
+				ParentID:    intPtr(folder.NodeID),
+				DriveID:     strPtr(id),
+				DriveName:   fmt.Sprintf("file-%02d.txt", i),
+				Size:        int64(i * 100),
+				CanEdit:     true,
+				CanDownload: true,
+				CanTrash:    true,
+			})
+			if upErr != nil {
+				t.Errorf("UpsertNode %s: %v", id, upErr)
+				return
+			}
+			st.TouchAccess(node.NodeID, int64(1000+i))
+			if i%5 == 0 {
+				if flushErr := st.FlushAccessTimes(ctx); flushErr != nil {
+					t.Errorf("FlushAccessTimes: %v", flushErr)
+					return
+				}
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 25; i++ {
+			if _, upErr := st.UpdateSyncState(ctx, func(ss *SyncState) error {
+				ss.StartPageToken = fmt.Sprintf("tok-%d", i)
+				return nil
+			}); upErr != nil {
+				t.Errorf("UpdateSyncState: %v", upErr)
+				return
+			}
+		}
+	}()
+
+	// 6 concurrent reader goroutines exercising reader pool.
+	for r := 0; r < 6; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				if _, listErr := st.ListChildren(ctx, folder.NodeID); listErr != nil {
+					t.Errorf("ListChildren: %v", listErr)
+					return
+				}
+				if _, stateErr := st.GetSyncState(ctx); stateErr != nil {
+					t.Errorf("GetSyncState: %v", stateErr)
+					return
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	children, err := st.ListChildren(ctx, folder.NodeID)
+	if err != nil {
+		t.Fatalf("final ListChildren: %v", err)
+	}
+	if len(children) != 40 {
+		t.Fatalf("final child count = %d, want 40", len(children))
+	}
+}
+
+func TestINV_STORE_02_BatchedAccessFlushAndClose(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "access.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	n1, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(RootNodeID),
+		DriveID:     strPtr("acc-1"),
+		DriveName:   "a.bin",
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode n1: %v", err)
+	}
+
+	// Empty flush should be a cheap no-op.
+	if err := st.FlushAccessTimes(ctx); err != nil {
+		t.Fatalf("empty FlushAccessTimes: %v", err)
+	}
+
+	// Coalesce multiple timestamps keeping the newest monotonic value.
+	st.TouchAccess(n1.NodeID, 2000)
+	st.TouchAccess(n1.NodeID, 5000)
+	st.TouchAccess(n1.NodeID, 3000)
+
+	before, err := st.GetNode(ctx, n1.NodeID)
+	if err != nil {
+		t.Fatalf("GetNode before flush: %v", err)
+	}
+	if before.LastAccessed != 0 {
+		t.Fatalf("LastAccessed before flush = %d, want 0", before.LastAccessed)
+	}
+
+	if err := st.FlushAccessTimes(ctx); err != nil {
+		t.Fatalf("FlushAccessTimes: %v", err)
+	}
+	after, err := st.GetNode(ctx, n1.NodeID)
+	if err != nil {
+		t.Fatalf("GetNode after flush: %v", err)
+	}
+	if after.LastAccessed != 5000 {
+		t.Fatalf("LastAccessed after flush = %d, want 5000", after.LastAccessed)
+	}
+
+	// Touch again without explicit flush and verify Store.Close() flushes it.
+	tsOnClose := time.Now().UnixNano()
+	if tsOnClose <= 5000 {
+		tsOnClose = 6000
+	}
+	st.TouchAccess(n1.NodeID, tsOnClose)
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen Open: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	persisted, err := reopened.GetNode(ctx, n1.NodeID)
+	if err != nil {
+		t.Fatalf("GetNode after close flush: %v", err)
+	}
+	if persisted.LastAccessed != tsOnClose {
+		t.Fatalf("LastAccessed after Close() = %d, want %d", persisted.LastAccessed, tsOnClose)
+	}
+}
+
+func TestINV_STORE_02_OpenDirectoryHardening(t *testing.T) {
+	base := t.TempDir()
+
+	realDir := filepath.Join(base, "real-acct")
+	if err := os.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll realDir: %v", err)
+	}
+	symDir := filepath.Join(base, "sym-acct")
+	if err := os.Symlink(realDir, symDir); err != nil {
+		t.Fatalf("Symlink symDir: %v", err)
+	}
+	if _, err := Open(filepath.Join(symDir, "index.db")); !errors.Is(err, ErrBlobSymlink) {
+		t.Fatalf("Open on symlinked parent dir err = %v, want ErrBlobSymlink", err)
+	}
+
+	permDir := filepath.Join(base, "permissive-acct")
+	if err := os.MkdirAll(permDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll permDir: %v", err)
+	}
+	if err := os.Chmod(permDir, 0o755); err != nil {
+		t.Fatalf("Chmod 0755: %v", err)
+	}
+	st, err := Open(filepath.Join(permDir, "index.db"))
+	if err != nil {
+		t.Fatalf("Open on 0755 dir: %v", err)
+	}
+	_ = st.Close()
+	info, err := os.Lstat(permDir)
+	if err != nil {
+		t.Fatalf("Lstat permDir: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o700 {
+		t.Fatalf("Open did not tighten parent dir to 0700: got %04o", got)
+	}
+}
+
+func TestINV_DATA_03_UpsertDirtyNodePreservesLocalState(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	otherFolder, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(RootNodeID),
+		DriveID:     strPtr("drv-other-folder"),
+		DriveName:   "Other",
+		IsDir:       true,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+	})
+	if err != nil {
+		t.Fatalf("upsert otherFolder: %v", err)
+	}
+
+	orig, err := st.UpsertNode(ctx, Node{
+		ParentID:         intPtr(RootNodeID),
+		DriveID:          strPtr("drv-dirty-conflict"),
+		DriveName:        "notes.txt",
+		MimeType:         "text/plain",
+		Size:             100,
+		MTime:            1000,
+		CanEdit:          true,
+		CanDownload:      true,
+		CanTrash:         true,
+		BaseRevisionID:   "rev-base",
+		BaseMD5:          "md5-base",
+		RemoteRevisionID: "rev-base",
+		RemoteMD5:        "md5-base",
+		WebViewLink:      "https://drive.google.com/file/d/old",
+	})
+	if err != nil {
+		t.Fatalf("upsert orig: %v", err)
+	}
+
+	// Simulate local dirty edit (modified size, mtime, local_name, dirty=1).
+	if _, err := st.Writer().ExecContext(
+		ctx,
+		`UPDATE nodes SET dirty = 1, size = 250, mtime = 2000, local_name = 'notes-local.txt' WHERE node_id = ?`,
+		orig.NodeID,
+	); err != nil {
+		t.Fatalf("mark dirty: %v", err)
+	}
+
+	// Apply remote change via UpsertNode: local state and base_* must stay untouched,
+	// while remote_* and capabilities update and remote_changed = 1 (INV-DATA-03).
+	updated, err := st.UpsertNode(ctx, Node{
+		ParentID:         intPtr(otherFolder.NodeID),
+		DriveID:          strPtr("drv-dirty-conflict"),
+		DriveName:        "notes-remote.txt",
+		MimeType:         "text/markdown",
+		Size:             999,
+		MTime:            9999,
+		CanEdit:          false,
+		CanDownload:      true,
+		CanTrash:         false,
+		BaseRevisionID:   "rev-should-not-overwrite",
+		BaseMD5:          "md5-should-not-overwrite",
+		RemoteRevisionID: "rev-remote-2",
+		RemoteMD5:        "md5-remote-2",
+		WebViewLink:      "https://drive.google.com/file/d/new",
+	})
+	if err != nil {
+		t.Fatalf("remote UpsertNode on dirty node: %v", err)
+	}
+
+	if updated.ParentID == nil || *updated.ParentID != RootNodeID {
+		t.Fatalf("dirty node ParentID changed to %v, want %d", updated.ParentID, RootNodeID)
+	}
+	if updated.DriveName != "notes.txt" || updated.LocalName != "notes-local.txt" {
+		t.Fatalf("dirty node names overwritten: drive=%q local=%q", updated.DriveName, updated.LocalName)
+	}
+	if updated.Size != 250 || updated.MTime != 2000 {
+		t.Fatalf("dirty node size/mtime overwritten: size=%d mtime=%d", updated.Size, updated.MTime)
+	}
+	if updated.BaseRevisionID != "rev-base" || updated.BaseMD5 != "md5-base" {
+		t.Fatalf("dirty node base_* overwritten: rev=%q md5=%q", updated.BaseRevisionID, updated.BaseMD5)
+	}
+	if !updated.Dirty || !updated.RemoteChanged {
+		t.Fatalf("expected Dirty=true and RemoteChanged=true, got dirty=%v remoteChanged=%v", updated.Dirty, updated.RemoteChanged)
+	}
+	if updated.RemoteRevisionID != "rev-remote-2" || updated.RemoteMD5 != "md5-remote-2" {
+		t.Fatalf("remote_* not updated: rev=%q md5=%q", updated.RemoteRevisionID, updated.RemoteMD5)
+	}
+	if updated.CanEdit || updated.CanTrash || updated.WebViewLink != "https://drive.google.com/file/d/new" {
+		t.Fatalf("capabilities/link not updated on dirty node: %+v", updated)
+	}
+}
+
+func TestINV_STORE_02_CloseWaitsForInFlightFlush(t *testing.T) {
+	t.Run("first_flush_commits_after_barrier", func(t *testing.T) {
+		ctx := context.Background()
+		st, dbPath := openTestStore(t)
+
+		node, err := st.UpsertNode(ctx, Node{
+			ParentID:    intPtr(RootNodeID),
+			DriveID:     strPtr("barrier-commit"),
+			DriveName:   "barrier1.bin",
+			Size:        100,
+			CanEdit:     true,
+			CanDownload: true,
+			CanTrash:    true,
+		})
+		if err != nil {
+			t.Fatalf("UpsertNode: %v", err)
+		}
+
+		const wantTS int64 = 424242
+		st.TouchAccess(node.NodeID, wantTS)
+
+		detached := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		defer releaseOnce.Do(func() { close(release) })
+
+		st.flushBeforeWriteHook = func(context.Context) error {
+			close(detached)
+			<-release
+			return nil
+		}
+
+		closeEntered := make(chan struct{})
+		st.closeBeforeWaitHook = func() {
+			close(closeEntered)
+		}
+
+		flushErrCh := make(chan error, 1)
+		go func() {
+			flushErrCh <- st.FlushAccessTimes(ctx)
+		}()
+
+		select {
+		case <-detached:
+		case err := <-flushErrCh:
+			t.Fatalf("FlushAccessTimes returned before barrier: %v", err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for FlushAccessTimes to reach barrier")
+		}
+
+		closeErrCh := make(chan error, 1)
+		go func() {
+			closeErrCh <- st.Close()
+		}()
+
+		select {
+		case <-closeEntered:
+		case err := <-closeErrCh:
+			t.Fatalf("Close returned before reaching flushGate wait: %v", err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Close to reach flushGate wait")
+		}
+
+		select {
+		case err := <-closeErrCh:
+			t.Fatalf("Close returned prematurely while flush held gate: %v", err)
+		case <-time.After(15 * time.Millisecond):
+		}
+
+		releaseOnce.Do(func() { close(release) })
+		if err := <-flushErrCh; err != nil {
+			t.Fatalf("FlushAccessTimes: %v", err)
+		}
+		if err := <-closeErrCh; err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		reopened, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+		got, err := reopened.GetNode(ctx, node.NodeID)
+		if err != nil {
+			t.Fatalf("GetNode: %v", err)
+		}
+		if got.LastAccessed != wantTS {
+			t.Fatalf("LastAccessed = %d, want %d", got.LastAccessed, wantTS)
+		}
+	})
+
+	t.Run("failed_in_flight_flush_restores_for_close", func(t *testing.T) {
+		ctx := context.Background()
+		st, dbPath := openTestStore(t)
+
+		node, err := st.UpsertNode(ctx, Node{
+			ParentID:    intPtr(RootNodeID),
+			DriveID:     strPtr("barrier-fail-restore"),
+			DriveName:   "barrier2.bin",
+			Size:        100,
+			CanEdit:     true,
+			CanDownload: true,
+			CanTrash:    true,
+		})
+		if err != nil {
+			t.Fatalf("UpsertNode: %v", err)
+		}
+
+		const wantTS int64 = 737373
+		st.TouchAccess(node.NodeID, wantTS)
+
+		detached := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		defer releaseOnce.Do(func() { close(release) })
+
+		var once sync.Once
+		simulatedErr := errors.New("simulated writer error")
+		st.flushBeforeWriteHook = func(context.Context) error {
+			triggered := false
+			once.Do(func() {
+				triggered = true
+				close(detached)
+				<-release
+			})
+			if triggered {
+				return simulatedErr
+			}
+			return nil
+		}
+
+		closeEntered := make(chan struct{})
+		st.closeBeforeWaitHook = func() {
+			close(closeEntered)
+		}
+
+		flushErrCh := make(chan error, 1)
+		go func() {
+			flushErrCh <- st.FlushAccessTimes(ctx)
+		}()
+
+		select {
+		case <-detached:
+		case err := <-flushErrCh:
+			t.Fatalf("FlushAccessTimes returned before barrier: %v", err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for FlushAccessTimes to reach barrier")
+		}
+
+		closeErrCh := make(chan error, 1)
+		go func() {
+			closeErrCh <- st.Close()
+		}()
+
+		select {
+		case <-closeEntered:
+		case err := <-closeErrCh:
+			t.Fatalf("Close returned before reaching flushGate wait: %v", err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Close to reach flushGate wait")
+		}
+
+		select {
+		case err := <-closeErrCh:
+			t.Fatalf("Close returned prematurely while failing flush held gate: %v", err)
+		case <-time.After(15 * time.Millisecond):
+		}
+
+		releaseOnce.Do(func() { close(release) })
+		if err := <-flushErrCh; !errors.Is(err, simulatedErr) {
+			t.Fatalf("FlushAccessTimes err = %v, want %v", err, simulatedErr)
+		}
+		if err := <-closeErrCh; err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		reopened, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+		got, err := reopened.GetNode(ctx, node.NodeID)
+		if err != nil {
+			t.Fatalf("GetNode: %v", err)
+		}
+		if got.LastAccessed != wantTS {
+			t.Fatalf("LastAccessed = %d, want %d", got.LastAccessed, wantTS)
+		}
+	})
+
+	t.Run("waiting_flush_honors_canceled_context", func(t *testing.T) {
+		ctx := context.Background()
+		st, dbPath := openTestStore(t)
+
+		node, err := st.UpsertNode(ctx, Node{
+			ParentID:    intPtr(RootNodeID),
+			DriveID:     strPtr("barrier-ctx-cancel"),
+			DriveName:   "barrier3.bin",
+			Size:        100,
+			CanEdit:     true,
+			CanDownload: true,
+			CanTrash:    true,
+		})
+		if err != nil {
+			t.Fatalf("UpsertNode: %v", err)
+		}
+
+		st.TouchAccess(node.NodeID, 1001)
+		detached := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		defer releaseOnce.Do(func() { close(release) })
+
+		var once sync.Once
+		st.flushBeforeWriteHook = func(context.Context) error {
+			once.Do(func() {
+				close(detached)
+				<-release
+			})
+			return nil
+		}
+
+		flush1ErrCh := make(chan error, 1)
+		go func() {
+			flush1ErrCh <- st.FlushAccessTimes(ctx)
+		}()
+
+		select {
+		case <-detached:
+		case err := <-flush1ErrCh:
+			t.Fatalf("flush 1 returned before barrier: %v", err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for flush 1 barrier")
+		}
+
+		// Queue a newer access timestamp while flush 1 holds flushGate.
+		const newerTS int64 = 9009
+		st.TouchAccess(node.NodeID, newerTS)
+
+		waitEntered := make(chan struct{})
+		var waitOnce sync.Once
+		st.flushBeforeGateWaitHook = func() {
+			waitOnce.Do(func() { close(waitEntered) })
+		}
+
+		waitCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		waitErrCh := make(chan error, 1)
+		go func() {
+			waitErrCh <- st.FlushAccessTimes(waitCtx)
+		}()
+
+		select {
+		case <-waitEntered:
+		case err := <-waitErrCh:
+			t.Fatalf("waiting FlushAccessTimes exited before blocking on flushGate: %v", err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for second FlushAccessTimes to block on flushGate")
+		}
+
+		cancel()
+		select {
+		case err := <-waitErrCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("waiting FlushAccessTimes err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("waiting FlushAccessTimes did not return promptly on context cancellation")
+		}
+
+		// Releasing flush 1 and closing must flush untouched newerTS.
+		st.flushBeforeGateWaitHook = nil
+		releaseOnce.Do(func() { close(release) })
+		if err := <-flush1ErrCh; err != nil {
+			t.Fatalf("flush 1: %v", err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		reopened, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+		got, err := reopened.GetNode(ctx, node.NodeID)
+		if err != nil {
+			t.Fatalf("GetNode: %v", err)
+		}
+		if got.LastAccessed != newerTS {
+			t.Fatalf("LastAccessed = %d, want %d (canceled waiting flush must not drain pending)", got.LastAccessed, newerTS)
+		}
+	})
+
+	t.Run("close_times_out_then_retries_cleanly", func(t *testing.T) {
+		ctx := context.Background()
+		st, dbPath := openTestStore(t)
+
+		node, err := st.UpsertNode(ctx, Node{
+			ParentID:    intPtr(RootNodeID),
+			DriveID:     strPtr("close-timeout-retry"),
+			DriveName:   "barrier4.bin",
+			Size:        100,
+			CanEdit:     true,
+			CanDownload: true,
+			CanTrash:    true,
+		})
+		if err != nil {
+			t.Fatalf("UpsertNode: %v", err)
+		}
+
+		st.closeTimeout = 25 * time.Millisecond
+		st.TouchAccess(node.NodeID, 1001)
+
+		detached := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		defer releaseOnce.Do(func() { close(release) })
+
+		var once sync.Once
+		st.flushBeforeWriteHook = func(context.Context) error {
+			once.Do(func() {
+				close(detached)
+				<-release
+			})
+			return nil
+		}
+
+		flush1ErrCh := make(chan error, 1)
+		go func() {
+			flush1ErrCh <- st.FlushAccessTimes(ctx)
+		}()
+
+		select {
+		case <-detached:
+		case err := <-flush1ErrCh:
+			t.Fatalf("flush 1 returned before barrier: %v", err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for flush 1 barrier")
+		}
+
+		const finalTS int64 = 8080
+		st.TouchAccess(node.NodeID, finalTS)
+
+		close1ErrCh := make(chan error, 1)
+		go func() {
+			close1ErrCh <- st.Close()
+		}()
+		select {
+		case closeErr := <-close1ErrCh:
+			if !errors.Is(closeErr, context.DeadlineExceeded) {
+				t.Fatalf("timed-out Close err = %v, want context.DeadlineExceeded", closeErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("contended Close blocked instead of timing out")
+		}
+
+		// Pools MUST remain open after Close gate timeout.
+		if _, gErr := st.GetNode(ctx, node.NodeID); gErr != nil {
+			t.Fatalf("GetNode failed after Close gate timeout: %v", gErr)
+		}
+
+		releaseOnce.Do(func() { close(release) })
+		if err := <-flush1ErrCh; err != nil {
+			t.Fatalf("flush 1: %v", err)
+		}
+
+		st.closeTimeout = 5 * time.Second
+		origReader := st.Reader()
+		origWriter := st.Writer()
+
+		if err := st.Close(); err != nil {
+			t.Fatalf("retry Close: %v", err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("idempotent third Close: %v", err)
+		}
+		for _, pair := range []struct {
+			name string
+			err  error
+		}{
+			{"reader", origReader.Ping()},
+			{"writer", origWriter.Ping()},
+		} {
+			if pair.err == nil || pair.err.Error() != "sql: database is closed" {
+				t.Fatalf("%s.Ping() after Close = %v, want %q", pair.name, pair.err, "sql: database is closed")
+			}
+		}
+
+		reopened, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+		got, err := reopened.GetNode(ctx, node.NodeID)
+		if err != nil {
+			t.Fatalf("GetNode: %v", err)
+		}
+		if got.LastAccessed != finalTS {
+			t.Fatalf("LastAccessed = %d, want %d", got.LastAccessed, finalTS)
+		}
+	})
+
+	t.Run("deadline_expired_during_final_flush_keeps_pools_open_and_retryable", func(t *testing.T) {
+		ctx := context.Background()
+		st, dbPath := openTestStore(t)
+
+		node, err := st.UpsertNode(ctx, Node{
+			ParentID:    intPtr(RootNodeID),
+			DriveID:     strPtr("close-final-flush-timeout"),
+			DriveName:   "barrier-final.bin",
+			Size:        100,
+			CanEdit:     true,
+			CanDownload: true,
+			CanTrash:    true,
+		})
+		if err != nil {
+			t.Fatalf("UpsertNode: %v", err)
+		}
+
+		const wantTS int64 = 6060
+		st.closeTimeout = 25 * time.Millisecond
+		st.TouchAccess(node.NodeID, wantTS)
+		st.flushBeforeWriteHook = func(hCtx context.Context) error {
+			<-hCtx.Done()
+			return hCtx.Err()
+		}
+
+		origReader := st.Reader()
+		origWriter := st.Writer()
+
+		closeErrCh := make(chan error, 1)
+		go func() {
+			closeErrCh <- st.Close()
+		}()
+		select {
+		case closeErr := <-closeErrCh:
+			if !errors.Is(closeErr, context.DeadlineExceeded) {
+				t.Fatalf("Close with expired final flush err = %v, want context.DeadlineExceeded", closeErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close blocked waiting for final flush hook")
+		}
+
+		// Original pools must remain open and usable, and batch must be restored.
+		st.accessMu.Lock()
+		restoredTS, hasPending := st.pendingAccess[node.NodeID]
+		st.accessMu.Unlock()
+		if !hasPending || restoredTS != wantTS {
+			t.Fatalf("pendingAccess[%d] = (%d, %v), want (%d, true)", node.NodeID, restoredTS, hasPending, wantTS)
+		}
+		if pErr := origReader.Ping(); pErr != nil {
+			t.Fatalf("origReader.Ping() failed after final-flush timeout: %v", pErr)
+		}
+		if pErr := origWriter.Ping(); pErr != nil {
+			t.Fatalf("origWriter.Ping() failed after final-flush timeout: %v", pErr)
+		}
+		if _, gErr := st.GetNode(ctx, node.NodeID); gErr != nil {
+			t.Fatalf("GetNode failed after final-flush timeout: %v", gErr)
+		}
+
+		st.flushBeforeWriteHook = nil
+		st.closeTimeout = 5 * time.Second
+		if err := st.Close(); err != nil {
+			t.Fatalf("retry Close: %v", err)
+		}
+		for _, pair := range []struct {
+			name string
+			err  error
+		}{
+			{"reader", origReader.Ping()},
+			{"writer", origWriter.Ping()},
+		} {
+			if pair.err == nil || pair.err.Error() != "sql: database is closed" {
+				t.Fatalf("%s.Ping() after retry Close = %v, want %q", pair.name, pair.err, "sql: database is closed")
+			}
+		}
+
+		reopened, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+		got, err := reopened.GetNode(ctx, node.NodeID)
+		if err != nil {
+			t.Fatalf("GetNode: %v", err)
+		}
+		if got.LastAccessed != wantTS {
+			t.Fatalf("LastAccessed = %d, want %d (restored batch must persist on retry Close)", got.LastAccessed, wantTS)
+		}
+	})
+
+	t.Run("concurrent_close_shares_timeout_bound", func(t *testing.T) {
+		ctx := context.Background()
+		st, _ := openTestStore(t)
+
+		node, err := st.UpsertNode(ctx, Node{
+			ParentID:    intPtr(RootNodeID),
+			DriveID:     strPtr("concurrent-close-timeout"),
+			DriveName:   "barrier5.bin",
+			Size:        100,
+			CanEdit:     true,
+			CanDownload: true,
+			CanTrash:    true,
+		})
+		if err != nil {
+			t.Fatalf("UpsertNode: %v", err)
+		}
+
+		const closeTimeout = 100 * time.Millisecond
+		st.closeTimeout = closeTimeout
+		st.TouchAccess(node.NodeID, 1001)
+
+		detached := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		defer releaseOnce.Do(func() { close(release) })
+
+		var once sync.Once
+		st.flushBeforeWriteHook = func(context.Context) error {
+			once.Do(func() {
+				close(detached)
+				<-release
+			})
+			return nil
+		}
+
+		flushErrCh := make(chan error, 1)
+		go func() {
+			flushErrCh <- st.FlushAccessTimes(ctx)
+		}()
+
+		select {
+		case <-detached:
+		case err := <-flushErrCh:
+			t.Fatalf("flush returned before barrier: %v", err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for flush barrier")
+		}
+
+		close1Entered := make(chan struct{})
+		var c1Once sync.Once
+		st.closeBeforeWaitHook = func() {
+			c1Once.Do(func() { close(close1Entered) })
+		}
+
+		close1ErrCh := make(chan error, 1)
+		go func() {
+			close1ErrCh <- st.Close()
+		}()
+
+		select {
+		case <-close1Entered:
+		case err := <-close1ErrCh:
+			t.Fatalf("Close #1 returned before flushGate wait: %v", err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Close #1 to acquire closeGate")
+		}
+
+		start2 := time.Now()
+		close2ErrCh := make(chan error, 1)
+		go func() {
+			close2ErrCh <- st.Close()
+		}()
+
+		select {
+		case err2 := <-close2ErrCh:
+			elapsed2 := time.Since(start2)
+			if !errors.Is(err2, context.DeadlineExceeded) {
+				t.Fatalf("concurrent Close #2 err = %v, want context.DeadlineExceeded", err2)
+			}
+			// Must bound Close #2 from its own entry (not wait closeTimeout for #1 + closeTimeout for #2).
+			if elapsed2 >= 2*closeTimeout {
+				t.Fatalf("concurrent Close #2 took %v (>= 2 * %v)", elapsed2, closeTimeout)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("concurrent Close #2 did not return within bounded timeout")
+		}
+
+		if err1 := <-close1ErrCh; !errors.Is(err1, context.DeadlineExceeded) {
+			t.Fatalf("Close #1 err = %v, want context.DeadlineExceeded", err1)
+		}
+
+		releaseOnce.Do(func() { close(release) })
+		if err := <-flushErrCh; err != nil {
+			t.Fatalf("flush: %v", err)
+		}
+		st.closeTimeout = 5 * time.Second
+		origReader := st.Reader()
+		origWriter := st.Writer()
+		if err := st.Close(); err != nil {
+			t.Fatalf("retry Close after timeouts: %v", err)
+		}
+		for _, pair := range []struct {
+			name string
+			err  error
+		}{
+			{"reader", origReader.Ping()},
+			{"writer", origWriter.Ping()},
+		} {
+			if pair.err == nil || pair.err.Error() != "sql: database is closed" {
+				t.Fatalf("%s.Ping() after Close = %v, want %q", pair.name, pair.err, "sql: database is closed")
+			}
+		}
+	})
+
+	t.Run("subsequent_close_returns_recorded_terminal_error", func(t *testing.T) {
+		ctx := context.Background()
+		st, _ := openTestStore(t)
+
+		node, err := st.UpsertNode(ctx, Node{
+			ParentID:    intPtr(RootNodeID),
+			DriveID:     strPtr("terminal-close-err"),
+			DriveName:   "barrier6.bin",
+			Size:        100,
+			CanEdit:     true,
+			CanDownload: true,
+			CanTrash:    true,
+		})
+		if err != nil {
+			t.Fatalf("UpsertNode: %v", err)
+		}
+
+		st.TouchAccess(node.NodeID, 555)
+		simulatedErr := errors.New("terminal flush failure on close")
+		st.flushBeforeWriteHook = func(context.Context) error {
+			return simulatedErr
+		}
+
+		if err1 := st.Close(); !errors.Is(err1, simulatedErr) {
+			t.Fatalf("first Close err = %v, want %v", err1, simulatedErr)
+		}
+		if err2 := st.Close(); !errors.Is(err2, simulatedErr) {
+			t.Fatalf("second Close err = %v, want cached terminal %v", err2, simulatedErr)
+		}
+	})
+}
+
+func TestINV_STORE_02_ConcurrentFlushAccessAndClose(t *testing.T) {
+	ctx := context.Background()
+	st, dbPath := openTestStore(t)
+
+	node, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(RootNodeID),
+		DriveID:     strPtr("race-close-flush"),
+		DriveName:   "access-race.bin",
+		Size:        100,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			for i := 0; i < 20; i++ {
+				st.TouchAccess(node.NodeID, int64(id*100+i+10))
+				_ = st.FlushAccessTimes(ctx)
+			}
+		}(g)
+	}
+	wg.Add(1)
+	var closeErr error
+	go func() {
+		defer wg.Done()
+		<-start
+		time.Sleep(time.Millisecond)
+		closeErr = st.Close()
+	}()
+	close(start)
+	wg.Wait()
+
+	if closeErr != nil {
+		t.Fatalf("concurrent Close failed: %v", closeErr)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("second Close failed: %v", err)
+	}
+
+	reopened, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen after concurrent Close: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	got, err := reopened.GetNode(ctx, node.NodeID)
+	if err != nil {
+		t.Fatalf("GetNode after reopen: %v", err)
+	}
+	if got.LastAccessed <= 0 {
+		t.Fatalf("expected persisted LastAccessed > 0, got %d", got.LastAccessed)
+	}
+}
+
+func TestINV_STORE_02_UpsertRemoteContentInvalidatesChunks(t *testing.T) {
+	ctx := context.Background()
+	st, bs, _ := openTestBlobStore(t)
+
+	fileNode, err := st.UpsertNode(ctx, Node{
+		ParentID:         intPtr(RootNodeID),
+		DriveID:          strPtr("chunk-inv-file"),
+		DriveName:        "video.bin",
+		MimeType:         "application/octet-stream",
+		Size:             ChunkSize + 10,
+		CanEdit:          true,
+		CanDownload:      true,
+		CanTrash:         true,
+		BaseRevisionID:   "rev-1",
+		BaseMD5:          "md5-1",
+		RemoteRevisionID: "rev-1",
+		RemoteMD5:        "md5-1",
+	})
+	if err != nil {
+		t.Fatalf("initial UpsertNode: %v", err)
+	}
+
+	writePair := func() {
+		t.Helper()
+		if err := bs.WriteChunk(ctx, fileNode.NodeID, 0, []byte("slot0")); err != nil {
+			t.Fatalf("WriteChunk 0: %v", err)
+		}
+		if err := bs.WriteChunk(ctx, fileNode.NodeID, 1, []byte("slot1")); err != nil {
+			t.Fatalf("WriteChunk 1: %v", err)
+		}
+	}
+	writePair()
+
+	// Metadata-only update preserves cached chunks.
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID:         intPtr(RootNodeID),
+		DriveID:          strPtr("chunk-inv-file"),
+		DriveName:        "video-renamed.bin",
+		MimeType:         "application/octet-stream",
+		Size:             ChunkSize + 10,
+		MTime:            12345,
+		CanEdit:          false,
+		CanDownload:      true,
+		CanTrash:         true,
+		BaseRevisionID:   "rev-1",
+		BaseMD5:          "md5-1",
+		RemoteRevisionID: "rev-1",
+		RemoteMD5:        "md5-1",
+		WebViewLink:      "https://example.com/v",
+	}); err != nil {
+		t.Fatalf("metadata-only UpsertNode: %v", err)
+	}
+	for _, idx := range []int64{0, 1} {
+		if has, err := bs.HasChunk(ctx, fileNode.NodeID, idx); err != nil || !has {
+			t.Fatalf("metadata-only update invalidated chunk %d: (%v, %v)", idx, has, err)
+		}
+	}
+
+	// Changing RemoteRevisionID invalidates chunks.
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID:         intPtr(RootNodeID),
+		DriveID:          strPtr("chunk-inv-file"),
+		DriveName:        "video-renamed.bin",
+		MimeType:         "application/octet-stream",
+		Size:             ChunkSize + 10,
+		CanEdit:          true,
+		CanDownload:      true,
+		CanTrash:         true,
+		RemoteRevisionID: "rev-2",
+		RemoteMD5:        "md5-1",
+	}); err != nil {
+		t.Fatalf("rev change UpsertNode: %v", err)
+	}
+	for _, idx := range []int64{0, 1} {
+		if has, err := bs.HasChunk(ctx, fileNode.NodeID, idx); err != nil || has {
+			t.Fatalf("chunk %d survived RemoteRevisionID change: (%v, %v)", idx, has, err)
+		}
+	}
+
+	// Changing RemoteMD5 invalidates chunks.
+	writePair()
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID:         intPtr(RootNodeID),
+		DriveID:          strPtr("chunk-inv-file"),
+		DriveName:        "video-renamed.bin",
+		MimeType:         "application/octet-stream",
+		Size:             ChunkSize + 10,
+		CanEdit:          true,
+		CanDownload:      true,
+		CanTrash:         true,
+		RemoteRevisionID: "rev-2",
+		RemoteMD5:        "md5-2",
+	}); err != nil {
+		t.Fatalf("md5 change UpsertNode: %v", err)
+	}
+	if has, err := bs.HasChunk(ctx, fileNode.NodeID, 0); err != nil || has {
+		t.Fatalf("chunk 0 survived RemoteMD5 change: (%v, %v)", has, err)
+	}
+
+	// Changing regular file Size invalidates chunks.
+	writePair()
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID:         intPtr(RootNodeID),
+		DriveID:          strPtr("chunk-inv-file"),
+		DriveName:        "video-renamed.bin",
+		MimeType:         "application/octet-stream",
+		Size:             ChunkSize + 25,
+		CanEdit:          true,
+		CanDownload:      true,
+		CanTrash:         true,
+		RemoteRevisionID: "rev-2",
+		RemoteMD5:        "md5-2",
+	}); err != nil {
+		t.Fatalf("size change UpsertNode: %v", err)
+	}
+	if has, err := bs.HasChunk(ctx, fileNode.NodeID, 0); err != nil || has {
+		t.Fatalf("chunk 0 survived Size change: (%v, %v)", has, err)
+	}
+}
+
+func TestINV_STORE_02_UpsertRejectsDirectoryCycle(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	dirA, err := st.UpsertNode(ctx, Node{
+		ParentID:  intPtr(RootNodeID),
+		DriveID:   strPtr("cycle-a"),
+		DriveName: "dirA",
+		IsDir:     true,
+	})
+	if err != nil {
+		t.Fatalf("upsert dirA: %v", err)
+	}
+	dirB, err := st.UpsertNode(ctx, Node{
+		ParentID:  intPtr(dirA.NodeID),
+		DriveID:   strPtr("cycle-b"),
+		DriveName: "dirB",
+		IsDir:     true,
+	})
+	if err != nil {
+		t.Fatalf("upsert dirB: %v", err)
+	}
+	dirC, err := st.UpsertNode(ctx, Node{
+		ParentID:  intPtr(dirB.NodeID),
+		DriveID:   strPtr("cycle-c"),
+		DriveName: "dirC",
+		IsDir:     true,
+	})
+	if err != nil {
+		t.Fatalf("upsert dirC: %v", err)
+	}
+
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID:  intPtr(dirA.NodeID),
+		DriveID:   strPtr("cycle-a"),
+		DriveName: "dirA",
+		IsDir:     true,
+	}); err == nil {
+		t.Fatal("UpsertNode allowed moving dirA under itself")
+	}
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID:  intPtr(dirC.NodeID),
+		DriveID:   strPtr("cycle-a"),
+		DriveName: "dirA",
+		IsDir:     true,
+	}); err == nil {
+		t.Fatal("UpsertNode allowed moving dirA under descendant dirC")
+	}
+
+	gotA, err := st.GetNode(ctx, dirA.NodeID)
+	if err != nil {
+		t.Fatalf("GetNode(dirA): %v", err)
+	}
+	if gotA.ParentID == nil || *gotA.ParentID != RootNodeID {
+		t.Fatalf("dirA ParentID = %v, want %d", gotA.ParentID, RootNodeID)
+	}
+}
+
+func TestINV_STORE_02_DirectoryParentAndNonDirGuards(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	regFile, err := st.UpsertNode(ctx, Node{
+		ParentID:  intPtr(RootNodeID),
+		DriveID:   strPtr("regular-parent"),
+		DriveName: "file.txt",
+		Size:      10,
+	})
+	if err != nil {
+		t.Fatalf("upsert regFile: %v", err)
+	}
+	folder, err := st.UpsertNode(ctx, Node{
+		ParentID:  intPtr(RootNodeID),
+		DriveID:   strPtr("nonempty-dir"),
+		DriveName: "folder",
+		IsDir:     true,
+	})
+	if err != nil {
+		t.Fatalf("upsert folder: %v", err)
+	}
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID:  intPtr(folder.NodeID),
+		DriveID:   strPtr("folder-child"),
+		DriveName: "child.txt",
+		Size:      5,
+	}); err != nil {
+		t.Fatalf("upsert folder child: %v", err)
+	}
+
+	// Missing parent must fail in both InsertLocalNode and UpsertNode.
+	if _, err := st.InsertLocalNode(ctx, Node{
+		ParentID:  intPtr(99999),
+		LocalName: "orphan.txt",
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("InsertLocalNode missing parent err = %v, want ErrNotFound", err)
+	}
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID:  intPtr(99999),
+		DriveID:   strPtr("missing-parent-drv"),
+		DriveName: "orphan.txt",
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("UpsertNode missing parent err = %v, want ErrNotFound", err)
+	}
+
+	// Non-directory parent must fail in both InsertLocalNode and UpsertNode.
+	if _, err := st.InsertLocalNode(ctx, Node{
+		ParentID:  intPtr(regFile.NodeID),
+		LocalName: "under-file.txt",
+	}); err == nil {
+		t.Fatal("InsertLocalNode allowed non-directory parent")
+	}
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID:  intPtr(regFile.NodeID),
+		DriveID:   strPtr("under-file-drv"),
+		DriveName: "under-file.txt",
+	}); err == nil {
+		t.Fatal("UpsertNode allowed non-directory parent")
+	}
+
+	// Converting a populated directory into a non-directory must fail.
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID:  intPtr(RootNodeID),
+		DriveID:   strPtr("nonempty-dir"),
+		DriveName: "folder",
+		IsDir:     false,
+	}); err == nil {
+		t.Fatal("UpsertNode allowed converting directory with children to non-directory")
+	}
+	gotFolder, err := st.GetNode(ctx, folder.NodeID)
+	if err != nil {
+		t.Fatalf("GetNode(folder): %v", err)
+	}
+	if !gotFolder.IsDir {
+		t.Fatal("folder IsDir became false after rejected conversion")
+	}
+}
+
+func TestINV_STORE_02_UpdateSyncStateMonotonicOverwrite(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	initial, err := st.GetSyncState(ctx)
+	if err != nil {
+		t.Fatalf("GetSyncState: %v", err)
+	}
+
+	updated1, err := st.UpdateSyncState(ctx, func(ss *SyncState) error {
+		*ss = SyncState{RootDriveID: "root-new", StateGen: 0}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateSyncState zeroing StateGen: %v", err)
+	}
+	if updated1.StateGen != initial.StateGen+1 {
+		t.Fatalf("StateGen after zeroing = %d, want %d", updated1.StateGen, initial.StateGen+1)
+	}
+
+	updated2, err := st.UpdateSyncState(ctx, func(ss *SyncState) error {
+		ss.StateGen = 999
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateSyncState jumping StateGen: %v", err)
+	}
+	if updated2.StateGen != updated1.StateGen+1 {
+		t.Fatalf("StateGen after jump = %d, want %d", updated2.StateGen, updated1.StateGen+1)
+	}
+}
