@@ -248,6 +248,9 @@ func (f *Fetcher) HydrateFile(ctx context.Context, node store.Node, preChunkChec
 	if node.IsDir || node.IsWorkspaceStub {
 		return nil
 	}
+	if node.Dirty {
+		return fmt.Errorf("%w: node %d", store.ErrDirtyNode, node.NodeID)
+	}
 	if !node.CanDownload {
 		return fmt.Errorf("download disabled for node %d: %w", node.NodeID, syscall.EACCES)
 	}

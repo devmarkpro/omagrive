@@ -178,8 +178,13 @@ func (h *Hydrator) isPaused() bool {
 
 func (h *Hydrator) setStatus(fn func(*HydrationStatus)) {
 	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.paused {
+		h.status.State = HydrationPaused
+		h.status.ErrorCode = ""
+		return
+	}
 	fn(&h.status)
-	h.mu.Unlock()
 }
 
 func (h *Hydrator) beginPassCtx(parent context.Context) (context.Context, func()) {
@@ -203,12 +208,10 @@ func (h *Hydrator) run(ctx context.Context) {
 	offlineDelay := h.offlineRetryBase
 
 	for ctx.Err() == nil {
+		passSeq := h.worker.seq()
 		if h.isPaused() {
-			h.setStatus(func(st *HydrationStatus) {
-				st.State = HydrationPaused
-				st.ErrorCode = ""
-			})
-			if !h.worker.waitWakeOrDone(ctx) {
+			h.setStatus(func(*HydrationStatus) {})
+			if !h.worker.waitWakeOrDoneSince(ctx, passSeq) {
 				return
 			}
 			continue
@@ -217,19 +220,18 @@ func (h *Hydrator) run(ctx context.Context) {
 		avail, spaceOK, dgErr := h.diskGuard.CheckLowWater(h.blobsDir)
 		if dgErr != nil {
 			h.logger.Warn("hydration disk space check failed", "error", dgErr)
-			if !h.worker.waitIntervalOrWake(ctx, h.lowDiskRetryInterval) {
+			if !h.worker.waitIntervalOrWakeSince(ctx, h.lowDiskRetryInterval, passSeq) {
 				return
 			}
 			continue
 		}
 		if !spaceOK {
-			h.worker.drain()
 			h.setStatus(func(st *HydrationStatus) {
 				st.State = HydrationLowDiskSpace
 				st.ErrorCode = "LOW_DISK_SPACE"
 				st.AvailableBytes = avail
 			})
-			if !h.worker.waitIntervalOrWake(ctx, h.lowDiskRetryInterval) {
+			if !h.worker.waitIntervalOrWakeSince(ctx, h.lowDiskRetryInterval, passSeq) {
 				return
 			}
 			continue
@@ -241,7 +243,7 @@ func (h *Hydrator) run(ctx context.Context) {
 				return
 			}
 			h.logger.Warn("scan pinned files for hydration failed", "error", scanErr)
-			if !h.worker.waitIntervalOrWake(ctx, offlineDelay) {
+			if !h.worker.waitIntervalOrWakeSince(ctx, offlineDelay, passSeq) {
 				return
 			}
 			offlineDelay = min(offlineDelay*2, h.offlineRetryMax)
@@ -256,7 +258,7 @@ func (h *Hydrator) run(ctx context.Context) {
 				st.HydratedFiles = hydratedCount
 				st.PendingFiles = 0
 			})
-			if !h.worker.waitWakeOrDone(ctx) {
+			if !h.worker.waitWakeOrDoneSince(ctx, passSeq) {
 				return
 			}
 			continue
@@ -270,7 +272,7 @@ func (h *Hydrator) run(ctx context.Context) {
 			st.PendingFiles = len(todo)
 		})
 
-		offlineDelay = h.hydrateBatch(ctx, todo, hydratedCount, offlineDelay)
+		offlineDelay = h.hydrateBatch(ctx, passSeq, todo, hydratedCount, offlineDelay)
 	}
 }
 
@@ -293,6 +295,9 @@ func (h *Hydrator) scanPinnedFiles(ctx context.Context, avail int64) (todo []sto
 		return nil, 0, err
 	}
 	for _, f := range pinnedFiles {
+		if f.Dirty || f.DriveID == nil || strings.TrimSpace(*f.DriveID) == "" {
+			continue
+		}
 		if !f.CanDownload || h.isAccessSkipped(f.NodeID, f.Generation) {
 			continue
 		}
@@ -318,7 +323,7 @@ func (h *Hydrator) scanPinnedFiles(ctx context.Context, avail int64) (todo []sto
 	return todo, hydratedCount, nil
 }
 
-func (h *Hydrator) hydrateBatch(ctx context.Context, todo []store.Node, hydratedCount int, offlineDelay time.Duration) time.Duration {
+func (h *Hydrator) hydrateBatch(ctx context.Context, passSeq uint64, todo []store.Node, hydratedCount int, offlineDelay time.Duration) time.Duration {
 	passCtx, endPass := h.beginPassCtx(ctx)
 	defer endPass()
 
@@ -367,15 +372,21 @@ func (h *Hydrator) hydrateBatch(ctx context.Context, todo []store.Node, hydrated
 			h.markAccessSkipped(file.NodeID, file.Generation)
 			continue
 		}
-		return h.handleHydrationError(ctx, file.NodeID, err, offlineDelay)
+		if errors.Is(err, store.ErrDirtyNode) {
+			continue
+		}
+		endPass()
+		return h.handleHydrationError(ctx, passSeq, file.NodeID, err, offlineDelay)
 	}
 	return offlineDelay
 }
 
-func (h *Hydrator) handleHydrationError(ctx context.Context, nodeID int64, err error, offlineDelay time.Duration) time.Duration {
+func (h *Hydrator) handleHydrationError(ctx context.Context, passSeq uint64, nodeID int64, err error, offlineDelay time.Duration) time.Duration {
+	if h.isPaused() || ctx.Err() != nil {
+		return offlineDelay
+	}
 	switch {
 	case errors.Is(err, ErrLowDiskSpace) || errors.Is(err, syscall.ENOSPC):
-		h.worker.drain()
 		avail, _, _ := h.diskGuard.CheckLowWater(h.blobsDir)
 		h.setStatus(func(st *HydrationStatus) {
 			st.State = HydrationLowDiskSpace
@@ -384,25 +395,23 @@ func (h *Hydrator) handleHydrationError(ctx context.Context, nodeID int64, err e
 				st.AvailableBytes = avail
 			}
 		})
-		h.worker.waitIntervalOrWake(ctx, h.lowDiskRetryInterval)
+		h.worker.waitIntervalOrWakeSince(ctx, h.lowDiskRetryInterval, passSeq)
 		return offlineDelay
 
 	case errors.Is(err, auth.ErrAuthRequired) || errors.Is(err, auth.ErrAccountMismatch):
-		h.worker.drain()
 		h.setStatus(func(st *HydrationStatus) {
 			st.State = HydrationAuthRequired
 			st.ErrorCode = "AUTH_REQUIRED"
 		})
-		h.worker.waitWakeOrDone(ctx)
+		h.worker.waitWakeOrDoneSince(ctx, passSeq)
 		return offlineDelay
 
 	case errors.Is(err, drive.ErrOffline) || drive.IsNetworkError(err):
-		h.worker.drain()
 		h.setStatus(func(st *HydrationStatus) {
 			st.State = HydrationOffline
 			st.ErrorCode = "OFFLINE"
 		})
-		h.worker.waitIntervalOrWake(ctx, offlineDelay)
+		h.worker.waitIntervalOrWakeSince(ctx, offlineDelay, passSeq)
 		return min(offlineDelay*2, h.offlineRetryMax)
 
 	case errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrStaleNodeVersion):
@@ -410,9 +419,8 @@ func (h *Hydrator) handleHydrationError(ctx context.Context, nodeID int64, err e
 		return offlineDelay
 
 	default:
-		h.worker.drain()
 		h.logger.Warn("pin hydration failed", "node_id", nodeID, "error", err)
-		h.worker.waitIntervalOrWake(ctx, offlineDelay)
+		h.worker.waitIntervalOrWakeSince(ctx, offlineDelay, passSeq)
 		return min(offlineDelay*2, h.offlineRetryMax)
 	}
 }

@@ -471,6 +471,16 @@ func TestINV_DATA_02_SingleAndMultiOpenFileSlidingWindow(t *testing.T) {
 		}
 		assertHasChunks(t, ctx, fx.blobs, closedNode.NodeID, []bool{false})
 		assertHasChunks(t, ctx, fx.blobs, nodeB.NodeID, []bool{false, false, true})
+
+		// When every remaining clean unpinned chunk is explicitly protected, Evict punches 0 chunks and succeeds.
+		protectAllStats, err := ev.Evict(ctx,
+			ChunkRef{NodeID: nodeB.NodeID, ChunkIndex: 2},
+			ChunkRef{NodeID: nodeC.NodeID, ChunkIndex: 1},
+			ChunkRef{NodeID: nodeC.NodeID, ChunkIndex: 2},
+		)
+		if err != nil || protectAllStats.PunchedChunks != 0 || protectAllStats.EvictedBlobs != 0 {
+			t.Fatalf("Evict with all chunks protected = (%+v, %v), want 0 punched/evicted", protectAllStats, err)
+		}
 	})
 }
 
@@ -661,19 +671,19 @@ func TestHydrator_PreemptedByInteractiveReadsAndPausedMode(t *testing.T) {
 	defer cancel()
 
 	fx, fetcher := newCacheFixture(t, func(opts *fetch.Options) {
-		opts.MaxConcurrentDownloads = 1
+		opts.MaxConcurrentDownloads = 2
+		opts.MaxBackgroundDownloads = 1
 	})
-	holdNode := fx.seedRemoteFile(t, ctx, store.RootNodeID, "hold.bin", deterministicPayload(4096, 51), false, true)
 	interNode := fx.seedRemoteFile(t, ctx, store.RootNodeID, "interactive.bin", deterministicPayload(4096, 52), false, true)
 	pinnedNode := fx.seedRemoteFile(t, ctx, store.RootNodeID, "pinned.bin", deterministicPayload(2*int(store.ChunkSize), 53), true, true)
 	// Seed a non-downloadable pinned file to ensure Hydrator does not loop or fail on it.
 	_ = fx.seedRemoteFile(t, ctx, store.RootNodeID, "no-dl.bin", deterministicPayload(4096, 54), true, false)
 
-	holdEntered := make(chan struct{})
-	releaseHold := make(chan struct{})
+	chunk0Entered := make(chan struct{})
+	releaseChunk0 := make(chan struct{})
 	chunk1Entered := make(chan struct{})
 	releaseChunk1 := make(chan struct{})
-	var chunk1Once sync.Once
+	var chunk0Once, chunk1Once sync.Once
 	var modeMu sync.Mutex
 	var modeErr error
 
@@ -685,9 +695,13 @@ func TestHydrator_PreemptedByInteractiveReadsAndPausedMode(t *testing.T) {
 		if injected != nil {
 			return nil, injected
 		}
-		if driveID == *holdNode.DriveID {
-			close(holdEntered)
-			<-releaseHold
+		if driveID == *pinnedNode.DriveID && start == 0 {
+			chunk0Once.Do(func() { close(chunk0Entered) })
+			select {
+			case <-releaseChunk0:
+			case <-dCtx.Done():
+				return nil, dCtx.Err()
+			}
 		}
 		if driveID == *pinnedNode.DriveID && start == store.ChunkSize {
 			chunk1Once.Do(func() { close(chunk1Entered) })
@@ -701,46 +715,19 @@ func TestHydrator_PreemptedByInteractiveReadsAndPausedMode(t *testing.T) {
 	}
 	fx.dl.mu.Unlock()
 
-	// Step 1: hold the single download slot via an interactive read so background hydration
-	// queues behind it, then enqueue another interactive read and prove preemption.
-	holdDone := make(chan error, 1)
-	go func() {
-		buf := make([]byte, 4096)
-		_, err := fetcher.ReadAt(ctx, holdNode, buf, 0)
-		holdDone <- err
-	}()
-	<-holdEntered
-
 	dg := NewDiskGuard(DiskGuardOptions{
 		StatfsFn: func(string) (int64, error) { return 4 * 1024 * 1024 * 1024, nil },
 	})
 	h := startTestHydrator(t, ctx, fx, fetcher, dg)
 
-	waitUntil(t, 5*time.Second, "hydrator enters HydrationHydrating", func() bool {
-		return h.Status().State == HydrationHydrating
-	})
-	time.Sleep(25 * time.Millisecond)
-
-	interDone := make(chan error, 1)
-	go func() {
-		buf := make([]byte, 4096)
-		_, err := fetcher.ReadAt(ctx, interNode, buf, 0)
-		interDone <- err
-	}()
-	time.Sleep(25 * time.Millisecond)
-
-	close(releaseHold)
-	if err := <-holdDone; err != nil {
-		t.Fatalf("hold ReadAt: %v", err)
+	// Step 1: while background hydration occupies the background slot on chunk 0,
+	// interactive reads still execute and finish immediately using reserved headroom.
+	<-chunk0Entered
+	buf := make([]byte, 4096)
+	if n, err := fetcher.ReadAt(ctx, interNode, buf, 0); err != nil || n != 4096 {
+		t.Fatalf("interactive ReadAt during saturated background = (%d, %v)", n, err)
 	}
-	if err := <-interDone; err != nil {
-		t.Fatalf("interactive ReadAt: %v", err)
-	}
-
-	calls := fx.dl.Calls()
-	if len(calls) < 2 || calls[0] != *holdNode.DriveID || calls[1] != *interNode.DriveID {
-		t.Fatalf("interactive read did not preempt background hydration: calls=%v", calls)
-	}
+	close(releaseChunk0)
 
 	// Step 2: pause mid-hydration on chunk 1; interactive reads must still succeed, then resume.
 	<-chunk1Entered
@@ -750,10 +737,8 @@ func TestHydrator_PreemptedByInteractiveReadsAndPausedMode(t *testing.T) {
 	})
 
 	inter2 := fx.seedRemoteFile(t, ctx, store.RootNodeID, "inter-while-paused.bin", deterministicPayload(4096, 55), false, true)
-	gotBuf := make([]byte, 4096)
-	gotN, err := fetcher.ReadAt(ctx, inter2, gotBuf, 0)
-	if err != nil || gotN != 4096 {
-		t.Fatalf("interactive ReadAt while paused = (%d bytes, %v)", gotN, err)
+	if n, err := fetcher.ReadAt(ctx, inter2, buf, 0); err != nil || n != 4096 {
+		t.Fatalf("interactive ReadAt while paused = (%d bytes, %v)", n, err)
 	}
 
 	close(releaseChunk1)
@@ -791,4 +776,97 @@ func TestHydrator_PreemptedByInteractiveReadsAndPausedMode(t *testing.T) {
 		return st.State == HydrationIdle && st.HydratedFiles == 2
 	})
 	assertHasChunks(t, ctx, fx.blobs, failNode.NodeID, []bool{true})
+}
+
+func TestHydrator_SkipsDirtyAndLocalAndPreservesPausedOnError(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	allowDG := NewDiskGuard(DiskGuardOptions{
+		StatfsFn: func(string) (int64, error) { return 4 * 1024 * 1024 * 1024, nil },
+	})
+
+	t.Run("skips dirty and locally authored nodes inside pinned folder", func(t *testing.T) {
+		fx, fetcher := newCacheFixture(t)
+		pinDir := fx.seedDir(t, ctx, store.RootNodeID, "pin-dirty-dir", true)
+		cleanNode := fx.seedRemoteFile(t, ctx, pinDir.NodeID, "clean.bin", deterministicPayload(4096, 61), false, true)
+		dirtyRemote := fx.seedRemoteFile(t, ctx, pinDir.NodeID, "dirty-remote.bin", deterministicPayload(4096, 62), false, true)
+		if err := fx.st.SetDirty(ctx, dirtyRemote.NodeID, true); err != nil {
+			t.Fatalf("SetDirty: %v", err)
+		}
+		if _, err := fx.st.InsertLocalNode(ctx, store.Node{
+			ParentID:    &pinDir.NodeID,
+			LocalName:   "unsynced-local.bin",
+			MimeType:    "application/octet-stream",
+			Size:        4096,
+			CanDownload: true,
+			Dirty:       true,
+			Generation:  1,
+		}); err != nil {
+			t.Fatalf("InsertLocalNode: %v", err)
+		}
+
+		h := startTestHydrator(t, ctx, fx, fetcher, allowDG)
+		waitUntil(t, 5*time.Second, "HydrationIdle skipping dirty/local files", func() bool {
+			st := h.Status()
+			return st.State == HydrationIdle && st.HydratedFiles == 1 && st.PendingFiles == 0
+		})
+		for _, id := range fx.dl.Calls() {
+			if id == *dirtyRemote.DriveID {
+				t.Fatalf("hydrator attempted remote download for dirty node %q", id)
+			}
+		}
+		assertHasChunks(t, ctx, fx.blobs, cleanNode.NodeID, []bool{true})
+	})
+
+	t.Run("preserves paused status on concurrent error and never loses Notify after auth/offline", func(t *testing.T) {
+		fx, fetcher := newCacheFixture(t)
+		node := fx.seedRemoteFile(t, ctx, store.RootNodeID, "race-wake.bin", deterministicPayload(4096, 63), true, true)
+
+		var attempt atomic.Int32
+		offlineEntered := make(chan struct{})
+		releaseOffline := make(chan struct{})
+		authEntered := make(chan struct{})
+		releaseAuth := make(chan struct{})
+
+		fx.dl.mu.Lock()
+		fx.dl.onDownload = func(_ context.Context, _ string, _, _ int64) ([]byte, error) {
+			switch attempt.Add(1) {
+			case 1:
+				close(offlineEntered)
+				<-releaseOffline
+				return nil, drive.ErrOffline
+			case 2:
+				close(authEntered)
+				<-releaseAuth
+				return nil, auth.ErrAuthRequired
+			default:
+				return nil, nil
+			}
+		}
+		fx.dl.mu.Unlock()
+
+		h := startTestHydrator(t, ctx, fx, fetcher, allowDG)
+
+		// Pause while attempt 1 is inside DownloadRange; returning ErrOffline must NOT clobber HydrationPaused.
+		<-offlineEntered
+		h.SetPaused(true)
+		close(releaseOffline)
+		waitUntil(t, 5*time.Second, "HydrationPaused retained despite concurrent ErrOffline", func() bool {
+			return h.Status().State == HydrationPaused
+		})
+
+		// Resume -> attempt 2 returns ErrAuthRequired, while Notify() arrives concurrently before error parking:
+		// monotonic wakeSeq ensures attempt 3 still runs immediately with zero lost wakeup!
+		h.SetPaused(false)
+		<-authEntered
+		h.Notify()
+		close(releaseAuth)
+
+		waitUntil(t, 5*time.Second, "HydrationIdle via non-lost wakeup after ErrAuthRequired", func() bool {
+			st := h.Status()
+			return st.State == HydrationIdle && st.HydratedFiles == 1 && st.PendingFiles == 0
+		})
+		assertHasChunks(t, ctx, fx.blobs, node.NodeID, []bool{true})
+	})
 }

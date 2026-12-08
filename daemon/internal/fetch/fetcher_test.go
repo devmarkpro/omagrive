@@ -868,7 +868,7 @@ func TestPrioritySem_PreemptionAndHeadroom(t *testing.T) {
 		enqueueWaiter(PriorityInteractive, "int1", func() int { return len(sem.interactiveQ) })
 
 		t0.Release()
-		for i := 0; i < 2; i++ {
+		for i := range 2 {
 			if err := <-done; err != nil {
 				t.Fatalf("waiter %d err: %v", i, err)
 			}
@@ -947,14 +947,19 @@ func TestFetcher_InteractivePromotesQueuedBackgroundFlight(t *testing.T) {
 	waitForFlightWaiters(t, f, chunkKey{nodeID: n1.NodeID, chunkIndex: 0}, 1)
 	waitForFlightWaiters(t, f, chunkKey{nodeID: n2.NodeID, chunkIndex: 0}, 1)
 	deadline := time.Now().Add(2 * time.Second)
+	parked := false
 	for time.Now().Before(deadline) {
 		f.sem.mu.Lock()
 		nBG := len(f.sem.backgroundQ)
 		f.sem.mu.Unlock()
 		if nBG == 2 {
+			parked = true
 			break
 		}
 		time.Sleep(time.Millisecond)
+	}
+	if !parked {
+		t.Fatal("timed out waiting for backgroundQ == 2")
 	}
 
 	// Interactive ReadAt joins queued background flight for n2 -> promotes n2 ahead of n1!
@@ -966,7 +971,7 @@ func TestFetcher_InteractivePromotesQueuedBackgroundFlight(t *testing.T) {
 	waitForFlightWaiters(t, f, chunkKey{nodeID: n2.NodeID, chunkIndex: 0}, 2)
 
 	close(gate0)
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		if err := <-errCh; err != nil {
 			t.Fatalf("op %d failed: %v", i, err)
 		}
@@ -1022,6 +1027,9 @@ func TestFetcher_HydrateFileAndErrorPropagation(t *testing.T) {
 	}
 	if err := f.HydrateFile(context.Background(), store.Node{NodeID: 5, CanDownload: false, Size: 64}, nil); !errors.Is(err, syscall.EACCES) {
 		t.Fatalf("CanDownload=false err = %v, want EACCES", err)
+	}
+	if err := f.HydrateFile(context.Background(), store.Node{NodeID: 6, Dirty: true, CanDownload: true, Size: 64}, nil); !errors.Is(err, store.ErrDirtyNode) {
+		t.Fatalf("Dirty=true err = %v, want store.ErrDirtyNode", err)
 	}
 
 	// Multi-chunk hydration + MD5 verification + OnChunkWritten + cache-hit TouchChunkAccess.

@@ -2450,6 +2450,26 @@ func TestINV_DATA_02_EvictCleanBlob(t *testing.T) {
 	if _, _, err := bs.EvictCleanBlob(ctx, symTarget.NodeID); !errors.Is(err, ErrBlobSymlink) {
 		t.Fatalf("EvictCleanBlob(symlink) err = %v, want ErrBlobSymlink", err)
 	}
+
+	// PunchHole must refuse clean unpinned node with pending non-trash upload_queue row.
+	if err := bs.PunchHole(ctx, updateQueued.NodeID, 0); !errors.Is(err, ErrPendingUpload) {
+		t.Fatalf("PunchHole(pending upload) err = %v, want ErrPendingUpload", err)
+	}
+	if has, hErr := bs.HasChunk(ctx, updateQueued.NodeID, 0); hErr != nil || !has {
+		t.Fatalf("pending upload chunk lost after refused PunchHole: (%v, %v)", has, hErr)
+	}
+
+	// EvictCleanBlobIf must abort cleanly inside writer tx if allowEvict returns false.
+	guardNode := seedEvictTestFile(t, st, bs, RootNodeID, "evict-if", "guard.bin", 4096, false)
+	if freed, evicted, gErr := bs.EvictCleanBlobIf(ctx, guardNode.NodeID, func() bool { return false }); gErr != nil || evicted || freed != 0 {
+		t.Fatalf("EvictCleanBlobIf(deny) = (%d, %v, %v), want (0, false, nil)", freed, evicted, gErr)
+	}
+	if has, hErr := bs.HasChunk(ctx, guardNode.NodeID, 0); hErr != nil || !has {
+		t.Fatalf("chunk lost after EvictCleanBlobIf(deny): (%v, %v)", has, hErr)
+	}
+	if freed, evicted, gErr := bs.EvictCleanBlobIf(ctx, guardNode.NodeID, func() bool { return true }); gErr != nil || !evicted || freed <= 0 {
+		t.Fatalf("EvictCleanBlobIf(allow) = (%d, %v, %v), want (>0, true, nil)", freed, evicted, gErr)
+	}
 }
 
 func TestStore_TouchChunkAccessAndFlush(t *testing.T) {

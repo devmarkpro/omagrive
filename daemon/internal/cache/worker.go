@@ -34,6 +34,7 @@ type cacheWorker struct {
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
 	wakeCh  chan struct{}
+	wakeSeq uint64
 }
 
 func newCacheWorker() *cacheWorker {
@@ -52,12 +53,9 @@ func (w *cacheWorker) start(ctx context.Context, name string, loop func(context.
 	workerCtx, cancel := context.WithCancel(ctx)
 	w.cancel = cancel
 	w.started = true
-	w.wg.Add(1)
-	go func() {
-		defer w.wg.Done()
+	w.wg.Go(func() {
 		loop(workerCtx)
-	}()
-	w.wake()
+	})
 	return nil
 }
 
@@ -82,20 +80,28 @@ func (w *cacheWorker) stop(beforeCancel func()) {
 }
 
 func (w *cacheWorker) wake() {
+	w.mu.Lock()
+	w.wakeSeq++
+	w.mu.Unlock()
 	select {
 	case w.wakeCh <- struct{}{}:
 	default:
 	}
 }
 
-func (w *cacheWorker) drain() {
-	select {
-	case <-w.wakeCh:
-	default:
-	}
+func (w *cacheWorker) seq() uint64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.wakeSeq
 }
 
-func (w *cacheWorker) waitWakeOrDone(ctx context.Context) bool {
+func (w *cacheWorker) waitWakeOrDoneSince(ctx context.Context, sinceSeq uint64) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if w.seq() != sinceSeq {
+		return true
+	}
 	select {
 	case <-ctx.Done():
 		return false
@@ -104,7 +110,13 @@ func (w *cacheWorker) waitWakeOrDone(ctx context.Context) bool {
 	}
 }
 
-func (w *cacheWorker) waitIntervalOrWake(ctx context.Context, d time.Duration) bool {
+func (w *cacheWorker) waitIntervalOrWakeSince(ctx context.Context, d time.Duration, sinceSeq uint64) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if w.seq() != sinceSeq {
+		return true
+	}
 	timer := time.NewTimer(d)
 	defer timer.Stop()
 	select {

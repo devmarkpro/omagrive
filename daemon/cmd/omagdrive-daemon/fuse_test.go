@@ -612,10 +612,12 @@ func TestFUSE_PinnedHydrationAndStreamingEviction(t *testing.T) {
 		return b
 	}
 	files := map[string][]byte{
-		"pinned.bin":  pattern(2*1024*1024, 1),
-		"stream1.bin": pattern(1024*1024, 2),
-		"stream2.bin": pattern(1024*1024, 3),
-		"stream3.bin": pattern(1024*1024, 4),
+		"pinned.bin":  pattern(7*1024*1024, 1),
+		"stream1.bin": pattern(3*1024*1024, 2),
+		"stream2.bin": pattern(3*1024*1024, 3),
+		"stream3.bin": pattern(3*1024*1024, 4),
+		"open1.bin":   pattern(2*int(store.ChunkSize), 5),
+		"open2.bin":   pattern(2*int(store.ChunkSize), 6),
 	}
 	srv := newMultiFileMockDrive(t, files)
 
@@ -624,7 +626,7 @@ func TestFUSE_PinnedHydrationAndStreamingEviction(t *testing.T) {
 	const acctID = "acct-m2"
 	seedAuthenticatedAccount(t, paths, acctID, "m2@example.com")
 
-	const streamLimit int64 = 1500 * 1024
+	const streamLimit int64 = 6 * 1024 * 1024
 
 	// Phase 1: Initial crawl populates SQLite metadata for all files.
 	ctx1, cancel1 := context.WithCancel(context.Background())
@@ -667,6 +669,7 @@ func TestFUSE_PinnedHydrationAndStreamingEviction(t *testing.T) {
 	defer cancel2()
 	h2, mounted2, _ := startTestDaemon(t, ctx2, cancel2, mountDir, &daemonHooks{
 		driveEndpoint:     srv.URL,
+		httpClient:        srv.Client(),
 		cacheLimitBytes:   streamLimit,
 		accessFlushPeriod: 35 * time.Millisecond,
 		onCacheReady: func(ev *cache.Evictor, hy *cache.Hydrator) {
@@ -694,10 +697,48 @@ func TestFUSE_PinnedHydrationAndStreamingEviction(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	pollDaemonCond(t, 10*time.Second, "evictor enforces clean unpinned cap", func() bool {
+	pollDaemonCond(t, 10*time.Second, "evictor enforces clean unpinned cap on closed files", func() bool {
 		cur, err := ev.CleanUnpinnedAllocatedBytes(context.Background())
 		return err == nil && cur > 0 && cur <= streamLimit
 	})
+
+	// Multi-handle open-file sliding window across two open 8 MiB files (> 6 MiB cap).
+	fh1, err := os.Open(filepath.Join(mountDir, "open1.bin"))
+	if err != nil {
+		t.Fatalf("open open1.bin: %v", err)
+	}
+	defer func() { _ = fh1.Close() }()
+	fh2, err := os.Open(filepath.Join(mountDir, "open2.bin"))
+	if err != nil {
+		t.Fatalf("open open2.bin: %v", err)
+	}
+	defer func() { _ = fh2.Close() }()
+
+	chunkBuf := make([]byte, store.ChunkSize)
+	for _, step := range []struct {
+		fh   *os.File
+		name string
+		off  int64
+	}{
+		{fh1, "open1.bin", 0},
+		{fh2, "open2.bin", 0},
+		{fh1, "open1.bin", store.ChunkSize},
+		{fh2, "open2.bin", store.ChunkSize},
+	} {
+		n, rErr := step.fh.ReadAt(chunkBuf, step.off)
+		wantSlice := files[step.name][step.off : step.off+store.ChunkSize]
+		if rErr != nil || int64(n) != store.ChunkSize || !bytes.Equal(chunkBuf[:n], wantSlice) {
+			t.Fatalf("open ReadAt %s@%d = (%d, %v) match=%v", step.name, step.off, n, rErr, bytes.Equal(chunkBuf[:n], wantSlice))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	pollDaemonCond(t, 10*time.Second, "sliding-window hole punching bounds concurrent open files", func() bool {
+		cur, err := ev.CleanUnpinnedAllocatedBytes(context.Background())
+		return err == nil && cur > 0 && cur <= streamLimit
+	})
+	_ = fh1.Close()
+	_ = fh2.Close()
+
 	h2.waitCleanExit(t, cancel2, mountDir)
 
 	blobsDir, err := paths.BlobsDir(acctID)

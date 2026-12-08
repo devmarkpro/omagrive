@@ -45,6 +45,7 @@ type Evictor struct {
 
 	openMu     sync.Mutex
 	openCounts map[int64]int
+	openEpoch  map[int64]uint64
 
 	trigMu         sync.Mutex
 	pendingProtect map[ChunkRef]struct{}
@@ -65,6 +66,7 @@ func NewEvictor(opts EvictorOptions) (*Evictor, error) {
 	e := &Evictor{
 		cacheDeps:      deps,
 		openCounts:     make(map[int64]int),
+		openEpoch:      make(map[int64]uint64),
 		pendingProtect: make(map[ChunkRef]struct{}),
 		worker:         newCacheWorker(),
 	}
@@ -96,6 +98,7 @@ func (e *Evictor) OnOpen(nodeID int64) {
 	}
 	e.openMu.Lock()
 	e.openCounts[nodeID]++
+	e.openEpoch[nodeID]++
 	e.openMu.Unlock()
 }
 
@@ -125,6 +128,21 @@ func (e *Evictor) OpenCount(nodeID int64) int {
 	e.openMu.Lock()
 	defer e.openMu.Unlock()
 	return e.openCounts[nodeID]
+}
+
+func (e *Evictor) closedEpochSnapshot(nodeID int64) (uint64, bool) {
+	e.openMu.Lock()
+	defer e.openMu.Unlock()
+	if e.openCounts[nodeID] > 0 {
+		return 0, false
+	}
+	return e.openEpoch[nodeID], true
+}
+
+func (e *Evictor) isStillClosedAtEpoch(nodeID int64, epoch uint64) bool {
+	e.openMu.Lock()
+	defer e.openMu.Unlock()
+	return e.openCounts[nodeID] == 0 && e.openEpoch[nodeID] == epoch
 }
 
 // CleanUnpinnedAllocatedBytes sums st_blocks * 512 strictly across clean,
@@ -197,6 +215,23 @@ func (e *Evictor) Evict(ctx context.Context, protect ...ChunkRef) (EvictionStats
 	return stats, err
 }
 
+func (e *Evictor) accountReclaimedAndCheckLimit(ctx context.Context, limit, freed int64, curBytes, estBytes *int64, stats *EvictionStats) (bool, error) {
+	if freed > 0 {
+		stats.FreedBytes += freed
+		*estBytes -= freed
+	}
+	if *estBytes > limit {
+		return false, nil
+	}
+	actual, err := e.CleanUnpinnedAllocatedBytes(ctx)
+	if err != nil {
+		return false, err
+	}
+	*curBytes = actual
+	*estBytes = actual
+	return actual <= limit, nil
+}
+
 func (e *Evictor) evictClosedBlobsLocked(ctx context.Context, limit, curBytes int64, stats *EvictionStats) (int64, error) {
 	cands, err := e.store.ListEvictableCleanUnpinnedNodes(ctx)
 	if err != nil {
@@ -207,10 +242,13 @@ func (e *Evictor) evictClosedBlobsLocked(ctx context.Context, limit, curBytes in
 		if err := ctx.Err(); err != nil {
 			return curBytes, err
 		}
-		if e.OpenCount(cand.NodeID) > 0 {
+		epoch, closed := e.closedEpochSnapshot(cand.NodeID)
+		if !closed {
 			continue
 		}
-		freed, evicted, evErr := e.blobs.EvictCleanBlob(ctx, cand.NodeID)
+		freed, evicted, evErr := e.blobs.EvictCleanBlobIf(ctx, cand.NodeID, func() bool {
+			return e.isStillClosedAtEpoch(cand.NodeID, epoch)
+		})
 		if evErr != nil {
 			return curBytes, evErr
 		}
@@ -218,18 +256,8 @@ func (e *Evictor) evictClosedBlobsLocked(ctx context.Context, limit, curBytes in
 			continue
 		}
 		stats.EvictedBlobs++
-		stats.FreedBytes += freed
-		estBytes -= freed
-		if estBytes <= limit {
-			actual, mErr := e.CleanUnpinnedAllocatedBytes(ctx)
-			if mErr != nil {
-				return curBytes, mErr
-			}
-			curBytes = actual
-			estBytes = actual
-			if curBytes <= limit {
-				return curBytes, nil
-			}
+		if done, mErr := e.accountReclaimedAndCheckLimit(ctx, limit, freed, &curBytes, &estBytes, stats); mErr != nil || done {
+			return curBytes, mErr
 		}
 	}
 	if stats.EvictedBlobs > 0 {
@@ -248,6 +276,7 @@ func (e *Evictor) punchOpenFileChunksLocked(
 	if err != nil {
 		return curBytes, err
 	}
+	estBytes := curBytes
 	for _, c := range chunks {
 		if err := ctx.Err(); err != nil {
 			return curBytes, err
@@ -260,23 +289,22 @@ func (e *Evictor) punchOpenFileChunksLocked(
 			return curBytes, allocErr
 		}
 		if pErr := e.blobs.PunchHole(ctx, c.NodeID, c.ChunkIndex); pErr != nil {
-			if errors.Is(pErr, store.ErrDirtyNode) || errors.Is(pErr, store.ErrPinnedNode) || errors.Is(pErr, store.ErrNotFound) {
+			if errors.Is(pErr, store.ErrDirtyNode) || errors.Is(pErr, store.ErrPinnedNode) || errors.Is(pErr, store.ErrPendingUpload) || errors.Is(pErr, store.ErrNotFound) {
 				continue
 			}
 			return curBytes, pErr
 		}
 		stats.PunchedChunks++
+		var freed int64
 		if afterAlloc, aErr := e.blobs.AllocatedBytes(c.NodeID); aErr == nil && beforeAlloc > afterAlloc {
-			stats.FreedBytes += beforeAlloc - afterAlloc
+			freed = beforeAlloc - afterAlloc
 		}
-		actual, mErr := e.CleanUnpinnedAllocatedBytes(ctx)
-		if mErr != nil {
+		if done, mErr := e.accountReclaimedAndCheckLimit(ctx, limit, freed, &curBytes, &estBytes, stats); mErr != nil || done {
 			return curBytes, mErr
 		}
-		curBytes = actual
-		if curBytes <= limit {
-			break
-		}
+	}
+	if stats.PunchedChunks > 0 {
+		return e.CleanUnpinnedAllocatedBytes(ctx)
 	}
 	return curBytes, nil
 }
@@ -322,12 +350,13 @@ func (e *Evictor) drainProtect() []ChunkRef {
 
 func (e *Evictor) run(ctx context.Context) {
 	for {
-		if !e.worker.waitWakeOrDone(ctx) {
-			return
-		}
+		seq := e.worker.seq()
 		refs := e.drainProtect()
 		if _, err := e.Evict(ctx, refs...); err != nil && ctx.Err() == nil {
 			e.logger.Warn("cache eviction failed", "error", err)
+		}
+		if !e.worker.waitWakeOrDoneSince(ctx, seq) {
+			return
 		}
 	}
 }
