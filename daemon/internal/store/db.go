@@ -197,6 +197,11 @@ type chunkAccessKey struct {
 	chunkIndex int64
 }
 
+type uploadSnapKey struct {
+	opID int64
+	gen  int64
+}
+
 // Store owns the single-writer SQLite WAL connection and concurrent reader pool
 // (INV-STORE-02), plus coalesced access-time batching.
 type Store struct {
@@ -210,6 +215,9 @@ type Store struct {
 	nodeMu             [64]sync.Mutex
 	pinGate            *rwGate
 
+	supersededMu          sync.Mutex
+	onUploadOpsSuperseded func([]uploadSnapKey)
+
 	flushBeforeWriteHook    func(ctx context.Context) error
 	flushBeforeGateWaitHook func()
 	closeBeforeWaitHook     func()
@@ -218,6 +226,24 @@ type Store struct {
 	closed       bool
 	closeErr     error
 	closeTimeout time.Duration
+}
+
+func (s *Store) registerUploadSupersededHook(fn func([]uploadSnapKey)) {
+	s.supersededMu.Lock()
+	s.onUploadOpsSuperseded = fn
+	s.supersededMu.Unlock()
+}
+
+func (s *Store) notifyUploadOpsSuperseded(keys []uploadSnapKey) {
+	if len(keys) == 0 {
+		return
+	}
+	s.supersededMu.Lock()
+	fn := s.onUploadOpsSuperseded
+	s.supersededMu.Unlock()
+	if fn != nil {
+		fn(keys)
+	}
 }
 
 // Open initializes or opens the SQLite WAL database at dbPath using DSN PRAGMAs

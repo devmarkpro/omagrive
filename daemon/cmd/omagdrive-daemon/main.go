@@ -399,6 +399,9 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 	if err := hydrator.Start(ctx); err != nil {
 		return fmt.Errorf("start pin hydrator: %w", err)
 	}
+	if syncState.StartPageToken == "" {
+		uploader.SetCrawlBlocked(true)
+	}
 	if err := uploader.Start(ctx); err != nil {
 		return fmt.Errorf("start uploader: %w", err)
 	}
@@ -442,7 +445,7 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 		go func() {
 			defer crawlWG.Done()
 			runInitialCrawlLoop(
-				crawlCtx, cl, st, hydrator, logger, retryBase, retryMax,
+				crawlCtx, cl, st, hydrator, uploader, logger, retryBase, retryMax,
 				onInitialCrawlDone, onInitialCrawlRetryWait, creds.ClientSecret, tok.AccessToken, tok.RefreshToken,
 			)
 		}()
@@ -468,6 +471,7 @@ func runInitialCrawlLoop(
 	cl *drive.Client,
 	st *store.Store,
 	hydrator *cache.Hydrator,
+	uploader *syncer.Uploader,
 	logger *slog.Logger,
 	retryBase, retryMax time.Duration,
 	onDone func(drive.CrawlResult, error),
@@ -479,6 +483,9 @@ func runInitialCrawlLoop(
 		res, crawlErr := drive.InitialCrawl(ctx, cl, st)
 		if crawlErr == nil {
 			logger.Info("initial drive crawl completed", "inserted", res.Inserted, "discarded_orphans", res.DiscardedOrphans)
+			if uploader != nil {
+				uploader.SetCrawlBlocked(false)
+			}
 			if hydrator != nil {
 				hydrator.Notify()
 			}

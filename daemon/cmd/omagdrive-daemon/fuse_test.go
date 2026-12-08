@@ -34,6 +34,7 @@ import (
 	"github.com/devmarkpro/omagrive/daemon/internal/drive"
 	omafs "github.com/devmarkpro/omagrive/daemon/internal/fs"
 	"github.com/devmarkpro/omagrive/daemon/internal/store"
+	"github.com/devmarkpro/omagrive/daemon/internal/syncer"
 )
 
 func requireDaemonFUSE(t *testing.T) {
@@ -1207,6 +1208,7 @@ func TestFUSE_DaemonWriteAndUpload(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	upCh := make(chan *syncer.Uploader, 1)
 	h, mountedCh, crawlCh := startTestDaemon(t, ctx, cancel, paths.MountDir, &daemonHooks{
 		endpoint: oauth2.Endpoint{
 			AuthURL:  "https://accounts.google.com/o/oauth2/v2/auth",
@@ -1216,8 +1218,12 @@ func TestFUSE_DaemonWriteAndUpload(t *testing.T) {
 		httpClient:        mockSrv.srv.Client(),
 		accessFlushPeriod: 50 * time.Millisecond,
 		uploadDebounce:    10 * time.Millisecond,
+		onUploaderReady: func(up *syncer.Uploader) {
+			upCh <- up
+		},
 	})
 	waitDaemonMounted(t, h, mountedCh)
+	up := <-upCh
 	waitDaemonCrawl(t, crawlCh, 1)
 
 	if err := os.Mkdir(filepath.Join(paths.MountDir, "CreatedDir"), 0o755); err != nil {
@@ -1230,14 +1236,17 @@ func TestFUSE_DaemonWriteAndUpload(t *testing.T) {
 		t.Fatalf("WriteFile existing.txt: %v", err)
 	}
 
-	pollDaemonCond(t, 10*time.Second, "mock Drive receives created folder, created file, and updated file", func() bool {
+	pollDaemonCond(t, 10*time.Second, "mock Drive receives created folder, created file, updated file, and local queue drains", func() bool {
 		dirMeta, _, dirOK := mockSrv.findByName(rootID, "CreatedDir")
 		if !dirOK || dirMeta.MimeType != drive.MimeTypeFolder {
 			return false
 		}
 		_, newBody, newOK := mockSrv.findByName(dirMeta.ID, "new.txt")
 		updBody, updOK := mockSrv.dataByIDCopy("drv-exist")
-		return newOK && string(newBody) == "hello-daemon-upload" && updOK && string(updBody) == "UPDATED-body"
+		if !newOK || string(newBody) != "hello-daemon-upload" || !updOK || string(updBody) != "UPDATED-body" {
+			return false
+		}
+		return up.Status(ctx).PendingCount == 0
 	})
 
 	h.waitCleanExit(t, cancel, paths.MountDir)

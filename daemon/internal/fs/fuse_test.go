@@ -953,25 +953,55 @@ func TestFUSE_INV_STORE_03_DirtyAndOpenWriteLiveGetAttr(t *testing.T) {
 		t.Fatalf("online-only stat = (size=%d blocks=%d), want (1025, 3)", onlineStat.Size, onlineStat.Blocks)
 	}
 
-	// Dirty blob with distinct size and mtime overrides stale SQLite size/mtime in Getattr.
+	// Drive-backed cached file dirtied via write reflects dirty blob size/blocks/mtime over stale SQLite metadata.
 	const blobMTimeSec = int64(1700000999)
-	dirtyNode, err := st.CreateLocalNode(ctx, rootID, "dirty.bin", false, 1700000100_000000000, false)
+	dirtyDriveID := "drv-dirty-cached"
+	dirtyNode, err := st.UpsertNode(ctx, store.Node{
+		ParentID:    &rootID,
+		DriveID:     &dirtyDriveID,
+		DriveName:   "dirty.bin",
+		Size:        4,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+		MTime:       1700000050_000000000,
+	})
 	if err != nil {
-		t.Fatalf("CreateLocalNode dirty.bin: %v", err)
+		t.Fatalf("UpsertNode dirty.bin: %v", err)
 	}
-	if _, _, err := blobs.WriteLocalAt(ctx, dirtyNode.NodeID, bytes.Repeat([]byte("D"), 2048), 0, blobMTimeSec*1_000_000_000); err != nil {
-		t.Fatalf("WriteLocalAt dirty.bin: %v", err)
+	if err := blobs.WriteChunk(ctx, dirtyNode.NodeID, 0, []byte("seed")); err != nil {
+		t.Fatalf("WriteChunk dirty.bin: %v", err)
+	}
+	df, err := os.OpenFile(filepath.Join(mnt, "dirty.bin"), os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatalf("OpenFile dirty.bin: %v", err)
+	}
+	if _, err := df.Write(bytes.Repeat([]byte("D"), 2048)); err != nil {
+		_ = df.Close()
+		t.Fatalf("Write dirty.bin: %v", err)
+	}
+	if err := df.Close(); err != nil {
+		t.Fatalf("Close dirty.bin: %v", err)
+	}
+	if err := blobs.SetLocalBlobMTime(ctx, dirtyNode.NodeID, blobMTimeSec*1_000_000_000); err != nil {
+		t.Fatalf("SetLocalBlobMTime dirty.bin: %v", err)
 	}
 	if _, err := st.Writer().ExecContext(ctx, `UPDATE nodes SET size = 100, mtime = 1700000100000000000 WHERE node_id = ?`, dirtyNode.NodeID); err != nil {
 		t.Fatalf("skew SQLite size/mtime: %v", err)
 	}
-	var dirtyStat unix.Stat_t
-	if err := unix.Stat(filepath.Join(mnt, "dirty.bin"), &dirtyStat); err != nil {
-		t.Fatalf("unix.Stat dirty.bin: %v", err)
+	// Let 1s kernel attrTimeout from the preceding Write expire so os.Stat issues live Getattr.
+	time.Sleep(1100 * time.Millisecond)
+	dirtyOSStat, err := os.Stat(filepath.Join(mnt, "dirty.bin"))
+	if err != nil {
+		t.Fatalf("os.Stat dirty.bin: %v", err)
 	}
-	if dirtyStat.Size != 2048 || dirtyStat.Blocks != 4 || dirtyStat.Mtim.Sec != blobMTimeSec {
-		t.Fatalf("dirty blob stat = (size=%d blocks=%d mtime=%d), want (2048, 4, %d)",
-			dirtyStat.Size, dirtyStat.Blocks, dirtyStat.Mtim.Sec, blobMTimeSec)
+	dirtySysStat, ok := dirtyOSStat.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatalf("expected *syscall.Stat_t from os.Stat, got %T", dirtyOSStat.Sys())
+	}
+	if dirtyOSStat.Size() != 2048 || dirtySysStat.Blocks != 4 || dirtyOSStat.ModTime().Unix() != blobMTimeSec {
+		t.Fatalf("dirty blob os.Stat = (size=%d blocks=%d mtime=%d), want (2048, 4, %d)",
+			dirtyOSStat.Size(), dirtySysStat.Blocks, dirtyOSStat.ModTime().Unix(), blobMTimeSec)
 	}
 
 	// Open-write file reflects live size & ceil(size/512) blocks even before close(2).

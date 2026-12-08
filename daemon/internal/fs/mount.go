@@ -373,13 +373,13 @@ func (m *MountedFS) Unmount(ctx context.Context) error {
 	if m.unmounted {
 		return nil
 	}
+	defer m.state.stop()
 
 	m.stopFlusher(ctx)
 
 	if err := unmountServerWithFallback(ctx, m.mountpoint, m.server); err != nil {
 		return err
 	}
-	m.state.stop()
 	m.unmounted = true
 	return nil
 }

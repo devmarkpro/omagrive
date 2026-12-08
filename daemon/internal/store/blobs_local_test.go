@@ -380,3 +380,253 @@ func TestLocalBlobUndoJournalPreExtendTrimSnapshotAndMTimeSync(t *testing.T) {
 		t.Fatalf("expected blob mtime preserved on failed UpdateNodeMTimeSynced, got %d", afterFailMT)
 	}
 }
+
+func TestLocalBlobZeroCopyTruncateJournalWALAndSnapshots(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	st, err := Open(filepath.Join(base, "index.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	bs, err := NewBlobStore(filepath.Join(base, "blobs"), st)
+	if err != nil {
+		t.Fatalf("NewBlobStore: %v", err)
+	}
+
+	// 1. Zero-copy TruncateLocal(0) uses rename-based undoModeSwapOrig, restores exact inode + epoch-0 mtime.
+	zcNode, err := st.CreateLocalNode(ctx, RootNodeID, "zerocopy.bin", false, 1000, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode zerocopy: %v", err)
+	}
+	payload := bytes.Repeat([]byte("Z"), 64*1024)
+	if _, _, err := bs.WriteLocalAt(ctx, zcNode.NodeID, payload, 0, 2000); err != nil {
+		t.Fatalf("WriteLocalAt zerocopy: %v", err)
+	}
+	zcPath, _ := bs.blobPath(zcNode.NodeID)
+	if err := setFileMTimeNoFollow(zcPath, 0); err != nil {
+		t.Fatalf("set epoch-0 mtime: %v", err)
+	}
+	var origStat syscall.Stat_t
+	if err := syscall.Lstat(zcPath, &origStat); err != nil {
+		t.Fatalf("lstat orig: %v", err)
+	}
+
+	var copyBytes atomicBoolFlag
+	bs.onUndoByteCopy = func(int64, int64) { copyBytes.set(true) }
+	bs.faultCrashBeforeLocalCommit = func(int64) error { return errors.New("crash after zero-copy truncate") }
+	if _, err := bs.TruncateLocal(ctx, zcNode.NodeID, 0, 5000); err == nil {
+		t.Fatal("expected simulated crash error on TruncateLocal(0)")
+	}
+	bs.faultCrashBeforeLocalCommit = nil
+	if copyBytes.get() {
+		t.Fatal("TruncateLocal(0) copied file bytes instead of zero-copy swap")
+	}
+	if jInfo, sErr := os.Stat(bs.undoJournalPath(zcNode.NodeID)); sErr != nil || jInfo.Size() != undoJournalHeaderSize {
+		t.Fatalf("zero-copy undo journal = (%v, %v), want %dB", jInfo, sErr, undoJournalHeaderSize)
+	}
+	if _, oErr := os.Stat(bs.undoOrigPath(zcNode.NodeID)); oErr != nil {
+		t.Fatalf("expected zero-copy .orig backup preserved: %v", oErr)
+	}
+	if err := bs.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile zero-copy crash: %v", err)
+	}
+	var restoredStat syscall.Stat_t
+	if err := syscall.Lstat(zcPath, &restoredStat); err != nil {
+		t.Fatalf("lstat restored: %v", err)
+	}
+	_, mtAfterZC, _, _ := bs.StatLocalBlob(zcNode.NodeID)
+	gotZC, _ := os.ReadFile(zcPath)
+	if restoredStat.Ino != origStat.Ino || mtAfterZC != 0 || !bytes.Equal(gotZC, payload) {
+		t.Fatalf("zero-copy rollback mismatch: ino=%d/%d mtime=%d len=%d", restoredStat.Ino, origStat.Ino, mtAfterZC, len(gotZC))
+	}
+	if _, err := bs.TruncateLocal(ctx, zcNode.NodeID, 0, 6000); err != nil || copyBytes.get() {
+		t.Fatalf("clean TruncateLocal(0) = %v copy=%v", err, copyBytes.get())
+	}
+	bs.onUndoByteCopy = nil
+
+	// 2. Failed rollback preserves journal before next write (O_EXCL safety).
+	rbNode, err := st.CreateLocalNode(ctx, RootNodeID, "rollback.bin", false, 1000, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode rollback: %v", err)
+	}
+	if _, _, err := bs.WriteLocalAt(ctx, rbNode.NodeID, []byte("0123456789"), 0, 1000); err != nil {
+		t.Fatalf("WriteLocalAt seed: %v", err)
+	}
+	rbPath, _ := bs.blobPath(rbNode.NodeID)
+	t.Cleanup(func() { _ = os.Chmod(rbPath, 0o600) })
+	bs.faultBeforeLocalBlobCommit = func(int64) error {
+		_ = os.Chmod(rbPath, 0o000) // Force immediate undo replay failure
+		return errors.New("db commit failed")
+	}
+	if _, _, err := bs.WriteLocalAt(ctx, rbNode.NodeID, []byte("XX"), 0, 2000); err == nil {
+		t.Fatal("expected WriteLocalAt commit + rollback failure")
+	}
+	bs.faultBeforeLocalBlobCommit = nil
+	if _, err := os.Stat(bs.undoJournalPath(rbNode.NodeID)); err != nil {
+		t.Fatalf("expected failed rollback to preserve undo journal: %v", err)
+	}
+	if _, _, err := bs.WriteLocalAt(ctx, rbNode.NodeID, []byte("YY"), 0, 3000); err == nil {
+		t.Fatal("expected next write to fail while unresolved journal replay fails")
+	}
+	if err := os.Chmod(rbPath, 0o600); err != nil {
+		t.Fatalf("restore blob perms: %v", err)
+	}
+	if _, _, err := bs.WriteLocalAt(ctx, rbNode.NodeID, []byte("ABC"), 0, 4000); err != nil {
+		t.Fatalf("WriteLocalAt after unblocking unresolved journal: %v", err)
+	}
+	if gotRB, _ := os.ReadFile(rbPath); string(gotRB) != "ABC3456789" {
+		t.Fatalf("blob after unresolved journal repair + write = %q, want ABC3456789", gotRB)
+	}
+
+	// 3. WAL checkpoint busy keeps undoModeMTimeOnly journal, Reconcile replays crash or cleans after checkpoint, and trigger rolls back SQLite mtime failure.
+	rTx, err := st.Reader().Begin()
+	if err != nil {
+		t.Fatalf("begin reader tx: %v", err)
+	}
+	var dummy int
+	_ = rTx.QueryRow(`SELECT COUNT(*) FROM nodes`).Scan(&dummy)
+	if _, err := bs.UpdateNodeMTimeSynced(ctx, rbNode.NodeID, 8888_000_000_000, false); err != nil {
+		_ = rTx.Rollback()
+		t.Fatalf("UpdateNodeMTimeSynced under busy WAL reader: %v", err)
+	}
+	if _, err := os.Stat(bs.undoJournalPath(rbNode.NodeID)); err != nil {
+		_ = rTx.Rollback()
+		t.Fatalf("expected journal kept while WAL checkpoint blocked: %v", err)
+	}
+	_ = rTx.Rollback()
+	if err := bs.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile after WAL reader release: %v", err)
+	}
+	if _, err := os.Stat(bs.undoJournalPath(rbNode.NodeID)); !os.IsNotExist(err) {
+		t.Fatalf("expected journal cleaned after WAL checkpoint, err=%v", err)
+	}
+
+	// Crash before mtime DB commit rolls back disk mtime on Reconcile.
+	bs.faultCrashBeforeLocalCommit = func(int64) error { return errors.New("crash before mtime DB commit") }
+	if _, err := bs.UpdateNodeMTimeSynced(ctx, rbNode.NodeID, 9999_000_000_000, false); err == nil {
+		t.Fatal("expected mtime crash error")
+	}
+	bs.faultCrashBeforeLocalCommit = nil
+	if err := bs.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile after mtime crash: %v", err)
+	}
+	if _, mt, _, _ := bs.StatLocalBlob(rbNode.NodeID); mt != 8888_000_000_000 {
+		t.Fatalf("disk mtime after crash recovery = %d, want 8888000000000", mt)
+	}
+
+	// Fault-injected post-blob-sync SQLite failure on UpdateNodeMTimeSynced restores both disk and DB mtime.
+	if _, err := st.Writer().ExecContext(ctx, `CREATE TRIGGER fail_mtime_upd BEFORE UPDATE ON nodes BEGIN SELECT RAISE(ABORT, 'sqlite mtime fail'); END`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+	if _, err := bs.UpdateNodeMTimeSynced(ctx, rbNode.NodeID, 9500_000_000_000, false); err == nil {
+		t.Fatal("expected SQLite trigger failure on UpdateNodeMTimeSynced")
+	}
+	if _, err := st.Writer().ExecContext(ctx, `DROP TRIGGER fail_mtime_upd`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+	gotNodeMT, _ := st.GetNode(ctx, rbNode.NodeID)
+	_, diskMTAfterTrig, _, _ := bs.StatLocalBlob(rbNode.NodeID)
+	if gotNodeMT.MTime != 8888_000_000_000 || diskMTAfterTrig != 8888_000_000_000 {
+		t.Fatalf("post-trigger mtime = (db=%d disk=%d), want 8888000000000", gotNodeMT.MTime, diskMTAfterTrig)
+	}
+
+	// 4. Reconcile preserves journal on non-format open I/O error and removes confirmed truncated journal.
+	ioJPath := bs.undoJournalPath(rbNode.NodeID)
+	if err := bs.writeUndoJournalLocked(ioJPath, nil, undoJournalHeader{
+		Version: undoJournalVersion, Mode: undoModeMTimeOnly, HadBlob: true,
+		NodeID: rbNode.NodeID, OrigGen: gotNodeMT.Generation, OrigMTime: 8888_000_000_000, TargetMTime: 8888_000_000_000,
+	}); err != nil {
+		t.Fatalf("seed io journal: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(ioJPath, 0o600) })
+	if err := os.Chmod(ioJPath, 0o000); err != nil {
+		t.Fatalf("chmod 0000 ioJPath: %v", err)
+	}
+	if err := bs.Reconcile(ctx); err == nil {
+		t.Fatal("expected Reconcile error on unreadable journal")
+	}
+	if _, err := os.Lstat(ioJPath); err != nil {
+		t.Fatalf("expected unreadable journal preserved on I/O error: %v", err)
+	}
+	_ = os.Chmod(ioJPath, 0o600)
+	if err := os.WriteFile(filepath.Join(bs.journalsDir(), "99999.undo"), []byte("short"), 0o600); err != nil {
+		t.Fatalf("write truncated journal: %v", err)
+	}
+	if err := bs.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile cleanup after restoring journal perms: %v", err)
+	}
+	if entries, _ := os.ReadDir(bs.journalsDir()); len(entries) != 0 {
+		t.Fatalf("expected .journals clean, got %d entries", len(entries))
+	}
+
+	// 5. Superseded snapshots: backed-off removed immediately, active open preserved until Close().
+	op1, err := st.EnqueueOrCoalesceContentUpload(ctx, rbNode.NodeID, 0)
+	if err != nil {
+		t.Fatalf("enqueue op1: %v", err)
+	}
+	curRB, _ := st.GetNode(ctx, rbNode.NodeID)
+	snap1, _, err := bs.OpenLocalBlobForUpload(ctx, rbNode.NodeID, op1, curRB.Generation)
+	if err != nil {
+		t.Fatalf("open snap1: %v", err)
+	}
+	_ = snap1.Close()
+	snap1Path := bs.uploadSnapshotPath(op1, curRB.Generation)
+	if _, err := os.Stat(snap1Path); err != nil {
+		t.Fatalf("expected closed snap1 present before supersession: %v", err)
+	}
+	_, curRB2, err := bs.WriteLocalAt(ctx, rbNode.NodeID, []byte("NEXT-GEN-1"), 0, 5000)
+	if err != nil {
+		t.Fatalf("WriteLocalAt next gen: %v", err)
+	}
+	op2, err := st.EnqueueOrCoalesceContentUpload(ctx, rbNode.NodeID, 0)
+	if err != nil {
+		t.Fatalf("enqueue op2: %v", err)
+	}
+	if _, err := os.Stat(snap1Path); !os.IsNotExist(err) {
+		t.Fatalf("expected closed superseded snap1 immediately removed, err=%v", err)
+	}
+
+	snap2, _, err := bs.OpenLocalBlobForUpload(ctx, rbNode.NodeID, op2, curRB2.Generation)
+	if err != nil {
+		t.Fatalf("open active snap2: %v", err)
+	}
+	snap2Path := bs.uploadSnapshotPath(op2, curRB2.Generation)
+	if _, _, err := bs.WriteLocalAt(ctx, rbNode.NodeID, []byte("ACTIVE-G3!"), 0, 6000); err != nil {
+		_ = snap2.Close()
+		t.Fatalf("WriteLocalAt g3 while snap2 open: %v", err)
+	}
+	if _, err := st.EnqueueOrCoalesceContentUpload(ctx, rbNode.NodeID, 0); err != nil {
+		_ = snap2.Close()
+		t.Fatalf("enqueue op3 while snap2 open: %v", err)
+	}
+	if _, err := os.Stat(snap2Path); err != nil {
+		_ = snap2.Close()
+		t.Fatalf("expected open superseded snap2 retained until Close: %v", err)
+	}
+	snap2Bytes, _ := io.ReadAll(snap2)
+	if string(snap2Bytes) != "NEXT-GEN-1" {
+		_ = snap2.Close()
+		t.Fatalf("active snap2 read = %q, want NEXT-GEN-1", snap2Bytes)
+	}
+	_ = snap2.Close()
+	if _, err := os.Stat(snap2Path); !os.IsNotExist(err) {
+		t.Fatalf("expected superseded snap2 unlinked immediately upon Close, err=%v", err)
+	}
+}
+
+type atomicBoolFlag struct {
+	v int
+}
+
+func (f *atomicBoolFlag) set(b bool) {
+	if b {
+		f.v = 1
+	} else {
+		f.v = 0
+	}
+}
+
+func (f *atomicBoolFlag) get() bool {
+	return f.v != 0
+}

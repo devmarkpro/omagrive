@@ -22,6 +22,7 @@ import (
 type mockDriveWriter struct {
 	mu          sync.Mutex
 	calls       []string
+	files       map[string]drive.FileMeta
 	genIDFn     func(ctx context.Context) (string, error)
 	createDirFn func(ctx context.Context, parentDriveID, name string, mtime int64, pregeneratedID string) (drive.FileMeta, error)
 	createFn    func(ctx context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error)
@@ -36,6 +37,18 @@ func (m *mockDriveWriter) record(s string) {
 	m.mu.Unlock()
 }
 
+func (m *mockDriveWriter) rememberMeta(meta drive.FileMeta) drive.FileMeta {
+	if meta.ID != "" {
+		m.mu.Lock()
+		if m.files == nil {
+			m.files = make(map[string]drive.FileMeta)
+		}
+		m.files[meta.ID] = meta
+		m.mu.Unlock()
+	}
+	return meta
+}
+
 func (m *mockDriveWriter) GenerateFileID(ctx context.Context) (string, error) {
 	if m.genIDFn != nil {
 		m.record("genid")
@@ -47,47 +60,59 @@ func (m *mockDriveWriter) GenerateFileID(ctx context.Context) (string, error) {
 func (m *mockDriveWriter) CreateFolder(ctx context.Context, parentDriveID, name string, modifiedTimeNano int64, pregeneratedID string) (drive.FileMeta, error) {
 	m.record("mkdir:" + parentDriveID + ":" + name)
 	if m.createDirFn != nil {
-		return m.createDirFn(ctx, parentDriveID, name, modifiedTimeNano, pregeneratedID)
+		meta, err := m.createDirFn(ctx, parentDriveID, name, modifiedTimeNano, pregeneratedID)
+		if err == nil {
+			m.rememberMeta(meta)
+		}
+		return meta, err
 	}
 	id := pregeneratedID
 	if id == "" {
 		id = "drv-dir-" + name
 	}
-	return drive.FileMeta{
+	return m.rememberMeta(drive.FileMeta{
 		ID:                   id,
 		Name:                 name,
 		MimeType:             drive.MimeTypeFolder,
 		ModifiedTimeUnixNano: modifiedTimeNano,
-	}, nil
+	}), nil
 }
 
 func (m *mockDriveWriter) CreateFileResumable(ctx context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error) {
 	m.record("create:" + req.ParentDriveID + ":" + req.Name)
 	if m.createFn != nil {
-		return m.createFn(ctx, req)
+		meta, err := m.createFn(ctx, req)
+		if err == nil {
+			m.rememberMeta(meta)
+		}
+		return meta, err
 	}
-	return drive.FileMeta{
+	return m.rememberMeta(drive.FileMeta{
 		ID:                   "drv-file-" + req.Name,
 		Name:                 req.Name,
 		Size:                 req.Size,
 		HeadRevisionID:       "rev-1",
 		MD5Checksum:          "md5-1",
 		ModifiedTimeUnixNano: req.ModifiedTime,
-	}, nil
+	}), nil
 }
 
 func (m *mockDriveWriter) UpdateFileResumable(ctx context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error) {
 	m.record("update:" + req.DriveID + ":" + req.ExistingURI)
 	if m.updateFn != nil {
-		return m.updateFn(ctx, req)
+		meta, err := m.updateFn(ctx, req)
+		if err == nil {
+			m.rememberMeta(meta)
+		}
+		return meta, err
 	}
-	return drive.FileMeta{
+	return m.rememberMeta(drive.FileMeta{
 		ID:                   req.DriveID,
 		Size:                 req.Size,
 		HeadRevisionID:       "rev-updated",
 		MD5Checksum:          "md5-updated",
 		ModifiedTimeUnixNano: req.ModifiedTime,
-	}, nil
+	}), nil
 }
 
 func (m *mockDriveWriter) PatchFileMetadata(ctx context.Context, driveID string, patch drive.MetadataPatch) (drive.FileMeta, error) {
@@ -103,7 +128,13 @@ func (m *mockDriveWriter) GetFileMeta(ctx context.Context, driveID string) (driv
 	if m.getMetaFn != nil {
 		return m.getMetaFn(ctx, driveID)
 	}
-	return drive.FileMeta{}, nil
+	m.mu.Lock()
+	meta, ok := m.files[driveID]
+	m.mu.Unlock()
+	if ok {
+		return meta, nil
+	}
+	return drive.FileMeta{ID: driveID}, nil
 }
 
 func (m *mockDriveWriter) HasNonTrashedChildren(context.Context, string) (bool, error) {
@@ -797,4 +828,247 @@ func TestUploaderStoreErrorHandlingAndStopStartRace(t *testing.T) {
 	}
 	close(release2)
 	uRace.Stop()
+}
+
+func TestUploaderCrawlBlockedAnd409GetErr(t *testing.T) {
+	ctx := context.Background()
+	dw := &mockDriveWriter{}
+	st, blobs, u, _ := setupUploaderHarness(t, dw)
+
+	// (a) CR Thread 1: SetCrawlBlocked(true) gates Uploader independently of SetPaused until cleared.
+	var createCalled atomic.Int32
+	dw.createFn = func(_ context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error) {
+		createCalled.Add(1)
+		return drive.FileMeta{ID: "drv-" + req.Name, Name: req.Name, Size: req.Size, HeadRevisionID: "r1", MD5Checksum: "m1"}, nil
+	}
+	u.SetCrawlBlocked(true)
+	if !u.Status(ctx).CrawlBlocked || u.Status(ctx).Paused {
+		t.Fatalf("unexpected status while crawl blocked: %+v", u.Status(ctx))
+	}
+	f, err := st.CreateLocalNode(ctx, store.RootNodeID, "gated.txt", false, 100, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode gated: %v", err)
+	}
+	if err := blobs.CreateEmptyDirtyBlob(ctx, f.NodeID); err != nil {
+		t.Fatalf("CreateEmptyDirtyBlob gated: %v", err)
+	}
+	if err := u.ScheduleNode(ctx, f.NodeID, 0); err != nil {
+		t.Fatalf("ScheduleNode gated: %v", err)
+	}
+	if err := u.Start(ctx); err != nil {
+		t.Fatalf("Start gated: %v", err)
+	}
+	defer u.Stop()
+	time.Sleep(30 * time.Millisecond)
+	if createCalled.Load() != 0 {
+		t.Fatalf("expected 0 Drive calls while CrawlBlocked=true, got %d", createCalled.Load())
+	}
+
+	u.SetCrawlBlocked(false)
+	waitUntil(t, 2*time.Second, func() bool {
+		n, err := st.CountPendingUploads(ctx)
+		return err == nil && n == 0 && createCalled.Load() == 1 && !u.Status(ctx).CrawlBlocked
+	}, "gated upload drains once SetCrawlBlocked(false) called")
+
+	// (b) CR Thread 11: GetFileMeta error on 409 folder conflict propagates directly (not masked as ErrConflict).
+	dwErr := &mockDriveWriter{}
+	stErr, _, uErr, _ := setupUploaderHarness(t, dwErr)
+	dwErr.genIDFn = func(context.Context) (string, error) { return "pregen-409-err", nil }
+	dwErr.createDirFn = func(context.Context, string, string, int64, string) (drive.FileMeta, error) {
+		return drive.FileMeta{}, drive.ErrConflict
+	}
+	dwErr.getMetaFn = func(context.Context, string) (drive.FileMeta, error) {
+		return drive.FileMeta{}, errors.New("503 get folder transient")
+	}
+	dirErrNode, err := stErr.CreateLocalNode(ctx, store.RootNodeID, "Folder503", true, 100, true)
+	if err != nil {
+		t.Fatalf("CreateLocalNode Folder503: %v", err)
+	}
+	_ = dirErrNode
+	uErr.step(ctx)
+	pendingErrOps, _ := stErr.ListPendingUploadOps(ctx)
+	if len(pendingErrOps) != 1 || !strings.Contains(pendingErrOps[0].LastError, "503 get folder transient") {
+		t.Fatalf("expected transient GetFileMeta error recorded, got %+v", pendingErrOps)
+	}
+}
+
+func TestUploaderRemoteConflictForkAndRefresh(t *testing.T) {
+	ctx := context.Background()
+	fixedNow := time.Date(2099, 5, 2, 14, 5, 0, 0, time.UTC)
+
+	// Validate dotfile stem/extension naming directly.
+	if got := buildConflictFileName(".env", fixedNow); got != ".env (conflict 2099-05-02 1405)" {
+		t.Fatalf("dotfile conflict name = %q", got)
+	}
+	if got := buildConflictFileName("report.txt", fixedNow); got != "report (conflict 2099-05-02 1405).txt" {
+		t.Fatalf("report conflict name = %q", got)
+	}
+
+	dw := &mockDriveWriter{}
+	st, blobs, u, ev := setupUploaderHarness(t, dw, func(o *UploaderOptions) {
+		o.Now = func() time.Time { return fixedNow }
+	})
+	rootID := store.RootNodeID
+
+	// 1. Matching HeadRevisionID & MD5 proceeds with normal UpdateFileResumable (no conflict fork).
+	matchNode, err := st.UpsertNode(ctx, store.Node{
+		ParentID: &rootID, DriveID: strPtr("drv-match"), DriveName: "match.txt",
+		BaseRevisionID: "rev-m1", BaseMD5: "md5-m1", RemoteRevisionID: "rev-m1", RemoteMD5: "md5-m1",
+		CanEdit: true, CanDownload: true, CanTrash: true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode matchNode: %v", err)
+	}
+	if _, _, err := blobs.WriteLocalAt(ctx, matchNode.NodeID, []byte("ok-match"), 0, 1000); err != nil {
+		t.Fatalf("WriteLocalAt match: %v", err)
+	}
+	if _, err := st.EnqueueOrCoalesceContentUpload(ctx, matchNode.NodeID, 0); err != nil {
+		t.Fatalf("enqueue match: %v", err)
+	}
+	dw.getMetaFn = func(_ context.Context, id string) (drive.FileMeta, error) {
+		if id == "drv-match" {
+			return drive.FileMeta{ID: id, Name: "match.txt", HeadRevisionID: "rev-m1", MD5Checksum: "md5-m1"}, nil
+		}
+		return drive.FileMeta{ID: id}, nil
+	}
+	var forks, updates atomic.Int32
+	dw.createFn = func(_ context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error) {
+		forks.Add(1)
+		body, _ := io.ReadAll(req.Content)
+		return drive.FileMeta{
+			ID: "drv-fork-" + req.Name, Name: req.Name, Size: int64(len(body)),
+			HeadRevisionID: "rev-fork-1", MD5Checksum: "md5-fork-1", ModifiedTimeUnixNano: req.ModifiedTime,
+		}, nil
+	}
+	dw.updateFn = func(_ context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error) {
+		updates.Add(1)
+		return drive.FileMeta{ID: req.DriveID, Size: req.Size, HeadRevisionID: "rev-m2", MD5Checksum: "md5-m2"}, nil
+	}
+	u.step(ctx)
+	if updates.Load() != 1 || forks.Load() != 0 {
+		t.Fatalf("matching head expected normal update, got updates=%d forks=%d", updates.Load(), forks.Load())
+	}
+
+	// 2. HeadRevisionID mismatch creates conflict fork, refreshes original from remote, and clears old dirty blob.
+	revNode, err := st.UpsertNode(ctx, store.Node{
+		ParentID: &rootID, DriveID: strPtr("drv-rev-conf"), DriveName: "doc.txt", MimeType: "text/plain",
+		BaseRevisionID: "rev-base", BaseMD5: "md5-base", RemoteRevisionID: "rev-base", RemoteMD5: "md5-base",
+		Size: 4, MTime: 500, CanEdit: true, CanDownload: true, CanTrash: true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode revNode: %v", err)
+	}
+	if err := blobs.WriteChunk(ctx, revNode.NodeID, 0, []byte("base")); err != nil {
+		t.Fatalf("WriteChunk revNode: %v", err)
+	}
+	if _, _, err := blobs.WriteLocalAt(ctx, revNode.NodeID, []byte("LOCAL-DIRTY"), 0, 1500); err != nil {
+		t.Fatalf("WriteLocalAt revNode: %v", err)
+	}
+	if _, err := st.EnqueueOrCoalesceContentUpload(ctx, revNode.NodeID, 0); err != nil {
+		t.Fatalf("enqueue revNode: %v", err)
+	}
+	dw.getMetaFn = func(_ context.Context, id string) (drive.FileMeta, error) {
+		switch id {
+		case "drv-rev-conf":
+			return drive.FileMeta{
+				ID: id, Name: "doc.txt", MimeType: "text/plain", Size: 99,
+				ModifiedTimeUnixNano: 2500, HeadRevisionID: "rev-remote-new", MD5Checksum: "md5-remote-new",
+			}, nil
+		case "drv-md5-conf":
+			return drive.FileMeta{
+				ID: id, Name: ".env", Size: 55, ModifiedTimeUnixNano: 3500, MD5Checksum: "md5-different",
+			}, nil
+		default:
+			return drive.FileMeta{ID: id}, nil
+		}
+	}
+	evBefore := ev.count.Load()
+	u.step(ctx)
+	refreshed, _ := st.GetNode(ctx, revNode.NodeID)
+	if refreshed.Dirty || refreshed.RemoteChanged || refreshed.BaseRevisionID != "rev-remote-new" || refreshed.Size != 99 {
+		t.Fatalf("expected original node refreshed clean from remote, got %+v", refreshed)
+	}
+	if _, _, exists, _ := blobs.StatLocalBlob(revNode.NodeID); exists {
+		t.Fatal("expected old dirty local blob cleared after conflict resolution")
+	}
+	forkNode, err := st.GetByDriveID(ctx, "drv-fork-doc (conflict 2099-05-02 1405).txt")
+	if err != nil || forkNode.Dirty || forkNode.Size != int64(len("LOCAL-DIRTY")) {
+		t.Fatalf("expected clean conflict fork node in SQLite, got (%+v, %v)", forkNode, err)
+	}
+	if ev.count.Load() <= evBefore {
+		t.Fatal("expected evictor Trigger after conflict fork commit")
+	}
+
+	// 3. MD5 mismatch (even without HeadRevisionID) also triggers conflict fork cleanly.
+	md5Node, err := st.UpsertNode(ctx, store.Node{
+		ParentID: &rootID, DriveID: strPtr("drv-md5-conf"), DriveName: ".env",
+		BaseMD5: "md5-orig", RemoteMD5: "md5-orig", CanEdit: true, CanDownload: true, CanTrash: true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode md5Node: %v", err)
+	}
+	if _, _, err := blobs.WriteLocalAt(ctx, md5Node.NodeID, []byte("SECRET=local"), 0, 1800); err != nil {
+		t.Fatalf("WriteLocalAt md5Node: %v", err)
+	}
+	if _, err := st.EnqueueOrCoalesceContentUpload(ctx, md5Node.NodeID, 0); err != nil {
+		t.Fatalf("enqueue md5Node: %v", err)
+	}
+	u.step(ctx)
+	if _, err := st.GetByDriveID(ctx, "drv-fork-.env (conflict 2099-05-02 1405)"); err != nil {
+		t.Fatalf("expected dotfile MD5 conflict fork node, err=%v", err)
+	}
+
+	// 4. Concurrent local write during conflict fork upload queues detached trash (INV-DATA-01) and retries cleanly.
+	raceNode, err := st.UpsertNode(ctx, store.Node{
+		ParentID: &rootID, DriveID: strPtr("drv-race-conf"), DriveName: "race.txt",
+		BaseRevisionID: "r-old", RemoteRevisionID: "r-old", CanEdit: true, CanDownload: true, CanTrash: true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode raceNode: %v", err)
+	}
+	if _, _, err := blobs.WriteLocalAt(ctx, raceNode.NodeID, []byte("GEN1"), 0, 1000); err != nil {
+		t.Fatalf("WriteLocalAt raceNode: %v", err)
+	}
+	if _, err := st.EnqueueOrCoalesceContentUpload(ctx, raceNode.NodeID, 0); err != nil {
+		t.Fatalf("enqueue raceNode: %v", err)
+	}
+	dw.getMetaFn = func(_ context.Context, id string) (drive.FileMeta, error) {
+		return drive.FileMeta{ID: id, Name: "race.txt", HeadRevisionID: "r-remote-v2", MD5Checksum: "md5-v2", Size: 10}, nil
+	}
+	var raceAttempt atomic.Int32
+	dw.createFn = func(opCtx context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error) {
+		cur := raceAttempt.Add(1)
+		if cur == 1 {
+			if _, _, wErr := blobs.WriteLocalAt(opCtx, raceNode.NodeID, []byte("GEN2-LATEST"), 0, 2000); wErr != nil {
+				t.Fatalf("concurrent write mid-conflict-upload: %v", wErr)
+			}
+		}
+		body, _ := io.ReadAll(req.Content)
+		return drive.FileMeta{
+			ID: fmt.Sprintf("drv-race-fork-%d", cur), Name: req.Name, Size: int64(len(body)),
+			HeadRevisionID: "rf", MD5Checksum: "mf",
+		}, nil
+	}
+	u.step(ctx) // Attempt 1 superseded -> queues UploadOpTrash for drv-race-fork-1 & resets update op to gen 3.
+	opsAfterRace, _ := st.ListPendingUploadOps(ctx)
+	var sawDetachedTrash, sawResetUpdate bool
+	for _, op := range opsAfterRace {
+		if op.OpType == store.UploadOpTrash && op.TargetDriveID != nil && *op.TargetDriveID == "drv-race-fork-1" {
+			sawDetachedTrash = true
+		}
+		if op.OpType == store.UploadOpUpdate && op.NodeID != nil && *op.NodeID == raceNode.NodeID {
+			sawResetUpdate = true
+		}
+	}
+	if !sawDetachedTrash || !sawResetUpdate {
+		t.Fatalf("expected detached trash + reset update op after mid-conflict edit, got %+v", opsAfterRace)
+	}
+	u.step(ctx) // Drains retry (drv-race-fork-2 + detached trash for drv-race-fork-1).
+	finalRaceFork, err := st.GetByDriveID(ctx, "drv-race-fork-2")
+	if err != nil || finalRaceFork.Size != int64(len("GEN2-LATEST")) {
+		t.Fatalf("expected retried conflict fork with GEN2-LATEST, got (%+v, %v)", finalRaceFork, err)
+	}
+	if cnt, err := st.CountPendingUploads(ctx); err != nil || cnt != 0 {
+		t.Fatalf("expected all conflict/trash ops drained, pending=%d err=%v", cnt, err)
+	}
 }

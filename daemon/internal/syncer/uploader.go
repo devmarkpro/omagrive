@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -62,6 +63,7 @@ type UploadStatus struct {
 	Running       bool
 	Paused        bool
 	AuthBlocked   bool
+	CrawlBlocked  bool
 	PendingCount  int
 	LastError     string
 	LastSuccessAt time.Time
@@ -104,6 +106,7 @@ type Uploader struct {
 	running               bool
 	paused                bool
 	authBlocked           bool
+	crawlBlocked          bool
 	lastError             string
 	lastSuccessAt         time.Time
 	cancel                context.CancelFunc
@@ -233,6 +236,17 @@ func (u *Uploader) SetPaused(paused bool) {
 	}
 }
 
+// SetCrawlBlocked gates or ungates upload processing independently of user
+// pause state while initial Drive crawl commits (CR thread 1).
+func (u *Uploader) SetCrawlBlocked(blocked bool) {
+	u.mu.Lock()
+	u.crawlBlocked = blocked
+	u.mu.Unlock()
+	if !blocked {
+		u.Notify()
+	}
+}
+
 // Status returns a snapshot of worker state and pending upload queue count.
 func (u *Uploader) Status(ctx context.Context) UploadStatus {
 	u.mu.Lock()
@@ -240,6 +254,7 @@ func (u *Uploader) Status(ctx context.Context) UploadStatus {
 		Running:       u.running,
 		Paused:        u.paused,
 		AuthBlocked:   u.authBlocked,
+		CrawlBlocked:  u.crawlBlocked,
 		LastError:     u.lastError,
 		LastSuccessAt: u.lastSuccessAt,
 	}
@@ -313,7 +328,7 @@ func (u *Uploader) runLoop(ctx context.Context, done chan struct{}) {
 
 func (u *Uploader) isBlocked() bool {
 	u.mu.Lock()
-	blocked := u.paused || u.authBlocked
+	blocked := u.paused || u.authBlocked || u.crawlBlocked
 	u.mu.Unlock()
 	return blocked
 }
@@ -595,16 +610,17 @@ func (u *Uploader) processCreateOp(ctx context.Context, op store.UploadOp) error
 		if createErr != nil {
 			if pregenID != "" && isConflictDriveError(createErr) {
 				existing, getErr := u.drive.GetFileMeta(ctx, pregenID)
-				if getErr == nil {
-					if existing.MimeType != drive.MimeTypeFolder || existing.Trashed {
-						return fmt.Errorf("%w: pregenerated folder id %s invalid (mime=%q trashed=%v)", createErr, pregenID, existing.MimeType, existing.Trashed)
-					}
-					if existing.ID == "" {
-						existing.ID = pregenID
-					}
-					meta = existing
-					createErr = nil
+				if getErr != nil {
+					return getErr
 				}
+				if existing.MimeType != drive.MimeTypeFolder || existing.Trashed {
+					return fmt.Errorf("%w: pregenerated folder id %s invalid (mime=%q trashed=%v)", createErr, pregenID, existing.MimeType, existing.Trashed)
+				}
+				if existing.ID == "" {
+					existing.ID = pregenID
+				}
+				meta = existing
+				createErr = nil
 			}
 			if createErr != nil {
 				return createErr
@@ -643,6 +659,101 @@ func (u *Uploader) processUpdateOp(ctx context.Context, op store.UploadOp) error
 	return u.uploadContentOp(ctx, op, node, "", "", false)
 }
 
+func isRemoteConflict(node store.Node, remoteMeta drive.FileMeta) bool {
+	if remoteMeta.Trashed {
+		return true
+	}
+	if node.BaseRevisionID != "" && remoteMeta.HeadRevisionID != "" && remoteMeta.HeadRevisionID != node.BaseRevisionID {
+		return true
+	}
+	if node.BaseMD5 != "" && remoteMeta.MD5Checksum != "" && !strings.EqualFold(remoteMeta.MD5Checksum, node.BaseMD5) {
+		return true
+	}
+	return false
+}
+
+func buildConflictFileName(name string, now time.Time) string {
+	stem := name
+	ext := ""
+	if idx := strings.LastIndexByte(name, '.'); idx > 0 {
+		stem = name[:idx]
+		ext = name[idx:]
+	}
+	return fmt.Sprintf("%s (conflict %s)%s", stem, now.Format("2006-01-02 1504"), ext)
+}
+
+func toStoreRemoteMeta(m drive.FileMeta) store.RemoteFileMeta {
+	return store.RemoteFileMeta{
+		ID:                   m.ID,
+		Name:                 m.Name,
+		MimeType:             m.MimeType,
+		Size:                 m.Size,
+		ModifiedTimeUnixNano: m.ModifiedTimeUnixNano,
+		Trashed:              m.Trashed,
+		WebViewLink:          m.WebViewLink,
+		MD5Checksum:          m.MD5Checksum,
+		HeadRevisionID:       m.HeadRevisionID,
+		CanEdit:              m.CanEdit,
+		CanDownload:          m.CanDownload,
+		CanTrash:             m.CanTrash,
+	}
+}
+
+func (u *Uploader) uploadConflictForkOp(
+	ctx context.Context,
+	op store.UploadOp,
+	node store.Node,
+	remoteMeta drive.FileMeta,
+	snap *store.UploadSnapshot,
+	size, opMTime int64,
+) error {
+	parentDriveID, parentMissing, err := u.resolveParentDriveID(ctx, node.ParentID)
+	if err != nil {
+		return err
+	}
+	if parentMissing {
+		return u.completeOpPostDrive(ctx, op.OpID)
+	}
+	if parentDriveID == "" {
+		return errors.New("conflict parent folder missing remote drive_id")
+	}
+	if _, seekErr := snap.Seek(0, io.SeekStart); seekErr != nil {
+		return fmt.Errorf("seek snapshot for conflict fork on node %d: %w", node.NodeID, seekErr)
+	}
+
+	conflictName := buildConflictFileName(effectiveNodeName(node), u.now())
+	conflictMeta, err := u.drive.CreateFileResumable(ctx, drive.ResumableUploadRequest{
+		ParentDriveID: parentDriveID,
+		Name:          conflictName,
+		MimeType:      node.MimeType,
+		ModifiedTime:  opMTime,
+		Content:       snap,
+		Size:          size,
+	})
+	_ = snap.Close()
+	if err != nil {
+		return err
+	}
+
+	cCtx, cancel := commitResultContext(ctx)
+	defer cancel()
+	superseded, err := u.blobs.ApplyUploadConflictResult(
+		cCtx,
+		node.NodeID, op.OpID, op.OpGeneration,
+		toStoreRemoteMeta(remoteMeta),
+		toStoreRemoteMeta(conflictMeta),
+		conflictName,
+	)
+	if err != nil {
+		return err
+	}
+	u.cleanupSnapshots(op.OpID)
+	if !superseded && u.evictor != nil {
+		u.evictor.Trigger()
+	}
+	return nil
+}
+
 func (u *Uploader) uploadContentOp(
 	ctx context.Context,
 	op store.UploadOp,
@@ -668,6 +779,17 @@ func (u *Uploader) uploadContentOp(
 	if node.DriveID != nil {
 		driveID = *node.DriveID
 	}
+
+	if !isCreate && driveID != "" && (node.RemoteChanged || node.BaseRevisionID != "" || node.BaseMD5 != "") {
+		remoteMeta, getErr := u.drive.GetFileMeta(ctx, driveID)
+		if getErr != nil {
+			return getErr
+		}
+		if isRemoteConflict(node, remoteMeta) {
+			return u.uploadConflictForkOp(ctx, op, node, remoteMeta, f, size, opMTime)
+		}
+	}
+
 	req := drive.ResumableUploadRequest{
 		ParentDriveID: parentDriveID,
 		DriveID:       driveID,
