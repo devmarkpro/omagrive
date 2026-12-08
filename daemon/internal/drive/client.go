@@ -100,7 +100,7 @@ func (t *bodyErrorTrackingTransport) RoundTrip(req *http.Request) (*http.Respons
 	if err != nil || resp == nil || resp.Body == nil {
 		return resp, err
 	}
-	if tracker != nil {
+	if tracker != nil && !isClientHandledRedirect(req, resp) {
 		resp.Body = &trackingReadCloser{
 			rc:      resp.Body,
 			tracker: tracker,
@@ -108,6 +108,20 @@ func (t *bodyErrorTrackingTransport) RoundTrip(req *http.Request) (*http.Respons
 		}
 	}
 	return resp, nil
+}
+
+func isClientHandledRedirect(req *http.Request, resp *http.Response) bool {
+	if resp == nil || resp.Header.Get("Location") == "" {
+		return false
+	}
+	switch resp.StatusCode {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther:
+		return true
+	case http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		return req == nil || req.GetBody != nil || req.Body == nil || req.Body == http.NoBody || req.ContentLength == 0
+	default:
+		return false
+	}
 }
 
 // RemoteFile holds normalized Google Drive v3 file metadata used across sync/crawl.

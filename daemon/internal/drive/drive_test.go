@@ -1389,18 +1389,18 @@ func TestINV_FUSE_03_StickyOfflineBackoffAndConnectTimeout(t *testing.T) {
 		}
 	}
 	for _, tc := range []struct {
-		name      string
-		status    int
-		preSeed   bool
-		rejectEOF bool
-		call      func(*Client) error
+		name           string
+		status         int
+		checkSecondHit bool
+		rejectEOF      bool
+		call           func(*Client) error
 	}{
 		{"http_403_error_body_read_failure_trips_offline_instead_of_clearing", http.StatusForbidden, true, false, dlTruncCall("trunc-403", 0, 10)},
 		{"http_416_error_body_read_failure_trips_offline", http.StatusRequestedRangeNotSatisfiable, false, true, dlTruncCall("trunc-416", 10, 20)},
 		{"get_about_403_error_body_read_failure_trips_offline_instead_of_clearing", http.StatusForbidden, true, false, func(cl *Client) error { _, err := cl.GetAbout(context.Background()); return err }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			runTruncatedErrorBodyOfflineCase(t, tc.status, tc.preSeed, tc.call, func(err error) {
+			runTruncatedErrorBodyOfflineCase(t, tc.status, tc.checkSecondHit, tc.call, func(err error) {
 				if tc.rejectEOF && errors.Is(err, io.EOF) {
 					t.Fatalf("interrupted %d body read misclassified as io.EOF: %v", tc.status, err)
 				}
@@ -1643,50 +1643,86 @@ func TestINV_FUSE_03_StickyOfflineBackoffAndConnectTimeout(t *testing.T) {
 	})
 }
 
-func TestDoAPI_RedirectWithTruncated302BodySucceedsOn200(t *testing.T) {
-	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/drive/v3/about":
-			w.Header().Set("Location", srv.URL+"/redirected-about")
-			writeHijackedTruncatedResponse(w, http.StatusFound, "text/html", 128, []byte("{"))
-		case "/redirected-about":
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"user": map[string]any{
-					"permissionId": "perm-redir-ok",
-					"emailAddress": "redir@example.com",
-				},
+func TestDoAPI_RedirectTruncatedBodyHandling(t *testing.T) {
+	cases := []struct {
+		name           string
+		locationTarget string
+		targetStatus   int
+		targetTrunc    bool
+		wantErr        bool
+		wantOffline    bool
+	}{
+		{"followed_to_200", "/redirected-about", http.StatusOK, false, false, false},
+		{"rejected_redirect_leaves_online", "https://evil.example.com/exfil", 0, false, true, false},
+		{"followed_to_truncated_403", "/redirected-403", http.StatusForbidden, true, true, true},
+		{"302_without_location_truncated", "", 0, false, true, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var srv *httptest.Server
+			srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/drive/v3/about":
+					if tc.locationTarget != "" {
+						loc := tc.locationTarget
+						if strings.HasPrefix(loc, "/") {
+							loc = srv.URL + loc
+						}
+						w.Header().Set("Location", loc)
+					}
+					writeHijackedTruncatedResponse(w, http.StatusFound, "text/html", 128, []byte("{"))
+				case "/redirected-about", "/redirected-403":
+					if tc.targetTrunc {
+						writeHijackedTruncatedResponse(w, tc.targetStatus, "application/json", 128, []byte("{"))
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"user": map[string]any{
+							"permissionId": "perm-redir-ok",
+							"emailAddress": "redir@example.com",
+						},
+					})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			offline := NewOfflineTracker(OfflineOptions{Base: 5 * time.Second, Max: 30 * time.Second})
+			ts := oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "ya29.redir-ok", TokenType: "Bearer"})
+			cl := newTestDriveClient(t, ClientOptions{
+				HTTPClient: NewHTTPClient(ts, srv.Client().Transport),
+				Endpoint:   srv.URL,
+				Offline:    offline,
 			})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
 
-	offline := NewOfflineTracker(OfflineOptions{Base: 5 * time.Second, Max: 30 * time.Second})
-	ts := oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "ya29.redir-ok", TokenType: "Bearer"})
-	cl := newTestDriveClient(t, ClientOptions{
-		HTTPClient: NewHTTPClient(ts, srv.Client().Transport),
-		Endpoint:   srv.URL,
-		Offline:    offline,
-	})
-
-	acct, err := cl.GetAbout(context.Background())
-	if err != nil {
-		t.Fatalf("GetAbout across 302 with truncated redirect body failed: %v", err)
-	}
-	if errors.Is(err, ErrOffline) {
-		t.Fatalf("unexpected ErrOffline: %v", err)
-	}
-	if acct.AccountID != "perm-redir-ok" || acct.Email != "redir@example.com" {
-		t.Fatalf("GetAbout = %+v, want {perm-redir-ok redir@example.com}", acct)
-	}
-	if allow, retryIn := offline.Allow(); !allow || retryIn != 0 {
-		t.Fatalf("OfflineTracker.Allow() = (%v, %v), want (true, 0)", allow, retryIn)
-	}
-	if d := offline.RecordNetworkFailure(); d != 5*time.Second {
-		t.Fatalf("unexpected prior failure state in OfflineTracker: first failure backoff = %v, want 5s", d)
+			acct, err := cl.GetAbout(context.Background())
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("GetAbout err = %v, wantErr = %v", err, tc.wantErr)
+			}
+			if errors.Is(err, ErrOffline) != tc.wantOffline {
+				t.Fatalf("errors.Is(err, ErrOffline) = %v (err=%v), want %v", errors.Is(err, ErrOffline), err, tc.wantOffline)
+			}
+			if !tc.wantErr && (acct.AccountID != "perm-redir-ok" || acct.Email != "redir@example.com") {
+				t.Fatalf("GetAbout = %+v, want {perm-redir-ok redir@example.com}", acct)
+			}
+			allow, retryIn := offline.Allow()
+			nextBackoff := offline.RecordNetworkFailure()
+			if tc.wantOffline {
+				if allow || retryIn <= 0 || nextBackoff <= 5*time.Second {
+					t.Fatalf("expected OfflineTracker tripped after %s: allow=%v retryIn=%v nextBackoff=%v", tc.name, allow, retryIn, nextBackoff)
+				}
+				return
+			}
+			if !allow || retryIn != 0 {
+				t.Fatalf("OfflineTracker.Allow() = (%v, %v), want (true, 0)", allow, retryIn)
+			}
+			if nextBackoff != 5*time.Second {
+				t.Fatalf("unexpected prior failure state in OfflineTracker: first failure backoff = %v, want 5s", nextBackoff)
+			}
+		})
 	}
 }
 
