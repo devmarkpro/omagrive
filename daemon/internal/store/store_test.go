@@ -2975,7 +2975,7 @@ func TestStore_EstimateRemainingPinBytes(t *testing.T) {
 	_ = seedEvictTestFile(t, st, bs, sub.NodeID, "est-full", "full.bin", 4096, false)
 	// Uncached file in subdir: size 2500 -> 2500 remaining.
 	_ = seedEvictTestFile(t, st, nil, sub.NodeID, "est-uncached", "uncached.bin", 2500, false)
-	// Dirty, stub, and trashed files must be excluded from remaining bytes.
+	// Dirty, stub, download-disabled, local-only (missing/empty drive_id), and trashed files must be excluded.
 	dirty := seedEvictTestFile(t, st, nil, dir.NodeID, "est-dirty", "dirty.bin", 8192, false)
 	if err := st.SetDirty(ctx, dirty.NodeID, true); err != nil {
 		t.Fatalf("SetDirty: %v", err)
@@ -2985,6 +2985,21 @@ func TestStore_EstimateRemainingPinBytes(t *testing.T) {
 		MimeType: "application/vnd.google-apps.document", Size: 512, IsWorkspaceStub: true,
 	}); err != nil {
 		t.Fatalf("UpsertNode stub: %v", err)
+	}
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID: intPtr(dir.NodeID), DriveID: strPtr("est-nodl"), DriveName: "no-download.bin",
+		Size: 7000, CanDownload: false,
+	}); err != nil {
+		t.Fatalf("UpsertNode can_download=0: %v", err)
+	}
+	if _, err := st.Writer().ExecContext(
+		ctx,
+		`INSERT INTO nodes (parent_id, drive_id, drive_name, local_name, mime_type, size, can_download)
+		VALUES (?, NULL, 'local.bin', 'local.bin', 'application/octet-stream', 6000, 1),
+		       (?, '', 'empty-id.bin', 'empty-id.bin', 'application/octet-stream', 5000, 1)`,
+		dir.NodeID, dir.NodeID,
+	); err != nil {
+		t.Fatalf("insert local-only/empty-drive-id rows: %v", err)
 	}
 	trashed := seedEvictTestFile(t, st, nil, dir.NodeID, "est-trashed", "tr.bin", 9000, false)
 	if _, err := st.Writer().ExecContext(ctx, `UPDATE nodes SET trashed = 1 WHERE node_id = ?`, trashed.NodeID); err != nil {
@@ -3001,6 +3016,89 @@ func TestStore_EstimateRemainingPinBytes(t *testing.T) {
 	gotSingle, err := st.EstimateRemainingPinBytes(ctx, partial.NodeID)
 	if err != nil || gotSingle != 5904 {
 		t.Fatalf("EstimateRemainingPinBytes(partial) = (%d, %v), want 5904", gotSingle, err)
+	}
+}
+
+func TestStore_EstimatePendingPinBytesWithTarget(t *testing.T) {
+	ctx := context.Background()
+	st, bs, _ := openTestBlobStore(t)
+
+	var nilCtx context.Context
+	if _, _, err := st.EstimatePendingPinBytesWithTarget(nilCtx, RootNodeID); err == nil {
+		t.Fatal("expected error for nil context")
+	}
+	if _, _, err := st.EstimatePendingPinBytesWithTarget(ctx, 0); err == nil {
+		t.Fatal("expected error for invalid node_id 0")
+	}
+	if _, _, err := st.EstimatePendingPinBytesWithTarget(ctx, 99999); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing node err = %v, want ErrNotFound", err)
+	}
+
+	pinnedExt := seedEvictTestFile(t, st, nil, RootNodeID, "pend-ext", "ext.bin", 6000, true)
+	// Download-disabled pinned file must not contribute to pending bytes.
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID: intPtr(RootNodeID), DriveID: strPtr("pend-nodl"), DriveName: "nodl.bin",
+		Size: 9999, CanDownload: false, DirectPin: true,
+	}); err != nil {
+		t.Fatalf("UpsertNode pend-nodl: %v", err)
+	}
+
+	targetDir := seedPinTestDir(t, st, RootNodeID, "pend-dir", "TargetDir", false)
+	// Already directly pinned file inside targetDir tests deduplication between pinned_subtree and subtree(targetDir).
+	_ = seedEvictTestFile(t, st, nil, targetDir.NodeID, "pend-inside", "inside.bin", 3000, true)
+	targetPartial := seedEvictTestFile(t, st, bs, targetDir.NodeID, "pend-partial", "partial.bin", 10000, false)
+	_ = seedEvictTestFile(t, st, nil, targetDir.NodeID, "pend-uncached", "uncached.bin", 2500, false)
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID: intPtr(targetDir.NodeID), DriveID: strPtr("pend-dir-nodl"), DriveName: "dir-nodl.bin",
+		Size: 7777, CanDownload: false,
+	}); err != nil {
+		t.Fatalf("UpsertNode pend-dir-nodl: %v", err)
+	}
+
+	trashed := seedEvictTestFile(t, st, nil, RootNodeID, "pend-trashed", "tr.bin", 4096, false)
+	if _, err := st.Writer().ExecContext(ctx, `UPDATE nodes SET trashed = 1 WHERE node_id = ?`, trashed.NodeID); err != nil {
+		t.Fatalf("trash node: %v", err)
+	}
+	if _, _, err := st.EstimatePendingPinBytesWithTarget(ctx, trashed.NodeID); err == nil {
+		t.Fatal("expected error for trashed node")
+	}
+
+	// targetDir remaining = 3000 (inside) + 5904 (partial) + 2500 (uncached) = 11404.
+	// total remaining = 6000 (pinnedExt) + 11404 (deduplicated) = 17404 (NOT 20404).
+	targetRem, totalRem, err := st.EstimatePendingPinBytesWithTarget(ctx, targetDir.NodeID)
+	if err != nil || targetRem != 11404 || totalRem != 17404 {
+		t.Fatalf("EstimatePendingPinBytesWithTarget(targetDir) = (target=%d, total=%d, err=%v), want (11404, 17404, nil)", targetRem, totalRem, err)
+	}
+
+	// Targeting a single unpinned file adds only that file on top of pinnedExt(6000) + inside(3000) = 9000.
+	singleTarget, singleTotal, err := st.EstimatePendingPinBytesWithTarget(ctx, targetPartial.NodeID)
+	if err != nil || singleTarget != 5904 || singleTotal != 9000+5904 {
+		t.Fatalf("EstimatePendingPinBytesWithTarget(targetPartial) = (target=%d, total=%d, err=%v), want (5904, 14904, nil)", singleTarget, singleTotal, err)
+	}
+
+	// Targeting a child inside an already-pinned ancestor deduplicates against pinned_subtree.
+	pinnedAnc := seedPinTestDir(t, st, RootNodeID, "pend-anc", "PinnedAnc", true)
+	ancChild := seedEvictTestFile(t, st, nil, pinnedAnc.NodeID, "pend-anc-child", "child.bin", 1200, false)
+	_ = seedEvictTestFile(t, st, nil, pinnedAnc.NodeID, "pend-anc-sib", "sib.bin", 1800, false)
+	childTarget, childTotal, err := st.EstimatePendingPinBytesWithTarget(ctx, ancChild.NodeID)
+	if err != nil || childTarget != 1200 || childTotal != 9000+1200+1800 {
+		t.Fatalf("EstimatePendingPinBytesWithTarget(ancChild) = (target=%d, total=%d, err=%v), want (1200, 12000, nil)", childTarget, childTotal, err)
+	}
+
+	// Hydrating 2000 bytes of pinnedExt reduces totalRemaining by 2000; unpinning pinnedExt drops the rest.
+	if err := bs.WriteChunk(ctx, pinnedExt.NodeID, 0, bytes.Repeat([]byte("P"), 2000)); err != nil {
+		t.Fatalf("WriteChunk pinnedExt: %v", err)
+	}
+	_, totalAfterChunk, err := st.EstimatePendingPinBytesWithTarget(ctx, ancChild.NodeID)
+	if err != nil || totalAfterChunk != 10000 {
+		t.Fatalf("totalRemaining after partial write = (%d, %v), want 10000", totalAfterChunk, err)
+	}
+	if err := st.SetDirectPin(ctx, pinnedExt.NodeID, false); err != nil {
+		t.Fatalf("unpin pinnedExt: %v", err)
+	}
+	_, totalAfterUnpin, err := st.EstimatePendingPinBytesWithTarget(ctx, ancChild.NodeID)
+	if err != nil || totalAfterUnpin != 6000 {
+		t.Fatalf("totalRemaining after unpinning pinnedExt = (%d, %v), want 6000", totalAfterUnpin, err)
 	}
 }
 

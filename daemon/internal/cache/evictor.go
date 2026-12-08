@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -49,9 +50,10 @@ type Evictor struct {
 
 	evictMu sync.Mutex
 
-	openMu     sync.Mutex
-	openCounts map[int64]int
-	openEpoch  map[int64]uint64
+	openMu         sync.Mutex
+	openCounts     map[int64]int
+	openEpoch      map[int64]uint64
+	deferredRemove map[int64]struct{}
 
 	trigMu         sync.Mutex
 	pendingProtect map[ChunkRef]struct{}
@@ -77,6 +79,7 @@ func NewEvictor(opts EvictorOptions) (*Evictor, error) {
 		retryMax:       retryMax,
 		openCounts:     make(map[int64]int),
 		openEpoch:      make(map[int64]uint64),
+		deferredRemove: make(map[int64]struct{}),
 		pendingProtect: make(map[ChunkRef]struct{}),
 		worker:         newCacheWorker(),
 	}
@@ -113,7 +116,8 @@ func (e *Evictor) OnOpen(nodeID int64) {
 }
 
 // OnRelease decrements the open handle count for nodeID and triggers eviction
-// when the last handle closes so open-file overages can be reclaimed lazily.
+// when the last handle closes so open-file overages and deferred unpin removals
+// can be reclaimed automatically.
 func (e *Evictor) OnRelease(nodeID int64) {
 	if nodeID <= store.RootNodeID {
 		return
@@ -155,6 +159,114 @@ func (e *Evictor) isStillClosedAtEpoch(nodeID int64, epoch uint64) bool {
 	return e.openCounts[nodeID] == 0 && e.openEpoch[nodeID] == epoch
 }
 
+func (e *Evictor) snapshotOrDeferIfOpen(nodeID int64) (uint64, bool) {
+	e.openMu.Lock()
+	defer e.openMu.Unlock()
+	if e.openCounts[nodeID] > 0 {
+		e.deferredRemove[nodeID] = struct{}{}
+		return 0, true
+	}
+	return e.openEpoch[nodeID], false
+}
+
+func (e *Evictor) confirmClosedOrDefer(nodeID int64, epoch uint64) bool {
+	e.openMu.Lock()
+	defer e.openMu.Unlock()
+	if e.openCounts[nodeID] == 0 && e.openEpoch[nodeID] == epoch {
+		delete(e.deferredRemove, nodeID)
+		return true
+	}
+	if e.openCounts[nodeID] > 0 {
+		e.deferredRemove[nodeID] = struct{}{}
+	}
+	return false
+}
+
+func (e *Evictor) deferRemoval(nodeID int64) {
+	e.openMu.Lock()
+	e.deferredRemove[nodeID] = struct{}{}
+	e.openMu.Unlock()
+}
+
+func (e *Evictor) cancelDeferredRemoval(nodeID int64) {
+	e.openMu.Lock()
+	delete(e.deferredRemove, nodeID)
+	e.openMu.Unlock()
+}
+
+func (e *Evictor) hasDeferredRemovals() bool {
+	e.openMu.Lock()
+	defer e.openMu.Unlock()
+	return len(e.deferredRemove) > 0
+}
+
+func (e *Evictor) isOpenOrDeferred(nodeID int64) bool {
+	e.openMu.Lock()
+	defer e.openMu.Unlock()
+	if e.openCounts[nodeID] > 0 {
+		return true
+	}
+	_, deferred := e.deferredRemove[nodeID]
+	return deferred
+}
+
+func (e *Evictor) deferredRemovalSnapshot() []int64 {
+	e.openMu.Lock()
+	defer e.openMu.Unlock()
+	if len(e.deferredRemove) == 0 {
+		return nil
+	}
+	ids := make([]int64, 0, len(e.deferredRemove))
+	for id := range e.deferredRemove {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+func (e *Evictor) clearDeferredIfStillClosedAtEpoch(nodeID int64, epoch uint64) {
+	e.openMu.Lock()
+	if e.openCounts[nodeID] == 0 && e.openEpoch[nodeID] == epoch {
+		delete(e.deferredRemove, nodeID)
+	}
+	e.openMu.Unlock()
+}
+
+func (e *Evictor) evictDeferredBlobsLocked(ctx context.Context, stats *EvictionStats) (bool, error) {
+	ids := e.deferredRemovalSnapshot()
+	if len(ids) == 0 {
+		return false, nil
+	}
+	evictedAny := false
+	for _, nodeID := range ids {
+		if err := ctx.Err(); err != nil {
+			return evictedAny, err
+		}
+		epoch, closed := e.closedEpochSnapshot(nodeID)
+		if !closed {
+			continue
+		}
+		freed, evicted, err := e.blobs.EvictCleanBlobIf(ctx, nodeID, func() bool {
+			return e.isStillClosedAtEpoch(nodeID, epoch)
+		})
+		if err != nil {
+			return evictedAny, err
+		}
+		if evicted {
+			e.cancelDeferredRemoval(nodeID)
+			stats.EvictedBlobs++
+			stats.FreedBytes += freed
+			evictedAny = true
+			continue
+		}
+		// Still closed at the same epoch means the node was re-pinned, marked
+		// dirty, gained a pending upload, or was deleted; drop the deferral.
+		// If reopened in the meantime, keep it queued for the next OnRelease.
+		e.clearDeferredIfStillClosedAtEpoch(nodeID, epoch)
+	}
+	return evictedAny, nil
+}
+
 // CleanUnpinnedAllocatedBytes sums st_blocks * 512 strictly across active clean,
 // unpinned, non-directory, non-stub files that have allocated blobs on disk
 // (INV-STORE-03), including leftover zero-chunk blobs from interrupted eviction.
@@ -180,9 +292,10 @@ func (e *Evictor) CleanUnpinnedAllocatedBytes(ctx context.Context) (int64, error
 	return total, nil
 }
 
-// Evict flushes access times and reclaims LRU clean unpinned closed blobs first,
-// followed by aggregate sliding-window hole-punching on open clean unpinned
-// files (skipping protect chunks) until usage is within limitBytes (INV-DATA-02).
+// Evict flushes access times, reclaims any closed blobs deferred from explicit
+// Unpin requests, and then reclaims LRU clean unpinned closed blobs followed by
+// aggregate sliding-window hole-punching on open clean unpinned files (skipping
+// protect chunks) until usage is within limitBytes (INV-DATA-02).
 func (e *Evictor) Evict(ctx context.Context, protect ...ChunkRef) (EvictionStats, error) {
 	if ctx == nil {
 		return EvictionStats{}, errors.New("evict: context must not be nil")
@@ -206,6 +319,20 @@ func (e *Evictor) Evict(ctx context.Context, protect ...ChunkRef) (EvictionStats
 		BeforeBytes: curBytes,
 		AfterBytes:  curBytes,
 	}
+
+	evictedDeferred, err := e.evictDeferredBlobsLocked(ctx, &stats)
+	if evictedDeferred {
+		if refreshed, rErr := e.CleanUnpinnedAllocatedBytes(ctx); rErr == nil {
+			curBytes = refreshed
+			stats.AfterBytes = curBytes
+		} else if err == nil {
+			err = rErr
+		}
+	}
+	if err != nil {
+		return stats, err
+	}
+
 	limit := e.limitBytes.Load()
 	if curBytes <= limit {
 		return stats, nil

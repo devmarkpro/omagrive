@@ -192,6 +192,207 @@ const (
 
 	evictableCleanUnpinnedFileFilter = cleanUnpinnedFileFilter + `
 		AND NOT EXISTS(SELECT 1 FROM upload_queue q WHERE q.node_id = n.node_id AND q.op_type != 'trash')`
+	downloadablePinFileFilter = `n.trashed = 0
+		AND n.is_dir = 0
+		AND n.is_workspace_stub = 0
+		AND n.dirty = 0
+		AND n.can_download = 1
+		AND n.drive_id IS NOT NULL
+		AND n.drive_id != ''`
+
+	findNearestPinnedAncestorSQL = `WITH RECURSIVE ancestors(node_id, parent_id, direct_pin, depth, path) AS (
+			SELECT
+				p.node_id,
+				p.parent_id,
+				p.direct_pin,
+				1 AS depth,
+				',' || CAST(n.node_id AS TEXT) || ',' || CAST(p.node_id AS TEXT) || ',' AS path
+			FROM nodes n
+			JOIN nodes p ON p.node_id = n.parent_id
+			WHERE n.node_id = ?
+				AND n.trashed = 0
+				AND p.trashed = 0
+				AND p.node_id != n.node_id
+			UNION ALL
+			SELECT
+				p.node_id,
+				p.parent_id,
+				p.direct_pin,
+				a.depth + 1,
+				a.path || CAST(p.node_id AS TEXT) || ','
+			FROM ancestors a
+			JOIN nodes p ON p.node_id = a.parent_id
+			WHERE p.trashed = 0
+				AND instr(a.path, ',' || CAST(p.node_id AS TEXT) || ',') = 0
+		),
+		nearest AS (
+			SELECT node_id
+			FROM ancestors
+			WHERE direct_pin = 1
+			ORDER BY depth ASC, node_id ASC
+			LIMIT 1
+		)
+		SELECT
+			target.trashed,
+			COALESCE(anc.node_id, 0),
+			anc.parent_id,
+			anc.drive_id,
+			COALESCE(anc.drive_name, ''),
+			COALESCE(anc.local_name, ''),
+			COALESCE(anc.mime_type, ''),
+			COALESCE(anc.size, 0),
+			COALESCE(anc.mtime, 0),
+			COALESCE(anc.can_edit, 0),
+			COALESCE(anc.can_download, 0),
+			COALESCE(anc.can_trash, 0),
+			COALESCE(anc.base_revision_id, ''),
+			COALESCE(anc.base_md5, ''),
+			COALESCE(anc.remote_revision_id, ''),
+			COALESCE(anc.remote_md5, ''),
+			COALESCE(anc.remote_changed, 0),
+			COALESCE(anc.is_dir, 0),
+			COALESCE(anc.is_workspace_stub, 0),
+			COALESCE(anc.web_view_link, ''),
+			COALESCE(anc.shortcut_target_id, ''),
+			COALESCE(anc.direct_pin, 0),
+			COALESCE(anc.dirty, 0),
+			COALESCE(anc.generation, 0),
+			COALESCE(anc.trashed, 0),
+			COALESCE(anc.last_accessed, 0)
+		FROM nodes target
+		LEFT JOIN nodes anc ON anc.node_id = (SELECT node_id FROM nearest) AND target.trashed = 0
+		WHERE target.node_id = ?`
+
+	estimateRemainingPinBytesSQL = `WITH RECURSIVE ` + subtreeCTEBody + `,
+		cached AS (
+			SELECT c.node_id, SUM(c.byte_len) AS bytes
+			FROM chunks c
+			WHERE c.node_id IN (SELECT node_id FROM subtree)
+			GROUP BY c.node_id
+		)
+		SELECT
+			target.trashed,
+			COALESCE((
+				SELECT SUM(MAX(0, n.size - COALESCE(cached.bytes, 0)))
+				FROM nodes n
+				LEFT JOIN cached ON cached.node_id = n.node_id
+				WHERE n.node_id IN (SELECT node_id FROM subtree)
+					AND ` + downloadablePinFileFilter + `
+			), 0)
+		FROM nodes target
+		WHERE target.node_id = ?`
+
+	estimatePendingPinBytesWithTargetSQL = `WITH RECURSIVE ` + pinnedSubtreeBody + `,
+		` + subtreeCTEBody + `,
+		combined(node_id) AS (
+			SELECT node_id FROM pinned_subtree
+			UNION
+			SELECT node_id FROM subtree
+		),
+		cached AS (
+			SELECT c.node_id, SUM(c.byte_len) AS bytes
+			FROM chunks c
+			WHERE c.node_id IN (SELECT node_id FROM combined)
+			GROUP BY c.node_id
+		),
+		pending AS (
+			SELECT
+				n.node_id,
+				MAX(0, n.size - COALESCE(cached.bytes, 0)) AS remaining
+			FROM nodes n
+			LEFT JOIN cached ON cached.node_id = n.node_id
+			WHERE n.node_id IN (SELECT node_id FROM combined)
+				AND ` + downloadablePinFileFilter + `
+		)
+		SELECT
+			target.trashed,
+			COALESCE((SELECT SUM(remaining) FROM pending WHERE node_id IN (SELECT node_id FROM subtree)), 0),
+			COALESCE((SELECT SUM(remaining) FROM pending), 0)
+		FROM nodes target
+		WHERE target.node_id = ?`
+
+	prepareFolderUnpinSQL = `WITH RECURSIVE ` + subtreeCTEBody + `,
+		` + pinnedSubtreeBody + `
+		SELECT
+			n.node_id,
+			CASE WHEN n.dirty != 0 OR EXISTS(
+				SELECT 1 FROM upload_queue q WHERE q.node_id = n.node_id AND q.op_type != 'trash'
+			) THEN 1 ELSE 0 END,
+			CASE WHEN n.node_id IN (SELECT node_id FROM pinned_subtree) THEN 1 ELSE 0 END,
+			EXISTS(SELECT 1 FROM chunks ch WHERE ch.node_id = n.node_id)
+		FROM nodes n
+		WHERE n.node_id IN (SELECT node_id FROM subtree)
+			AND n.trashed = 0
+			AND n.is_dir = 0
+			AND n.is_workspace_stub = 0
+		ORDER BY n.node_id ASC`
+
+	inspectSubtreePinStateSQL = `WITH RECURSIVE ` + subtreeCTEBody + `,
+		` + pinnedSubtreeBody + `
+		SELECT
+			target.trashed,
+			COALESCE(agg.non_stub_files, 0),
+			COALESCE(agg.pinned_non_stub_files, 0),
+			COALESCE(agg.unpinned_files, 0),
+			COALESCE(agg.pinned_subdirs, 0),
+			COALESCE(agg.direct_pinned_descendants, 0)
+		FROM nodes target
+		LEFT JOIN (
+			SELECT
+				SUM(CASE WHEN n.is_dir = 0 AND n.is_workspace_stub = 0 THEN 1 ELSE 0 END) AS non_stub_files,
+				SUM(CASE WHEN n.is_dir = 0 AND n.is_workspace_stub = 0 AND n.node_id IN (SELECT node_id FROM pinned_subtree) THEN 1 ELSE 0 END) AS pinned_non_stub_files,
+				SUM(CASE WHEN n.is_dir = 0 AND n.is_workspace_stub = 0 AND n.node_id NOT IN (SELECT node_id FROM pinned_subtree) THEN 1 ELSE 0 END) AS unpinned_files,
+				SUM(CASE WHEN n.is_dir = 1 AND n.node_id != ? AND n.node_id IN (SELECT node_id FROM pinned_subtree) THEN 1 ELSE 0 END) AS pinned_subdirs,
+				SUM(CASE WHEN n.node_id != ? AND n.direct_pin = 1 THEN 1 ELSE 0 END) AS direct_pinned_descendants
+			FROM nodes n
+			WHERE n.node_id IN (SELECT node_id FROM subtree)
+				AND n.trashed = 0
+		) agg ON target.trashed = 0
+		WHERE target.node_id = ?`
+
+	listDirectPinsSQL = `SELECT ` + nodeSelectColumns + ` FROM nodes WHERE direct_pin = 1 AND trashed = 0 ORDER BY node_id ASC`
+
+	listEffectivelyPinnedFilesSQL = pinnedSubtreeCTE + `
+		SELECT ` + nodeSelectColumns + `
+		FROM nodes
+		WHERE node_id IN (SELECT node_id FROM pinned_subtree)
+			AND trashed = 0
+			AND is_dir = 0
+			AND is_workspace_stub = 0
+		ORDER BY node_id ASC`
+
+	listSubtreeNodesSQL = `WITH RECURSIVE ` + subtreeCTEBody + `
+		SELECT ` + nodeSelectColumns + `
+		FROM nodes
+		WHERE node_id IN (SELECT node_id FROM subtree)
+			AND trashed = 0
+		ORDER BY node_id ASC`
+
+	listCleanUnpinnedCachedNodeIDsSQL = pinnedSubtreeCTE + `
+		SELECT n.node_id
+		FROM nodes n
+		WHERE ` + cleanUnpinnedFileFilter + `
+			AND EXISTS(SELECT 1 FROM chunks c WHERE c.node_id = n.node_id)
+		ORDER BY n.node_id ASC`
+
+	listCleanUnpinnedNodesSQL = pinnedSubtreeCTE + `
+		SELECT n.node_id, n.last_accessed
+		FROM nodes n
+		WHERE ` + cleanUnpinnedFileFilter + `
+		ORDER BY n.last_accessed ASC, n.node_id ASC`
+
+	listEvictableCleanUnpinnedNodesSQL = pinnedSubtreeCTE + `
+		SELECT n.node_id, n.last_accessed
+		FROM nodes n
+		WHERE ` + evictableCleanUnpinnedFileFilter + `
+		ORDER BY n.last_accessed ASC, n.node_id ASC`
+
+	listEvictableCleanUnpinnedChunksSQL = pinnedSubtreeCTE + `
+		SELECT c.node_id, c.chunk_index, c.last_accessed
+		FROM chunks c
+		JOIN nodes n ON n.node_id = c.node_id
+		WHERE ` + evictableCleanUnpinnedFileFilter + `
+		ORDER BY c.last_accessed ASC, c.node_id ASC, c.chunk_index ASC`
 )
 
 // EvictionNodeCandidate identifies a clean unpinned cached file ordered for LRU blob eviction.
@@ -207,6 +408,29 @@ type EvictionChunkCandidate struct {
 	LastAccessed int64
 }
 
+func validateNodeReadTarget(ctx context.Context, op string, nodeID int64) error {
+	if ctx == nil {
+		return fmt.Errorf("%s: context must not be nil", op)
+	}
+	if nodeID < RootNodeID {
+		return fmt.Errorf("invalid node_id %d", nodeID)
+	}
+	return nil
+}
+
+func checkTargetNotTrashedErr(op string, nodeID int64, trashed int, err error) error {
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: node_id %d: %w", ErrNotFound, nodeID, sql.ErrNoRows)
+		}
+		return fmt.Errorf("%s for %d: %w", op, nodeID, err)
+	}
+	if trashed != 0 {
+		return fmt.Errorf("cannot %s for trashed node %d", op, nodeID)
+	}
+	return nil
+}
+
 // FindNearestPinnedAncestor returns the closest active (trashed = 0) ancestor
 // folder of nodeID with direct_pin = 1 using a single cycle-safe UNION ALL
 // snapshot query. Returns ErrNotFound if nodeID does not exist, and
@@ -216,81 +440,13 @@ func (s *Store) FindNearestPinnedAncestor(ctx context.Context, nodeID int64) (No
 }
 
 func findNearestPinnedAncestorWith(ctx context.Context, q queryRunner, nodeID int64) (Node, bool, error) {
-	if ctx == nil {
-		return Node{}, false, errors.New("find nearest pinned ancestor: context must not be nil")
-	}
-	if nodeID < RootNodeID {
-		return Node{}, false, fmt.Errorf("invalid node_id %d", nodeID)
+	if err := validateNodeReadTarget(ctx, "find nearest pinned ancestor", nodeID); err != nil {
+		return Node{}, false, err
 	}
 
 	var targetTrashed int
 	anc, err := scanNodeWithPrefix(
-		q.QueryRowContext(
-			ctx,
-			`WITH RECURSIVE ancestors(node_id, parent_id, direct_pin, depth, path) AS (
-				SELECT
-					p.node_id,
-					p.parent_id,
-					p.direct_pin,
-					1 AS depth,
-					',' || CAST(n.node_id AS TEXT) || ',' || CAST(p.node_id AS TEXT) || ',' AS path
-				FROM nodes n
-				JOIN nodes p ON p.node_id = n.parent_id
-				WHERE n.node_id = ?
-					AND n.trashed = 0
-					AND p.trashed = 0
-					AND p.node_id != n.node_id
-				UNION ALL
-				SELECT
-					p.node_id,
-					p.parent_id,
-					p.direct_pin,
-					a.depth + 1,
-					a.path || CAST(p.node_id AS TEXT) || ','
-				FROM ancestors a
-				JOIN nodes p ON p.node_id = a.parent_id
-				WHERE p.trashed = 0
-					AND instr(a.path, ',' || CAST(p.node_id AS TEXT) || ',') = 0
-			),
-			nearest AS (
-				SELECT node_id
-				FROM ancestors
-				WHERE direct_pin = 1
-				ORDER BY depth ASC, node_id ASC
-				LIMIT 1
-			)
-			SELECT
-				target.trashed,
-				COALESCE(anc.node_id, 0),
-				anc.parent_id,
-				anc.drive_id,
-				COALESCE(anc.drive_name, ''),
-				COALESCE(anc.local_name, ''),
-				COALESCE(anc.mime_type, ''),
-				COALESCE(anc.size, 0),
-				COALESCE(anc.mtime, 0),
-				COALESCE(anc.can_edit, 0),
-				COALESCE(anc.can_download, 0),
-				COALESCE(anc.can_trash, 0),
-				COALESCE(anc.base_revision_id, ''),
-				COALESCE(anc.base_md5, ''),
-				COALESCE(anc.remote_revision_id, ''),
-				COALESCE(anc.remote_md5, ''),
-				COALESCE(anc.remote_changed, 0),
-				COALESCE(anc.is_dir, 0),
-				COALESCE(anc.is_workspace_stub, 0),
-				COALESCE(anc.web_view_link, ''),
-				COALESCE(anc.shortcut_target_id, ''),
-				COALESCE(anc.direct_pin, 0),
-				COALESCE(anc.dirty, 0),
-				COALESCE(anc.generation, 0),
-				COALESCE(anc.trashed, 0),
-				COALESCE(anc.last_accessed, 0)
-			FROM nodes target
-			LEFT JOIN nodes anc ON anc.node_id = (SELECT node_id FROM nearest) AND target.trashed = 0
-			WHERE target.node_id = ?`,
-			nodeID, nodeID,
-		),
+		q.QueryRowContext(ctx, findNearestPinnedAncestorSQL, nodeID, nodeID),
 		&targetTrashed,
 	)
 	if err != nil {
@@ -306,55 +462,40 @@ func findNearestPinnedAncestorWith(ctx context.Context, q queryRunner, nodeID in
 }
 
 // EstimateRemainingPinBytes walks the active subtree rooted at rootNodeID and
-// sums max(0, size - cached_bytes) across active, non-directory, non-stub,
-// non-dirty files.
+// sums max(0, size - cached_bytes) across active, downloadable, Drive-backed,
+// non-directory, non-stub, non-dirty files (matching Hydrator.scanPinnedFiles).
 func (s *Store) EstimateRemainingPinBytes(ctx context.Context, rootNodeID int64) (int64, error) {
-	if ctx == nil {
-		return 0, errors.New("estimate remaining pin bytes: context must not be nil")
-	}
-	if rootNodeID < RootNodeID {
-		return 0, fmt.Errorf("invalid node_id %d", rootNodeID)
+	if err := validateNodeReadTarget(ctx, "estimate remaining pin bytes", rootNodeID); err != nil {
+		return 0, err
 	}
 
 	var (
 		trashed   int
 		remaining int64
 	)
-	err := s.reader.QueryRowContext(
-		ctx,
-		`WITH RECURSIVE `+subtreeCTEBody+`,
-		cached AS (
-			SELECT c.node_id, SUM(c.byte_len) AS bytes
-			FROM chunks c
-			WHERE c.node_id IN (SELECT node_id FROM subtree)
-			GROUP BY c.node_id
-		)
-		SELECT
-			target.trashed,
-			COALESCE((
-				SELECT SUM(MAX(0, n.size - COALESCE(cached.bytes, 0)))
-				FROM nodes n
-				LEFT JOIN cached ON cached.node_id = n.node_id
-				WHERE n.node_id IN (SELECT node_id FROM subtree)
-					AND n.trashed = 0
-					AND n.is_dir = 0
-					AND n.is_workspace_stub = 0
-					AND n.dirty = 0
-			), 0)
-		FROM nodes target
-		WHERE target.node_id = ?`,
-		rootNodeID, rootNodeID,
-	).Scan(&trashed, &remaining)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return 0, fmt.Errorf("%w: node_id %d: %w", ErrNotFound, rootNodeID, sql.ErrNoRows)
-		}
-		return 0, fmt.Errorf("estimate remaining pin bytes for %d: %w", rootNodeID, err)
-	}
-	if trashed != 0 {
-		return 0, fmt.Errorf("cannot estimate pin bytes for trashed node %d", rootNodeID)
+	err := s.reader.QueryRowContext(ctx, estimateRemainingPinBytesSQL, rootNodeID, rootNodeID).Scan(&trashed, &remaining)
+	if err := checkTargetNotTrashedErr("estimate pin bytes", rootNodeID, trashed, err); err != nil {
+		return 0, err
 	}
 	return remaining, nil
+}
+
+// EstimatePendingPinBytesWithTarget computes remaining uncached downloadable
+// bytes for subtree(rootNodeID) (targetRemaining) and for the deduplicated
+// union of currently pinned_subtree and subtree(rootNodeID) (totalRemaining)
+// in a single SQLite read snapshot so accepted pins reserve disk space against
+// subsequent Pin requests until hydrated or unpinned (INV-DATA-04).
+func (s *Store) EstimatePendingPinBytesWithTarget(ctx context.Context, rootNodeID int64) (targetRemaining int64, totalRemaining int64, err error) {
+	if err := validateNodeReadTarget(ctx, "estimate pending pin bytes", rootNodeID); err != nil {
+		return 0, 0, err
+	}
+
+	var trashed int
+	scanErr := s.reader.QueryRowContext(ctx, estimatePendingPinBytesWithTargetSQL, rootNodeID, rootNodeID).Scan(&trashed, &targetRemaining, &totalRemaining)
+	if err := checkTargetNotTrashedErr("estimate pin bytes", rootNodeID, trashed, scanErr); err != nil {
+		return 0, 0, err
+	}
+	return targetRemaining, totalRemaining, nil
 }
 
 func hasPendingNonTrashUploadWith(ctx context.Context, q queryRunner, nodeID int64) (bool, error) {
@@ -372,11 +513,8 @@ func hasPendingNonTrashUploadWith(ctx context.Context, q queryRunner, nodeID int
 // HasPendingNonTrashUpload reports whether nodeID currently has a pending
 // non-trash operation in upload_queue.
 func (s *Store) HasPendingNonTrashUpload(ctx context.Context, nodeID int64) (bool, error) {
-	if ctx == nil {
-		return false, errors.New("has pending non-trash upload: context must not be nil")
-	}
-	if nodeID < RootNodeID {
-		return false, fmt.Errorf("invalid node_id %d", nodeID)
+	if err := validateNodeReadTarget(ctx, "has pending non-trash upload", nodeID); err != nil {
+		return false, err
 	}
 	return hasPendingNonTrashUploadWith(ctx, s.reader, nodeID)
 }
@@ -483,21 +621,7 @@ func (s *Store) PrepareFolderUnpin(ctx context.Context, folderID int64) ([]Unpin
 			ctx,
 			tx,
 			"prepare folder unpin descendants",
-			`WITH RECURSIVE `+subtreeCTEBody+`,
-			`+pinnedSubtreeBody+`
-			SELECT
-				n.node_id,
-				CASE WHEN n.dirty != 0 OR EXISTS(
-					SELECT 1 FROM upload_queue q WHERE q.node_id = n.node_id AND q.op_type != 'trash'
-				) THEN 1 ELSE 0 END,
-				CASE WHEN n.node_id IN (SELECT node_id FROM pinned_subtree) THEN 1 ELSE 0 END,
-				EXISTS(SELECT 1 FROM chunks ch WHERE ch.node_id = n.node_id)
-			FROM nodes n
-			WHERE n.node_id IN (SELECT node_id FROM subtree)
-				AND n.trashed = 0
-				AND n.is_dir = 0
-				AND n.is_workspace_stub = 0
-			ORDER BY n.node_id ASC`,
+			prepareFolderUnpinSQL,
 			func(r rowScanner) (UnpinDescendant, error) {
 				var (
 					d              UnpinDescendant
@@ -522,11 +646,8 @@ func (s *Store) PrepareFolderUnpin(ctx context.Context, folderID int64) ([]Unpin
 // InspectSubtreePinState summarizes active descendant file and subfolder pin
 // states under rootNodeID in a single snapshot read.
 func (s *Store) InspectSubtreePinState(ctx context.Context, rootNodeID int64) (SubtreePinSummary, error) {
-	if ctx == nil {
-		return SubtreePinSummary{}, errors.New("inspect subtree pin state: context must not be nil")
-	}
-	if rootNodeID < RootNodeID {
-		return SubtreePinSummary{}, fmt.Errorf("invalid node_id %d", rootNodeID)
+	if err := validateNodeReadTarget(ctx, "inspect subtree pin state", rootNodeID); err != nil {
+		return SubtreePinSummary{}, err
 	}
 
 	var (
@@ -535,38 +656,11 @@ func (s *Store) InspectSubtreePinState(ctx context.Context, rootNodeID int64) (S
 	)
 	err := s.reader.QueryRowContext(
 		ctx,
-		`WITH RECURSIVE `+subtreeCTEBody+`,
-		`+pinnedSubtreeBody+`
-		SELECT
-			target.trashed,
-			COALESCE(agg.non_stub_files, 0),
-			COALESCE(agg.pinned_non_stub_files, 0),
-			COALESCE(agg.unpinned_files, 0),
-			COALESCE(agg.pinned_subdirs, 0),
-			COALESCE(agg.direct_pinned_descendants, 0)
-		FROM nodes target
-		LEFT JOIN (
-			SELECT
-				SUM(CASE WHEN n.is_dir = 0 AND n.is_workspace_stub = 0 THEN 1 ELSE 0 END) AS non_stub_files,
-				SUM(CASE WHEN n.is_dir = 0 AND n.is_workspace_stub = 0 AND n.node_id IN (SELECT node_id FROM pinned_subtree) THEN 1 ELSE 0 END) AS pinned_non_stub_files,
-				SUM(CASE WHEN n.is_dir = 0 AND n.is_workspace_stub = 0 AND n.node_id NOT IN (SELECT node_id FROM pinned_subtree) THEN 1 ELSE 0 END) AS unpinned_files,
-				SUM(CASE WHEN n.is_dir = 1 AND n.node_id != ? AND n.node_id IN (SELECT node_id FROM pinned_subtree) THEN 1 ELSE 0 END) AS pinned_subdirs,
-				SUM(CASE WHEN n.node_id != ? AND n.direct_pin = 1 THEN 1 ELSE 0 END) AS direct_pinned_descendants
-			FROM nodes n
-			WHERE n.node_id IN (SELECT node_id FROM subtree)
-				AND n.trashed = 0
-		) agg ON target.trashed = 0
-		WHERE target.node_id = ?`,
+		inspectSubtreePinStateSQL,
 		rootNodeID, rootNodeID, rootNodeID, rootNodeID,
 	).Scan(&trashed, &sum.NonStubFiles, &sum.PinnedNonStubFiles, &sum.UnpinnedFiles, &sum.PinnedSubdirs, &sum.DirectPinnedDescendants)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return SubtreePinSummary{}, fmt.Errorf("%w: node_id %d: %w", ErrNotFound, rootNodeID, sql.ErrNoRows)
-		}
-		return SubtreePinSummary{}, fmt.Errorf("inspect subtree pin state for %d: %w", rootNodeID, err)
-	}
-	if trashed != 0 {
-		return SubtreePinSummary{}, fmt.Errorf("cannot inspect trashed node %d", rootNodeID)
+	if err := checkTargetNotTrashedErr("inspect subtree pin state", rootNodeID, trashed, err); err != nil {
+		return SubtreePinSummary{}, err
 	}
 	return sum, nil
 }
@@ -646,49 +740,26 @@ func (s *Store) MoveNodeParent(ctx context.Context, nodeID, newParentID int64) (
 
 // ListDirectPins returns all non-trashed nodes with direct_pin = 1.
 func (s *Store) ListDirectPins(ctx context.Context) ([]Node, error) {
-	return s.queryNodes(
-		ctx,
-		"list direct pins",
-		`SELECT `+nodeSelectColumns+` FROM nodes WHERE direct_pin = 1 AND trashed = 0 ORDER BY node_id ASC`,
-	)
+	return s.queryNodes(ctx, "list direct pins", listDirectPinsSQL)
 }
 
 // ListEffectivelyPinnedFiles returns every active, non-directory, non-Workspace-stub
 // file that is directly pinned or descends from a directly pinned folder,
 // evaluated in a single deduplicated UNION CTE pass.
 func (s *Store) ListEffectivelyPinnedFiles(ctx context.Context) ([]Node, error) {
-	return s.queryNodes(
-		ctx,
-		"list effectively pinned files",
-		pinnedSubtreeCTE+`
-		SELECT `+nodeSelectColumns+`
-		FROM nodes
-		WHERE node_id IN (SELECT node_id FROM pinned_subtree)
-			AND trashed = 0
-			AND is_dir = 0
-			AND is_workspace_stub = 0
-		ORDER BY node_id ASC`,
-	)
+	return s.queryNodes(ctx, "list effectively pinned files", listEffectivelyPinnedFilesSQL)
 }
 
 // ListSubtreeNodes returns all active (non-trashed) nodes in the subtree rooted
 // at rootNodeID (inclusive of rootNodeID) via a cycle-safe UNION recursive CTE.
 func (s *Store) ListSubtreeNodes(ctx context.Context, rootNodeID int64) ([]Node, error) {
-	if ctx == nil {
-		return nil, errors.New("list subtree nodes: context must not be nil")
-	}
-	if rootNodeID < RootNodeID {
-		return nil, fmt.Errorf("invalid node_id %d", rootNodeID)
+	if err := validateNodeReadTarget(ctx, "list subtree nodes", rootNodeID); err != nil {
+		return nil, err
 	}
 	return s.queryNodes(
 		ctx,
 		fmt.Sprintf("list subtree nodes of %d", rootNodeID),
-		`WITH RECURSIVE `+subtreeCTEBody+`
-		SELECT `+nodeSelectColumns+`
-		FROM nodes
-		WHERE node_id IN (SELECT node_id FROM subtree)
-			AND trashed = 0
-		ORDER BY node_id ASC`,
+		listSubtreeNodesSQL,
 		rootNodeID,
 	)
 }
@@ -700,12 +771,7 @@ func (s *Store) ListCleanUnpinnedCachedNodeIDs(ctx context.Context) ([]int64, er
 		ctx,
 		s.reader,
 		"list clean unpinned cached node ids",
-		pinnedSubtreeCTE+`
-		SELECT n.node_id
-		FROM nodes n
-		WHERE `+cleanUnpinnedFileFilter+`
-			AND EXISTS(SELECT 1 FROM chunks c WHERE c.node_id = n.node_id)
-		ORDER BY n.node_id ASC`,
+		listCleanUnpinnedCachedNodeIDsSQL,
 		func(r rowScanner) (int64, error) {
 			var id int64
 			err := r.Scan(&id)
@@ -714,28 +780,8 @@ func (s *Store) ListCleanUnpinnedCachedNodeIDs(ctx context.Context) ([]int64, er
 	)
 }
 
-func queryEvictable[T any](
-	ctx context.Context,
-	s *Store,
-	op string,
-	selectSQL string,
-	scan func(rowScanner) (T, error),
-) ([]T, error) {
-	return queryRows(
-		ctx,
-		s.reader,
-		op,
-		pinnedSubtreeCTE+" "+selectSQL,
-		scan,
-	)
-}
-
-func (s *Store) listCleanNodesByFilter(ctx context.Context, op, whereClause string) ([]EvictionNodeCandidate, error) {
-	sqlQuery := `SELECT n.node_id, n.last_accessed
-		FROM nodes n
-		WHERE ` + whereClause + `
-		ORDER BY n.last_accessed ASC, n.node_id ASC`
-	return queryEvictable(ctx, s, op, sqlQuery, func(r rowScanner) (EvictionNodeCandidate, error) {
+func (s *Store) listCleanNodes(ctx context.Context, op, query string) ([]EvictionNodeCandidate, error) {
+	return queryRows(ctx, s.reader, op, query, func(r rowScanner) (EvictionNodeCandidate, error) {
 		var c EvictionNodeCandidate
 		err := r.Scan(&c.NodeID, &c.LastAccessed)
 		return c, err
@@ -746,7 +792,7 @@ func (s *Store) listCleanNodesByFilter(ctx context.Context, op, whereClause stri
 // non-stub files ordered least-recently-accessed first, regardless of whether
 // SQLite chunks rows still remain (to capture post-failure leftover blobs).
 func (s *Store) ListCleanUnpinnedNodes(ctx context.Context) ([]EvictionNodeCandidate, error) {
-	return s.listCleanNodesByFilter(ctx, "list clean unpinned nodes", cleanUnpinnedFileFilter)
+	return s.listCleanNodes(ctx, "list clean unpinned nodes", listCleanUnpinnedNodesSQL)
 }
 
 // ListEvictableCleanUnpinnedNodes returns clean, unpinned, non-trashed, non-dir,
@@ -754,19 +800,14 @@ func (s *Store) ListCleanUnpinnedNodes(ctx context.Context) ([]EvictionNodeCandi
 // least-recently-accessed first (including zero-chunk nodes whose blob file may
 // still exist on disk).
 func (s *Store) ListEvictableCleanUnpinnedNodes(ctx context.Context) ([]EvictionNodeCandidate, error) {
-	return s.listCleanNodesByFilter(ctx, "list evictable clean unpinned nodes", evictableCleanUnpinnedFileFilter)
+	return s.listCleanNodes(ctx, "list evictable clean unpinned nodes", listEvictableCleanUnpinnedNodesSQL)
 }
 
 // ListEvictableCleanUnpinnedChunks returns cached chunks belonging to clean,
 // unpinned, non-trashed, non-dir, non-stub files with no pending non-trash
 // upload_queue ops, ordered least-recently-accessed first.
 func (s *Store) ListEvictableCleanUnpinnedChunks(ctx context.Context) ([]EvictionChunkCandidate, error) {
-	sqlQuery := `SELECT c.node_id, c.chunk_index, c.last_accessed
-		FROM chunks c
-		JOIN nodes n ON n.node_id = c.node_id
-		WHERE ` + evictableCleanUnpinnedFileFilter + `
-		ORDER BY c.last_accessed ASC, c.node_id ASC, c.chunk_index ASC`
-	return queryEvictable(ctx, s, "list evictable clean unpinned chunks", sqlQuery, func(r rowScanner) (EvictionChunkCandidate, error) {
+	return queryRows(ctx, s.reader, "list evictable clean unpinned chunks", listEvictableCleanUnpinnedChunksSQL, func(r rowScanner) (EvictionChunkCandidate, error) {
 		var c EvictionChunkCandidate
 		err := r.Scan(&c.NodeID, &c.ChunkIndex, &c.LastAccessed)
 		return c, err

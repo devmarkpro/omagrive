@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -480,13 +481,10 @@ func TestPinManager_UnpinAndDemoteInterruptInFlightHydrator(t *testing.T) {
 	twoChunks := deterministicPayload(int(2*store.ChunkSize), 61)
 	unpinTarget := rig.fx.seedRemoteFile(t, ctx, store.RootNodeID, "interrupt-unpin.bin", twoChunks, false, true)
 
-	pinnedParent := rig.fx.seedDir(t, ctx, store.RootNodeID, "IntPinnedParent", true)
+	pinnedParent := rig.fx.seedDir(t, ctx, store.RootNodeID, "IntPinnedParent", false)
 	unpinnedDst := rig.fx.seedDir(t, ctx, store.RootNodeID, "IntUnpinnedDst", false)
 	demoteDir := rig.fx.seedDir(t, ctx, pinnedParent.NodeID, "IntDemoteSub", false)
 	demoteTarget := rig.fx.seedRemoteFile(t, ctx, demoteDir.NodeID, "interrupt-demote.bin", twoChunks, false, true)
-	if err := rig.fx.st.SetDirectPin(ctx, pinnedParent.NodeID, false); err != nil {
-		t.Fatalf("clear pinnedParent initial pin: %v", err)
-	}
 
 	var (
 		unpinChunk1Once  sync.Once
@@ -622,5 +620,371 @@ func TestPinManager_ConcurrentRaceAndInspectBlocks(t *testing.T) {
 	}
 	if dirty, ancErr, pinned, err := rig.pm.inspectConcurrentEvictBlock(ctx, 999999); err != nil || dirty || ancErr != nil || pinned {
 		t.Fatalf("inspectConcurrentEvictBlock(missing) = (%v, %v, %v, %v)", dirty, ancErr, pinned, err)
+	}
+}
+
+func TestPinManager_PinReservesSpaceAcrossPendingPins(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	const gib = int64(1024 * 1024 * 1024)
+	// 4 GiB free with default 2 GiB reserve -> 2 GiB total usable pin headroom (INV-DATA-04).
+	rig := newPinTestRig(t, 16*1024*1024, 4*gib)
+	rig.hy.SetPaused(true)
+
+	seedMeta := func(name string, size int64, canDownload bool) store.Node {
+		t.Helper()
+		did := "meta-" + name
+		parentID := store.RootNodeID
+		n, err := rig.fx.st.UpsertNode(ctx, store.Node{
+			ParentID:    &parentID,
+			DriveID:     &did,
+			DriveName:   name,
+			MimeType:    "application/octet-stream",
+			Size:        size,
+			CanEdit:     true,
+			CanDownload: canDownload,
+			CanTrash:    true,
+		})
+		if err != nil {
+			t.Fatalf("UpsertNode(%s): %v", name, err)
+		}
+		return n
+	}
+
+	fileA := seedMeta("reserve-a.bin", 1536*1024*1024, true) // 1.5 GiB
+	fileB := seedMeta("reserve-b.bin", 1*gib, true)          // 1.0 GiB
+	noDownload := seedMeta("shared-nodl.bin", 5*gib, false)  // can_download=0 must not count
+
+	noDlRes, err := rig.pm.Pin(ctx, noDownload.NodeID)
+	if err != nil || noDlRes.EstimatedBytes != 0 {
+		t.Fatalf("Pin(can_download=0) = (%+v, %v), want EstimatedBytes=0", noDlRes, err)
+	}
+
+	resA, err := rig.pm.Pin(ctx, fileA.NodeID)
+	if err != nil || resA.EstimatedBytes != fileA.Size {
+		t.Fatalf("Pin(A 1.5 GiB) = (%+v, %v), want EstimatedBytes=%d", resA, err, fileA.Size)
+	}
+
+	// Pin B (1.0 GiB) must fail because pending A (1.5 GiB) + B (1.0 GiB) = 2.5 GiB > 2.0 GiB headroom.
+	if _, err := rig.pm.Pin(ctx, fileB.NodeID); !errors.Is(err, ErrLowDiskSpace) {
+		t.Fatalf("Pin(B 1.0 GiB while A pending) err = %v, want ErrLowDiskSpace", err)
+	}
+	if gotB, _ := rig.fx.st.GetNode(ctx, fileB.NodeID); gotB.DirectPin {
+		t.Fatal("fileB DirectPin set despite cross-pin ErrLowDiskSpace refusal")
+	}
+
+	// Unpinning A frees its reservation so Pin B now succeeds.
+	if _, err := rig.pm.Unpin(ctx, fileA.NodeID); err != nil {
+		t.Fatalf("Unpin(A): %v", err)
+	}
+	resB, err := rig.pm.Pin(ctx, fileB.NodeID)
+	if err != nil || resB.EstimatedBytes != fileB.Size {
+		t.Fatalf("Pin(B after Unpin A) = (%+v, %v), want EstimatedBytes=%d", resB, err, fileB.Size)
+	}
+	if _, err := rig.pm.Unpin(ctx, fileB.NodeID); err != nil {
+		t.Fatalf("Unpin(B): %v", err)
+	}
+
+	// Verify real hydration consumes reservation cleanly without double-counting written chunks against statfs.
+	const chunkPayloadLen = 24 * 1024
+	rig.avail.Store(DefaultPinReserveBytes + 32*1024)
+	hydA := rig.fx.seedRemoteFile(t, ctx, store.RootNodeID, "hyd-a.bin", deterministicPayload(chunkPayloadLen, 71), false, true)
+	hydB := rig.fx.seedRemoteFile(t, ctx, store.RootNodeID, "hyd-b.bin", deterministicPayload(chunkPayloadLen, 72), false, true)
+
+	if _, err := rig.pm.Pin(ctx, hydA.NodeID); err != nil {
+		t.Fatalf("Pin(hydA): %v", err)
+	}
+	if _, err := rig.pm.Pin(ctx, hydB.NodeID); !errors.Is(err, ErrLowDiskSpace) {
+		t.Fatalf("Pin(hydB before hydA hydrated) err = %v, want ErrLowDiskSpace", err)
+	}
+
+	rig.hy.SetPaused(false)
+	waitUntil(t, 5*time.Second, "hydA hydrated", func() bool {
+		ok, hErr := rig.fx.blobs.HasChunk(ctx, hydA.NodeID, 0)
+		return hErr == nil && ok
+	})
+	// Simulate disk space after hydA landed on disk with enough headroom for hydB alone (28 KiB >= 24 KiB).
+	rig.avail.Store(DefaultPinReserveBytes + 28*1024)
+	resHydB, err := rig.pm.Pin(ctx, hydB.NodeID)
+	if err != nil || resHydB.EstimatedBytes != chunkPayloadLen {
+		t.Fatalf("Pin(hydB after hydA hydrated) = (%+v, %v), want EstimatedBytes=%d", resHydB, err, chunkPayloadLen)
+	}
+}
+
+func TestPinManager_UnpinDefersRemovalWhileOpenAndCleansOnRelease(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Huge 64 MiB cache limit ensures normal LRU eviction will NOT touch 4 KiB files.
+	rig := newPinTestRig(t, 64*1024*1024, 10*1024*1024*1024)
+
+	assertReadableOffline := func(nodeID int64, want []byte) {
+		t.Helper()
+		assertHasChunks(t, ctx, rig.fx.blobs, nodeID, []bool{true})
+		got, err := rig.fx.blobs.ReadChunk(ctx, nodeID, 0, int64(len(want)))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("offline ReadChunk(%d) = (len=%d, err=%v), want exact %d-byte payload", nodeID, len(got), err, len(want))
+		}
+	}
+
+	// 1. Single-file Unpin while open defers removal and Evictor cleans on OnRelease even well below limitBytes.
+	singlePayload := deterministicPayload(4096, 81)
+	singleFile := rig.fx.seedRemoteFile(t, ctx, store.RootNodeID, "open-single.bin", singlePayload, false, true)
+	if _, err := rig.pm.Pin(ctx, singleFile.NodeID); err != nil {
+		t.Fatalf("Pin(singleFile): %v", err)
+	}
+	waitUntil(t, 5*time.Second, "singleFile hydrated", func() bool {
+		ok, err := rig.fx.blobs.HasChunk(ctx, singleFile.NodeID, 0)
+		return err == nil && ok
+	})
+
+	rig.ev.OnOpen(singleFile.NodeID)
+	resSingle, err := rig.pm.Unpin(ctx, singleFile.NodeID)
+	if err != nil || resSingle.KeptOpenCount != 1 || resSingle.RemovedCount != 0 || resSingle.FreedBytes != 0 {
+		t.Fatalf("Unpin(open singleFile) = (%+v, %v), want KeptOpenCount=1 RemovedCount=0", resSingle, err)
+	}
+	if got, _ := rig.fx.st.GetNode(ctx, singleFile.NodeID); got.DirectPin {
+		t.Fatal("singleFile retained DirectPin after Unpin")
+	}
+	if _, err := rig.ev.Evict(ctx); err != nil {
+		t.Fatalf("Evict while singleFile open: %v", err)
+	}
+	assertReadableOffline(singleFile.NodeID, singlePayload)
+
+	rig.ev.OnRelease(singleFile.NodeID)
+	waitUntil(t, 5*time.Second, "deferred singleFile removed on release", func() bool {
+		has, hErr := rig.fx.blobs.HasChunk(ctx, singleFile.NodeID, 0)
+		alloc, aErr := rig.fx.blobs.AllocatedBytes(singleFile.NodeID)
+		return hErr == nil && !has && aErr == nil && alloc == 0
+	})
+
+	// 2. Folder Unpin removes closed sibling immediately while deferring open sibling until OnRelease.
+	folder := rig.fx.seedDir(t, ctx, store.RootNodeID, "OpenFolder", false)
+	openPayload := deterministicPayload(4096, 82)
+	closedPayload := deterministicPayload(4096, 83)
+	openChild := rig.fx.seedRemoteFile(t, ctx, folder.NodeID, "open-child.bin", openPayload, false, true)
+	closedChild := rig.fx.seedRemoteFile(t, ctx, folder.NodeID, "closed-child.bin", closedPayload, false, true)
+	if _, err := rig.pm.Pin(ctx, folder.NodeID); err != nil {
+		t.Fatalf("Pin(folder): %v", err)
+	}
+	waitUntil(t, 5*time.Second, "folder children hydrated", func() bool {
+		ok1, e1 := rig.fx.blobs.HasChunk(ctx, openChild.NodeID, 0)
+		ok2, e2 := rig.fx.blobs.HasChunk(ctx, closedChild.NodeID, 0)
+		return e1 == nil && ok1 && e2 == nil && ok2
+	})
+
+	rig.ev.OnOpen(openChild.NodeID)
+	resFolder, err := rig.pm.Unpin(ctx, folder.NodeID)
+	if err != nil || resFolder.RemovedCount != 1 || resFolder.FreedBytes <= 0 || resFolder.KeptOpenCount != 1 {
+		t.Fatalf("Unpin(folder with open child) = (%+v, %v), want RemovedCount=1 KeptOpenCount=1", resFolder, err)
+	}
+	assertHasChunks(t, ctx, rig.fx.blobs, closedChild.NodeID, []bool{false})
+	assertReadableOffline(openChild.NodeID, openPayload)
+
+	rig.ev.OnRelease(openChild.NodeID)
+	waitUntil(t, 5*time.Second, "deferred openChild removed on release", func() bool {
+		has, hErr := rig.fx.blobs.HasChunk(ctx, openChild.NodeID, 0)
+		alloc, aErr := rig.fx.blobs.AllocatedBytes(openChild.NodeID)
+		return hErr == nil && !has && aErr == nil && alloc == 0
+	})
+
+	// 3. Re-pinning before OnRelease cancels deferred removal (single file and ancestor folder).
+	repinPayload := deterministicPayload(4096, 84)
+	repinFile := rig.fx.seedRemoteFile(t, ctx, store.RootNodeID, "repin-open.bin", repinPayload, false, true)
+	if _, err := rig.pm.Pin(ctx, repinFile.NodeID); err != nil {
+		t.Fatalf("Pin(repinFile): %v", err)
+	}
+	waitUntil(t, 5*time.Second, "repinFile hydrated", func() bool {
+		ok, err := rig.fx.blobs.HasChunk(ctx, repinFile.NodeID, 0)
+		return err == nil && ok
+	})
+	rig.ev.OnOpen(repinFile.NodeID)
+	if res, err := rig.pm.Unpin(ctx, repinFile.NodeID); err != nil || res.KeptOpenCount != 1 {
+		t.Fatalf("Unpin(open repinFile) = (%+v, %v), want KeptOpenCount=1", res, err)
+	}
+	if _, err := rig.pm.Pin(ctx, repinFile.NodeID); err != nil {
+		t.Fatalf("re-Pin(repinFile): %v", err)
+	}
+	rig.ev.OnRelease(repinFile.NodeID)
+	if _, err := rig.ev.Evict(ctx); err != nil {
+		t.Fatalf("Evict after re-Pin+OnRelease: %v", err)
+	}
+	assertReadableOffline(repinFile.NodeID, repinPayload)
+
+	// 4. Marking a deferred open file dirty before OnRelease protects it and clears deferral.
+	dirtyPayload := deterministicPayload(4096, 85)
+	dirtyOpen := rig.fx.seedRemoteFile(t, ctx, store.RootNodeID, "dirty-open.bin", dirtyPayload, false, true)
+	if _, err := rig.pm.Pin(ctx, dirtyOpen.NodeID); err != nil {
+		t.Fatalf("Pin(dirtyOpen): %v", err)
+	}
+	waitUntil(t, 5*time.Second, "dirtyOpen hydrated", func() bool {
+		ok, err := rig.fx.blobs.HasChunk(ctx, dirtyOpen.NodeID, 0)
+		return err == nil && ok
+	})
+	rig.ev.OnOpen(dirtyOpen.NodeID)
+	if res, err := rig.pm.Unpin(ctx, dirtyOpen.NodeID); err != nil || res.KeptOpenCount != 1 {
+		t.Fatalf("Unpin(dirtyOpen) = (%+v, %v), want KeptOpenCount=1", res, err)
+	}
+	if err := rig.fx.st.SetDirty(ctx, dirtyOpen.NodeID, true); err != nil {
+		t.Fatalf("SetDirty(dirtyOpen): %v", err)
+	}
+	rig.ev.OnRelease(dirtyOpen.NodeID)
+	if _, err := rig.ev.Evict(ctx); err != nil {
+		t.Fatalf("Evict after dirty+OnRelease: %v", err)
+	}
+	assertReadableOffline(dirtyOpen.NodeID, dirtyPayload)
+	if rig.ev.isOpenOrDeferred(dirtyOpen.NodeID) {
+		t.Fatal("expected deferred removal entry cleared for dirty closed file")
+	}
+}
+
+func TestPinManager_DemoteCancelAndUnpinEvictErrorStillWakeWorkers(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// 4 KiB cache limit so any demoted 8 KiB cached blob exceeds the limit and requires Evictor.
+	rig := newPinTestRig(t, 4096, 10*1024*1024*1024)
+	t.Cleanup(func() { rig.fx.blobs.SetEvictCheckpointHookForTest(nil) })
+
+	payload := deterministicPayload(8192, 91)
+	unpinnedDst := rig.fx.seedDir(t, ctx, store.RootNodeID, "WakeDst", false)
+
+	// Helper verifying canceled MoveNode demotion wait still wakes Hydrator and triggers Evictor.
+	runCanceledDemoteCase := func(name string, moveDir bool) {
+		t.Helper()
+		pinnedSrc := rig.fx.seedDir(t, ctx, store.RootNodeID, "WakeSrc-"+name, false)
+		parentID := pinnedSrc.NodeID
+		moveID := int64(0)
+		if moveDir {
+			sub := rig.fx.seedDir(t, ctx, pinnedSrc.NodeID, "WakeSub-"+name, false)
+			parentID = sub.NodeID
+			moveID = sub.NodeID
+		}
+		target := rig.fx.seedRemoteFile(t, ctx, parentID, "wake-"+name+".bin", payload, false, true)
+		if !moveDir {
+			moveID = target.NodeID
+		}
+
+		if _, err := rig.pm.Pin(ctx, pinnedSrc.NodeID); err != nil {
+			t.Fatalf("%s Pin(pinnedSrc): %v", name, err)
+		}
+		waitUntil(t, 5*time.Second, name+" hydrated before demote cancel", func() bool {
+			st := rig.hy.Status()
+			return st.State == HydrationIdle && st.HydratedFiles == 1 && st.PendingFiles == 0
+		})
+
+		passCanceled := make(chan struct{})
+		passDone := make(chan struct{})
+		var cancelOnce sync.Once
+		rig.hy.mu.Lock()
+		rig.hy.passCancel = func() { cancelOnce.Do(func() { close(passCanceled) }) }
+		rig.hy.passDone = passDone
+		rig.hy.mu.Unlock()
+		cleanupPass := func() {
+			rig.hy.mu.Lock()
+			if rig.hy.passDone == passDone {
+				rig.hy.passCancel = nil
+				rig.hy.passDone = nil
+			}
+			rig.hy.mu.Unlock()
+			select {
+			case <-passDone:
+			default:
+				close(passDone)
+			}
+		}
+		defer cleanupPass()
+
+		mvCtx, cancelMv := context.WithCancel(ctx)
+		mvErrCh := make(chan error, 1)
+		go func() {
+			_, err := rig.pm.MoveNode(mvCtx, moveID, unpinnedDst.NodeID)
+			mvErrCh <- err
+		}()
+
+		select {
+		case <-passCanceled:
+		case <-ctx.Done():
+			t.Fatalf("%s timed out waiting for MoveNode to interrupt hydrator pass", name)
+		}
+
+		hySeqBefore := rig.hy.worker.seq()
+		evSeqBefore := rig.ev.worker.seq()
+		cancelMv()
+
+		if mvErr := <-mvErrCh; !errors.Is(mvErr, context.Canceled) {
+			t.Fatalf("%s MoveNode err = %v, want context.Canceled", name, mvErr)
+		}
+		if rig.hy.worker.seq() <= hySeqBefore {
+			t.Fatalf("%s Hydrator was not woken after canceled MoveNode demotion", name)
+		}
+		if rig.ev.worker.seq() <= evSeqBefore {
+			t.Fatalf("%s Evictor was not triggered after canceled MoveNode demotion", name)
+		}
+
+		cleanupPass()
+		waitUntil(t, 5*time.Second, name+" hydrator refreshes count after canceled demote", func() bool {
+			st := rig.hy.Status()
+			return st.State == HydrationIdle && st.HydratedFiles == 0 && st.PendingFiles == 0
+		})
+		waitUntil(t, 5*time.Second, name+" evictor reclaimed demoted blob <= limit", func() bool {
+			cur, cErr := rig.ev.CleanUnpinnedAllocatedBytes(ctx)
+			return cErr == nil && cur <= rig.ev.LimitBytes()
+		})
+		assertHasChunks(t, ctx, rig.fx.blobs, target.NodeID, []bool{false})
+		if _, err := rig.pm.Unpin(ctx, pinnedSrc.NodeID); err != nil {
+			t.Fatalf("%s cleanup Unpin(pinnedSrc): %v", name, err)
+		}
+	}
+
+	runCanceledDemoteCase("file", false)
+	runCanceledDemoteCase("dir", true)
+
+	// Failed EvictCleanBlob during single-file and folder Unpin still wakes Hydrator.
+	simErr := errors.New("simulated evict checkpoint failure")
+	for _, isFolder := range []bool{false, true} {
+		label := "single"
+		targetID := int64(0)
+		failNodeID := int64(0)
+		if isFolder {
+			label = "folder"
+			d := rig.fx.seedDir(t, ctx, store.RootNodeID, "EvFailDir", false)
+			f := rig.fx.seedRemoteFile(t, ctx, d.NodeID, "ev-fail-child.bin", deterministicPayload(4096, 92), false, true)
+			targetID = d.NodeID
+			failNodeID = f.NodeID
+		} else {
+			f := rig.fx.seedRemoteFile(t, ctx, store.RootNodeID, "ev-fail-single.bin", deterministicPayload(4096, 93), false, true)
+			targetID = f.NodeID
+			failNodeID = f.NodeID
+		}
+
+		if _, err := rig.pm.Pin(ctx, targetID); err != nil {
+			t.Fatalf("%s Pin: %v", label, err)
+		}
+		waitUntil(t, 5*time.Second, label+" hydrated before evict error", func() bool {
+			st := rig.hy.Status()
+			return st.State == HydrationIdle && st.HydratedFiles == 1 && st.PendingFiles == 0
+		})
+
+		rig.fx.blobs.SetEvictCheckpointHookForTest(func(id int64) error {
+			if id == failNodeID {
+				return simErr
+			}
+			return nil
+		})
+		hySeqBefore := rig.hy.worker.seq()
+		_, unpinErr := rig.pm.Unpin(ctx, targetID)
+		rig.fx.blobs.SetEvictCheckpointHookForTest(nil)
+		if !errors.Is(unpinErr, simErr) {
+			t.Fatalf("%s Unpin err = %v, want %v", label, unpinErr, simErr)
+		}
+		if rig.hy.worker.seq() <= hySeqBefore {
+			t.Fatalf("%s Hydrator was not woken after failed EvictCleanBlob", label)
+		}
+		waitUntil(t, 5*time.Second, label+" hydrator refreshes count after failed evict", func() bool {
+			st := rig.hy.Status()
+			return st.State == HydrationIdle && st.HydratedFiles == 0 && st.PendingFiles == 0
+		})
 	}
 }
