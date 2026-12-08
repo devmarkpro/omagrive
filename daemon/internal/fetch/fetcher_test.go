@@ -83,10 +83,9 @@ func seedRemoteFile(t *testing.T, st *store.Store, driveID, name string, size in
 	return seedNodeFull(t, st, driveID, name, size, canEdit, canDownload, "", "")
 }
 
-func seedNodeFull(t *testing.T, st *store.Store, driveID, name string, size int64, canEdit, canDownload bool, rev, md5 string) store.Node {
-	t.Helper()
+func seedRevisionedNode(ctx context.Context, st *store.Store, driveID, name string, size int64, canEdit, canDownload bool, rev, md5 string) (store.Node, error) {
 	rootID := store.RootNodeID
-	n, err := st.UpsertNode(context.Background(), store.Node{
+	return st.UpsertNode(ctx, store.Node{
 		ParentID:         &rootID,
 		DriveID:          &driveID,
 		DriveName:        name,
@@ -99,6 +98,11 @@ func seedNodeFull(t *testing.T, st *store.Store, driveID, name string, size int6
 		RemoteRevisionID: rev,
 		RemoteMD5:        md5,
 	})
+}
+
+func seedNodeFull(t *testing.T, st *store.Store, driveID, name string, size int64, canEdit, canDownload bool, rev, md5 string) store.Node {
+	t.Helper()
+	n, err := seedRevisionedNode(context.Background(), st, driveID, name, size, canEdit, canDownload, rev, md5)
 	if err != nil {
 		t.Fatalf("UpsertNode(%q %s): %v", driveID, rev, err)
 	}
@@ -761,11 +765,14 @@ func TestFetcher_MultiChunkReadFailsOnMidReadRevisionChange(t *testing.T) {
 	var st *store.Store
 	var blobs *store.BlobStore
 
-	dl := stubRangeDownloader(func(_ context.Context, _ string, start, end int64) ([]byte, error) {
+	dl := stubRangeDownloader(func(dlCtx context.Context, _ string, start, end int64) ([]byte, error) {
 		if start == store.ChunkSize {
-			revB := upsertRevisionedFile(t, st, "drv-multi-rev", "multi.bin", totalSize, "rev-B", "md5-B")
-			if err := blobs.WriteChunk(context.Background(), revB.NodeID, 1, deterministicBytes(99, store.ChunkSize, 512)); err != nil {
-				t.Fatalf("seed revB chunk 1: %v", err)
+			revB, err := seedRevisionedNode(dlCtx, st, "drv-multi-rev", "multi.bin", totalSize, true, true, "rev-B", "md5-B")
+			if err != nil {
+				return nil, fmt.Errorf("UpsertNode rev B: %w", err)
+			}
+			if err := blobs.WriteChunk(dlCtx, revB.NodeID, 1, deterministicBytes(99, store.ChunkSize, 512)); err != nil {
+				return nil, fmt.Errorf("WriteChunk rev B chunk 1: %w", err)
 			}
 		}
 		return deterministicBytes(99, start, end-start+1), nil
@@ -779,8 +786,10 @@ func TestFetcher_MultiChunkReadFailsOnMidReadRevisionChange(t *testing.T) {
 		t.Fatalf("seed revA chunk 0: %v", err)
 	}
 
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel1()
 	buf := make([]byte, 128)
-	n, err := f.ReadAt(context.Background(), revA, buf, store.ChunkSize-64)
+	n, err := f.ReadAt(ctx1, revA, buf, store.ChunkSize-64)
 	if n != 64 || !errors.Is(err, store.ErrStaleNodeVersion) || !errors.Is(err, syscall.EIO) {
 		t.Fatalf("mid-read rev change ReadAt = (%d, %v), want (64, ErrStaleNodeVersion + EIO)", n, err)
 	}
@@ -789,7 +798,9 @@ func TestFetcher_MultiChunkReadFailsOnMidReadRevisionChange(t *testing.T) {
 	if err := blobs.WriteChunk(context.Background(), revA.NodeID, 0, deterministicBytes(99, 0, store.ChunkSize)); err != nil {
 		t.Fatalf("seed revB chunk 0: %v", err)
 	}
-	if n2, err2 := f.ReadAt(context.Background(), revA, buf, store.ChunkSize-64); n2 != 0 || !errors.Is(err2, store.ErrStaleNodeVersion) || !errors.Is(err2, syscall.EIO) {
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel2()
+	if n2, err2 := f.ReadAt(ctx2, revA, buf, store.ChunkSize-64); n2 != 0 || !errors.Is(err2, store.ErrStaleNodeVersion) || !errors.Is(err2, syscall.EIO) {
 		t.Fatalf("cached stale revA ReadAt = (%d, %v), want (0, ErrStaleNodeVersion + EIO)", n2, err2)
 	}
 }
