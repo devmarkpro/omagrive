@@ -31,6 +31,8 @@ type UploadNotifier interface {
 	Notify()
 }
 
+const defaultEnqueueRetryInterval = 250 * time.Millisecond
+
 type mountState struct {
 	store          *store.Store
 	reader         ContentReader
@@ -44,6 +46,14 @@ type mountState struct {
 	openWriteMu        sync.Mutex
 	openWriteCounts    map[int64]int
 	pendingDirtyUpload map[int64]bool
+
+	enqueueRetryInterval time.Duration
+	retryMu              sync.Mutex
+	retryStarted         bool
+	retryStopped         bool
+	retryStopCh          chan struct{}
+	retryWakeCh          chan struct{}
+	retryWG              sync.WaitGroup
 }
 
 func newMountState(opts MountOptions, logger *slog.Logger) *mountState {
@@ -63,17 +73,37 @@ func newMountState(opts MountOptions, logger *slog.Logger) *mountState {
 		debounce = 0
 	}
 	return &mountState{
-		store:              opts.Store,
-		reader:             opts.Reader,
-		blobs:              opts.Blobs,
-		hydrator:           hydrator,
-		handles:            opts.HandleTracker,
-		notifier:           opts.UploadNotifier,
-		uploadDebounce:     debounce,
-		logger:             logger,
-		openWriteCounts:    make(map[int64]int),
-		pendingDirtyUpload: make(map[int64]bool),
+		store:                opts.Store,
+		reader:               opts.Reader,
+		blobs:                opts.Blobs,
+		hydrator:             hydrator,
+		handles:              opts.HandleTracker,
+		notifier:             opts.UploadNotifier,
+		uploadDebounce:       debounce,
+		logger:               logger,
+		openWriteCounts:      make(map[int64]int),
+		pendingDirtyUpload:   make(map[int64]bool),
+		enqueueRetryInterval: defaultEnqueueRetryInterval,
+		retryStopCh:          make(chan struct{}),
+		retryWakeCh:          make(chan struct{}, 1),
 	}
+}
+
+func (s *mountState) stop() {
+	if s == nil {
+		return
+	}
+	s.retryMu.Lock()
+	if s.retryStopped {
+		s.retryMu.Unlock()
+		return
+	}
+	s.retryStopped = true
+	if s.retryStopCh != nil {
+		close(s.retryStopCh)
+	}
+	s.retryMu.Unlock()
+	s.retryWG.Wait()
 }
 
 func (s *mountState) incOpenWrite(nodeID int64) {
@@ -118,14 +148,115 @@ func (s *mountState) notifyUpload() {
 	}
 }
 
-func (s *mountState) scheduleNodeUpload(ctx context.Context, nodeID int64) {
-	if _, err := s.store.EnqueueOrCoalesceContentUpload(ctx, nodeID, s.uploadDebounce); err != nil {
-		if !errors.Is(err, store.ErrNotFound) {
-			s.logger.Warn("enqueue debounced upload failed", "node_id", nodeID, "error", err)
+func (s *mountState) ensureEnqueueRetryLoop() {
+	s.retryMu.Lock()
+	if !s.retryStopped && !s.retryStarted && s.retryStopCh != nil {
+		s.retryStarted = true
+		s.retryWG.Add(1)
+		go s.runEnqueueRetryLoop()
+	}
+	stopped := s.retryStopped
+	s.retryMu.Unlock()
+	if !stopped && s.retryWakeCh != nil {
+		select {
+		case s.retryWakeCh <- struct{}{}:
+		default:
 		}
-		return
+	}
+}
+
+func (s *mountState) hasPendingRetryNodes() bool {
+	s.openWriteMu.Lock()
+	defer s.openWriteMu.Unlock()
+	for id, dirty := range s.pendingDirtyUpload {
+		if dirty && s.openWriteCounts[id] == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *mountState) retryPendingEnqueues(ctx context.Context) {
+	s.openWriteMu.Lock()
+	var ids []int64
+	for id, dirty := range s.pendingDirtyUpload {
+		if dirty && s.openWriteCounts[id] == 0 {
+			delete(s.pendingDirtyUpload, id)
+			ids = append(ids, id)
+		}
+	}
+	s.openWriteMu.Unlock()
+
+	for i, id := range ids {
+		select {
+		case <-s.retryStopCh:
+			s.openWriteMu.Lock()
+			for _, rem := range ids[i:] {
+				s.pendingDirtyUpload[rem] = true
+			}
+			s.openWriteMu.Unlock()
+			return
+		default:
+		}
+		_ = s.enqueueDirtyUpload(ctx, id, false)
+	}
+}
+
+func (s *mountState) runEnqueueRetryLoop() {
+	defer s.retryWG.Done()
+	interval := s.enqueueRetryInterval
+	if interval <= 0 {
+		interval = defaultEnqueueRetryInterval
+	}
+	for {
+		if !s.hasPendingRetryNodes() {
+			select {
+			case <-s.retryStopCh:
+				return
+			case <-s.retryWakeCh:
+			}
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-s.retryStopCh:
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		select {
+		case <-s.retryStopCh:
+			return
+		default:
+		}
+		ctx, cancel := newDetachedTimeout(5 * time.Second)
+		s.retryPendingEnqueues(ctx)
+		cancel()
+	}
+}
+
+func (s *mountState) enqueueDirtyUpload(ctx context.Context, nodeID int64, wakeRetry bool) bool {
+	if s.store == nil {
+		return true
+	}
+	if _, err := s.store.EnqueueOrCoalesceContentUpload(ctx, nodeID, s.uploadDebounce); err != nil {
+		if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrIsDir) || errors.Is(err, store.ErrPermission) {
+			return true
+		}
+		s.logger.Warn("enqueue debounced upload failed", "node_id", nodeID, "error", err)
+		s.openWriteMu.Lock()
+		s.pendingDirtyUpload[nodeID] = true
+		s.openWriteMu.Unlock()
+		if wakeRetry {
+			s.ensureEnqueueRetryLoop()
+		}
+		return false
 	}
 	s.notifyUpload()
+	return true
+}
+
+func (s *mountState) scheduleNodeUpload(ctx context.Context, nodeID int64) bool {
+	return s.enqueueDirtyUpload(ctx, nodeID, true)
 }
 
 func (s *mountState) hydrateForWrite(ctx context.Context, node store.Node) error {
@@ -135,11 +266,15 @@ func (s *mountState) hydrateForWrite(ctx context.Context, node store.Node) error
 	return s.hydrator.HydrateForWrite(ctx, node)
 }
 
+func newDetachedTimeout(d time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), d)
+}
+
 func releaseContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	if ctx != nil && ctx.Err() == nil {
-		return ctx, func() {}
+	if ctx != nil {
+		return context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	}
-	return context.WithTimeout(context.Background(), 5*time.Second)
+	return newDetachedTimeout(5 * time.Second)
 }
 
 func (d *DriveNode) fillNodeAttr(n store.Node, out *fuse.Attr) syscall.Errno {
@@ -409,14 +544,9 @@ func (d *DriveNode) Setattr(ctx context.Context, fh gofusefs.FileHandle, in *fus
 	}
 	if hasMTime {
 		mtimeNano := mtime.UnixNano()
-		updated, err := d.state.store.UpdateNodeMTime(ctx, node.NodeID, mtimeNano, !hasSize)
+		updated, err := d.state.blobs.UpdateNodeMTimeSynced(ctx, node.NodeID, mtimeNano, !hasSize)
 		if err != nil {
 			return mapWriteErrno(ctx, err)
-		}
-		if !updated.IsDir {
-			if err := d.state.blobs.SetLocalBlobMTime(ctx, node.NodeID, mtimeNano); err != nil {
-				return mapWriteErrno(ctx, err)
-			}
 		}
 		node = updated
 	}

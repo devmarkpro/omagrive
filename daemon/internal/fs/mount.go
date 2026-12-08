@@ -65,6 +65,7 @@ type MountOptions struct {
 type MountedFS struct {
 	mountpoint string
 	store      *store.Store
+	state      *mountState
 	server     *fuse.Server
 	logger     *slog.Logger
 
@@ -206,7 +207,8 @@ func Mount(ctx context.Context, opts MountOptions) (*MountedFS, error) {
 	if _, err := opts.Store.GetNode(ctx, store.RootNodeID); err != nil {
 		return nil, fmt.Errorf("load root node: %w", err)
 	}
-	rootNode := newDriveNode(store.RootNodeID, newMountState(opts, logger))
+	mState := newMountState(opts, logger)
+	rootNode := newDriveNode(store.RootNodeID, mState)
 	uid, gid := currentUIDGID()
 	entryTimeout := time.Second
 	attrTimeout := time.Second
@@ -284,6 +286,7 @@ func Mount(ctx context.Context, opts MountOptions) (*MountedFS, error) {
 	m := &MountedFS{
 		mountpoint: cleanMount,
 		store:      opts.Store,
+		state:      mState,
 		server:     server,
 		logger:     logger,
 		flushStop:  make(chan struct{}),
@@ -376,6 +379,7 @@ func (m *MountedFS) Unmount(ctx context.Context) error {
 	if err := unmountServerWithFallback(ctx, m.mountpoint, m.server); err != nil {
 		return err
 	}
+	m.state.stop()
 	m.unmounted = true
 	return nil
 }

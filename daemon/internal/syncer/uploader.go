@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net/http"
 	"sync"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/devmarkpro/omagrive/daemon/internal/config"
 	"github.com/devmarkpro/omagrive/daemon/internal/drive"
 	"github.com/devmarkpro/omagrive/daemon/internal/store"
+	"google.golang.org/api/googleapi"
 )
 
 const (
@@ -26,7 +28,8 @@ const (
 
 // DriveWriter is the narrow Google Drive write API surface used by Uploader.
 type DriveWriter interface {
-	CreateFolder(ctx context.Context, parentDriveID, name string, modifiedTimeNano int64) (drive.FileMeta, error)
+	GenerateFileID(ctx context.Context) (string, error)
+	CreateFolder(ctx context.Context, parentDriveID, name string, modifiedTimeNano int64, pregeneratedID string) (drive.FileMeta, error)
 	CreateFileResumable(ctx context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error)
 	UpdateFileResumable(ctx context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error)
 	PatchFileMetadata(ctx context.Context, driveID string, patch drive.MetadataPatch) (drive.FileMeta, error)
@@ -68,6 +71,10 @@ type utimensOpPayload struct {
 	MTime int64 `json:"mtime"`
 }
 
+type createDirOpPayload struct {
+	PregeneratedID string `json:"pregenerated_id,omitempty"`
+}
+
 type metadataOpPayload struct {
 	Name            *string  `json:"name,omitempty"`
 	AddParents      []string `json:"add_parents,omitempty"`
@@ -93,14 +100,15 @@ type Uploader struct {
 
 	wakeCh chan struct{}
 
-	mu            sync.Mutex
-	running       bool
-	paused        bool
-	authBlocked   bool
-	lastError     string
-	lastSuccessAt time.Time
-	cancel        context.CancelFunc
-	wg            sync.WaitGroup
+	mu                    sync.Mutex
+	running               bool
+	paused                bool
+	authBlocked           bool
+	lastError             string
+	lastSuccessAt         time.Time
+	cancel                context.CancelFunc
+	done                  chan struct{}
+	onAfterEmptyListReady func()
 }
 
 // NewUploader validates required dependencies and constructs an Uploader.
@@ -167,12 +175,13 @@ func (u *Uploader) Start(ctx context.Context) error {
 		return errors.New("uploader already running")
 	}
 	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
 	u.running = true
 	u.cancel = cancel
-	u.wg.Add(1)
+	u.done = done
 	u.mu.Unlock()
 
-	go u.runLoop(runCtx)
+	go u.runLoop(runCtx, done)
 	u.Notify()
 	return nil
 }
@@ -181,12 +190,15 @@ func (u *Uploader) Start(ctx context.Context) error {
 func (u *Uploader) Stop() {
 	u.mu.Lock()
 	cancel := u.cancel
+	done := u.done
 	u.cancel = nil
 	u.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-	u.wg.Wait()
+	if done != nil {
+		<-done
+	}
 }
 
 // Notify wakes the upload worker cleanly without blocking.
@@ -241,13 +253,16 @@ func (u *Uploader) Status(ctx context.Context) UploadStatus {
 	return st
 }
 
-func (u *Uploader) runLoop(ctx context.Context) {
+func (u *Uploader) runLoop(ctx context.Context, done chan struct{}) {
 	defer func() {
 		u.mu.Lock()
-		u.running = false
-		u.cancel = nil
+		if u.done == done {
+			u.running = false
+			u.cancel = nil
+			u.done = nil
+		}
 		u.mu.Unlock()
-		u.wg.Done()
+		close(done)
 	}()
 
 	var timer *time.Timer
@@ -318,8 +333,20 @@ func (u *Uploader) step(ctx context.Context) (time.Duration, bool) {
 	}
 
 	if len(ops) == 0 {
+		if u.onAfterEmptyListReady != nil {
+			u.onAfterEmptyListReady()
+		}
 		nextAt, hasNext, nextErr := u.store.NextUploadRetryAt(ctx)
-		if nextErr != nil || !hasNext || nextAt == math.MaxInt64 {
+		if nextErr != nil {
+			if ctx.Err() != nil {
+				return 0, true
+			}
+			safeMsg := config.RedactString(nextErr.Error())
+			u.setLastError(safeMsg)
+			u.logger.Warn("lookup next upload retry time failed", "error", safeMsg)
+			return u.baseBackoff, true
+		}
+		if !hasNext || nextAt == math.MaxInt64 {
 			return 0, true
 		}
 		delay := time.Duration(nextAt - u.now().UnixNano())
@@ -378,14 +405,18 @@ func (u *Uploader) handleOpError(ctx context.Context, op store.UploadOp, err err
 	}
 
 	if drive.IsTerminalDriveError(err) {
-		_ = u.store.RecordUploadFailure(ctx, op.OpID, math.MaxInt64, safeMsg)
+		if stopBatch, waitDur, done := u.persistUploadFailure(ctx, op, math.MaxInt64, safeMsg, true); done {
+			return stopBatch, waitDur
+		}
 		u.logger.Error("terminal drive upload error", "op_id", op.OpID, "op_type", op.OpType, "error", safeMsg)
 		return false, 0
 	}
 
 	backoff := u.retryBackoff(op.Attempts)
 	nextRetry := u.now().Add(backoff).UnixNano()
-	_ = u.store.RecordUploadFailure(ctx, op.OpID, nextRetry, safeMsg)
+	if stopBatch, waitDur, done := u.persistUploadFailure(ctx, op, nextRetry, safeMsg, false); done {
+		return stopBatch, waitDur
+	}
 	u.logger.Warn("upload attempt failed, scheduling retry", "op_id", op.OpID, "op_type", op.OpType, "retry_in", backoff, "error", safeMsg)
 
 	if errors.Is(err, drive.ErrOffline) && u.offline != nil {
@@ -395,6 +426,21 @@ func (u *Uploader) handleOpError(ctx context.Context, op store.UploadOp, err err
 		return true, backoff
 	}
 	return false, 0
+}
+
+func (u *Uploader) persistUploadFailure(ctx context.Context, op store.UploadOp, retryAt int64, safeMsg string, terminal bool) (bool, time.Duration, bool) {
+	cCtx, cancel := commitResultContext(ctx)
+	defer cancel()
+	if recErr := u.store.RecordUploadFailure(cCtx, op.OpID, retryAt, safeMsg); recErr != nil {
+		if errors.Is(recErr, store.ErrNotFound) {
+			return false, 0, true
+		}
+		recMsg := config.RedactString(recErr.Error())
+		u.setLastError(recMsg)
+		u.logger.Warn("record upload failure failed", "op_id", op.OpID, "op_type", op.OpType, "terminal", terminal, "error", recMsg)
+		return true, u.baseBackoff, true
+	}
+	return false, 0, false
 }
 
 func (u *Uploader) retryBackoff(attempts int) time.Duration {
@@ -418,25 +464,52 @@ func (u *Uploader) setLastError(msg string) {
 	u.mu.Unlock()
 }
 
+func newDetachedTimeout(d time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), d)
+}
+
 func commitResultContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	if ctx != nil && ctx.Err() == nil {
-		return ctx, func() {}
+	if ctx != nil {
+		return context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	}
-	return context.WithTimeout(context.Background(), 5*time.Second)
+	return newDetachedTimeout(5 * time.Second)
+}
+
+func (u *Uploader) cleanupSnapshots(opID int64) {
+	if u.blobs != nil {
+		_ = u.blobs.RemoveUploadSnapshots(opID)
+	}
 }
 
 func (u *Uploader) completeOpPostDrive(ctx context.Context, opID int64) error {
 	cCtx, cancel := commitResultContext(ctx)
 	defer cancel()
-	return u.store.CompleteUploadOp(cCtx, opID)
+	if err := u.store.CompleteUploadOp(cCtx, opID); err != nil {
+		return err
+	}
+	u.cleanupSnapshots(opID)
+	return nil
 }
 
 func (u *Uploader) refreshOrCompleteStaleNodeOp(ctx context.Context, nodeID, opID int64) error {
-	_, err := u.store.EnqueueOrCoalesceContentUpload(ctx, nodeID, 0)
+	cCtx, cancel := commitResultContext(ctx)
+	defer cancel()
+	_, err := u.store.EnqueueOrCoalesceContentUpload(cCtx, nodeID, 0)
 	if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrIsDir) || errors.Is(err, store.ErrPermission) {
-		return u.store.CompleteUploadOp(ctx, opID)
+		err = u.store.CompleteUploadOp(cCtx, opID)
+	}
+	if err == nil {
+		u.cleanupSnapshots(opID)
 	}
 	return err
+}
+
+func isConflictDriveError(err error) bool {
+	if errors.Is(err, drive.ErrConflict) {
+		return true
+	}
+	var gErr *googleapi.Error
+	return errors.As(err, &gErr) && gErr.Code == http.StatusConflict
 }
 
 func (u *Uploader) processOp(ctx context.Context, op store.UploadOp) error {
@@ -458,19 +531,43 @@ func (u *Uploader) processOp(ctx context.Context, op store.UploadOp) error {
 	}
 }
 
+func (u *Uploader) ensureCreateDirPregeneratedID(ctx context.Context, op store.UploadOp) (string, error) {
+	var payload createDirOpPayload
+	if op.PayloadJSON != "" && op.PayloadJSON != "{}" {
+		if err := json.Unmarshal([]byte(op.PayloadJSON), &payload); err == nil && payload.PregeneratedID != "" {
+			return payload.PregeneratedID, nil
+		}
+	}
+	id, err := u.drive.GenerateFileID(ctx)
+	if err != nil {
+		return "", err
+	}
+	if id == "" {
+		return "", nil
+	}
+	raw, err := json.Marshal(createDirOpPayload{PregeneratedID: id})
+	if err != nil {
+		return "", fmt.Errorf("marshal create folder payload: %w", err)
+	}
+	if err := u.store.UpdateUploadPayloadJSON(ctx, op.OpID, string(raw)); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
 func (u *Uploader) processCreateOp(ctx context.Context, op store.UploadOp) error {
 	if op.NodeID == nil {
-		return u.store.CompleteUploadOp(ctx, op.OpID)
+		return u.completeOpPostDrive(ctx, op.OpID)
 	}
 	node, err := u.store.GetNode(ctx, *op.NodeID)
 	if errors.Is(err, store.ErrNotFound) || (err == nil && node.Trashed) {
-		return u.store.CompleteUploadOp(ctx, op.OpID)
+		return u.completeOpPostDrive(ctx, op.OpID)
 	}
 	if err != nil {
 		return err
 	}
 	if node.DriveID != nil && *node.DriveID != "" {
-		return u.store.CompleteUploadOp(ctx, op.OpID)
+		return u.completeOpPostDrive(ctx, op.OpID)
 	}
 	if !node.IsDir && node.Generation != op.OpGeneration {
 		return u.refreshOrCompleteStaleNodeOp(ctx, node.NodeID, op.OpID)
@@ -481,7 +578,7 @@ func (u *Uploader) processCreateOp(ctx context.Context, op store.UploadOp) error
 		return err
 	}
 	if parentMissing {
-		return u.store.CompleteUploadOp(ctx, op.OpID)
+		return u.completeOpPostDrive(ctx, op.OpID)
 	}
 	if parentDriveID == "" {
 		return errors.New("parent folder missing remote drive_id")
@@ -490,9 +587,28 @@ func (u *Uploader) processCreateOp(ctx context.Context, op store.UploadOp) error
 	name := effectiveNodeName(node)
 	if node.IsDir {
 		opMTime := node.MTime
-		meta, err := u.drive.CreateFolder(ctx, parentDriveID, name, opMTime)
-		if err != nil {
-			return err
+		pregenID, idErr := u.ensureCreateDirPregeneratedID(ctx, op)
+		if idErr != nil {
+			return idErr
+		}
+		meta, createErr := u.drive.CreateFolder(ctx, parentDriveID, name, opMTime, pregenID)
+		if createErr != nil {
+			if pregenID != "" && isConflictDriveError(createErr) {
+				existing, getErr := u.drive.GetFileMeta(ctx, pregenID)
+				if getErr == nil {
+					if existing.MimeType != drive.MimeTypeFolder || existing.Trashed {
+						return fmt.Errorf("%w: pregenerated folder id %s invalid (mime=%q trashed=%v)", createErr, pregenID, existing.MimeType, existing.Trashed)
+					}
+					if existing.ID == "" {
+						existing.ID = pregenID
+					}
+					meta = existing
+					createErr = nil
+				}
+			}
+			if createErr != nil {
+				return createErr
+			}
 		}
 		cCtx, cancel := commitResultContext(ctx)
 		defer cancel()
@@ -509,11 +625,11 @@ func (u *Uploader) processCreateOp(ctx context.Context, op store.UploadOp) error
 
 func (u *Uploader) processUpdateOp(ctx context.Context, op store.UploadOp) error {
 	if op.NodeID == nil {
-		return u.store.CompleteUploadOp(ctx, op.OpID)
+		return u.completeOpPostDrive(ctx, op.OpID)
 	}
 	node, err := u.store.GetNode(ctx, *op.NodeID)
 	if errors.Is(err, store.ErrNotFound) || (err == nil && (node.Trashed || node.IsDir)) {
-		return u.store.CompleteUploadOp(ctx, op.OpID)
+		return u.completeOpPostDrive(ctx, op.OpID)
 	}
 	if err != nil {
 		return err
@@ -524,7 +640,7 @@ func (u *Uploader) processUpdateOp(ctx context.Context, op store.UploadOp) error
 	if node.Generation != op.OpGeneration {
 		return u.refreshOrCompleteStaleNodeOp(ctx, node.NodeID, op.OpID)
 	}
-	return u.uploadContentOp(ctx, op, node, "", effectiveNodeName(node), false)
+	return u.uploadContentOp(ctx, op, node, "", "", false)
 }
 
 func (u *Uploader) uploadContentOp(
@@ -535,10 +651,13 @@ func (u *Uploader) uploadContentOp(
 	name string,
 	isCreate bool,
 ) error {
-	f, size, err := u.blobs.OpenLocalBlobForUpload(ctx, node.NodeID)
+	f, size, err := u.blobs.OpenLocalBlobForUpload(ctx, node.NodeID, op.OpID, op.OpGeneration)
 	if err != nil {
+		if errors.Is(err, store.ErrStaleNodeVersion) {
+			return u.refreshOrCompleteStaleNodeOp(ctx, node.NodeID, op.OpID)
+		}
 		if errors.Is(err, store.ErrNotFound) {
-			return u.store.CompleteUploadOp(ctx, op.OpID)
+			return u.completeOpPostDrive(ctx, op.OpID)
 		}
 		return err
 	}
@@ -592,6 +711,7 @@ func (u *Uploader) uploadContentOp(
 	if err != nil {
 		return err
 	}
+	u.cleanupSnapshots(op.OpID)
 	if !staleOrSuperseded && u.evictor != nil {
 		u.evictor.Trigger()
 	}

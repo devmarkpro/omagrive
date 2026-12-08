@@ -214,8 +214,40 @@ func isTransient403ReasonString(reason string) bool {
 	}
 }
 
-// CreateFolder creates a Drive folder under parentDriveID (or "root" when empty).
-func (c *Client) CreateFolder(ctx context.Context, parentDriveID, name string, modifiedTimeNano int64) (FileMeta, error) {
+// GenerateFileID pre-allocates a globally unique Drive file/folder ID so
+// retried folder creations can safely reconcile 409 conflicts by ID.
+func (c *Client) GenerateFileID(ctx context.Context) (string, error) {
+	if ctx == nil {
+		return "", errors.New("generate file id: context must not be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	var resp *drive.GeneratedIds
+	if err := c.doAPI(ctx, func(callCtx context.Context) error {
+		ids, err := c.svc.Files.GenerateIds().
+			Count(1).
+			Space("drive").
+			Fields("ids").
+			Context(callCtx).
+			Do()
+		if err != nil {
+			return err
+		}
+		resp = ids
+		return nil
+	}); err != nil {
+		return "", wrapWriteDriveError("drive files.generateIds", err)
+	}
+	if resp == nil || len(resp.Ids) == 0 || strings.TrimSpace(resp.Ids[0]) == "" {
+		return "", errors.New("drive files.generateIds returned no IDs")
+	}
+	return strings.TrimSpace(resp.Ids[0]), nil
+}
+
+// CreateFolder creates a Drive folder under parentDriveID (or "root" when empty),
+// optionally assigning a caller-supplied pregeneratedID for idempotent retries.
+func (c *Client) CreateFolder(ctx context.Context, parentDriveID, name string, modifiedTimeNano int64, pregeneratedID string) (FileMeta, error) {
 	if ctx == nil {
 		return FileMeta{}, errors.New("create folder: context must not be nil")
 	}
@@ -234,6 +266,9 @@ func (c *Client) CreateFolder(ctx context.Context, parentDriveID, name string, m
 		Name:     name,
 		MimeType: MimeTypeFolder,
 		Parents:  []string{parent},
+	}
+	if cleanPregen := strings.TrimSpace(pregeneratedID); cleanPregen != "" {
+		reqFile.Id = cleanPregen
 	}
 	if modifiedTimeNano > 0 {
 		reqFile.ModifiedTime = time.Unix(0, modifiedTimeNano).UTC().Format(time.RFC3339Nano)
@@ -405,25 +440,41 @@ func (c *Client) HasNonTrashedChildren(ctx context.Context, folderDriveID string
 	escaped := strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(cleanID)
 	query := fmt.Sprintf("'%s' in parents and trashed = false", escaped)
 
-	var list *drive.FileList
-	if err := c.doAPI(ctx, func(callCtx context.Context) error {
-		resp, err := c.svc.Files.List().
-			Q(query).
-			PageSize(1).
-			Fields("files(id)").
-			SupportsAllDrives(false).
-			IncludeItemsFromAllDrives(false).
-			Context(callCtx).
-			Do()
-		if err != nil {
-			return err
+	pageToken := ""
+	for {
+		var list *drive.FileList
+		token := pageToken
+		if err := c.doAPI(ctx, func(callCtx context.Context) error {
+			call := c.svc.Files.List().
+				Q(query).
+				PageSize(1).
+				Fields("nextPageToken, files(id)").
+				SupportsAllDrives(false).
+				IncludeItemsFromAllDrives(false).
+				Context(callCtx)
+			if token != "" {
+				call = call.PageToken(token)
+			}
+			resp, err := call.Do()
+			if err != nil {
+				return err
+			}
+			list = resp
+			return nil
+		}); err != nil {
+			return false, fmt.Errorf("drive files.list children(%q): %w", cleanID, err)
 		}
-		list = resp
-		return nil
-	}); err != nil {
-		return false, fmt.Errorf("drive files.list children(%q): %w", cleanID, err)
+		if list == nil {
+			return false, nil
+		}
+		if len(list.Files) > 0 {
+			return true, nil
+		}
+		if list.NextPageToken == "" {
+			return false, nil
+		}
+		pageToken = list.NextPageToken
 	}
-	return list != nil && len(list.Files) > 0, nil
 }
 
 func validateDriveIDArg(opName, driveID string) (string, error) {

@@ -927,7 +927,7 @@ func TestFUSE_INV_STORE_03_DirtyAndOpenWriteLiveGetAttr(t *testing.T) {
 	dl := fakeRangeFunc(func(context.Context, string, int64, int64) ([]byte, error) {
 		return nil, errors.New("unexpected download")
 	})
-	mnt, st, _ := mountWritableTestFS(t, dl, nil)
+	mnt, st, blobs := mountWritableTestFS(t, dl, nil)
 
 	rootID := store.RootNodeID
 	drvID := "drv-online-only"
@@ -951,6 +951,27 @@ func TestFUSE_INV_STORE_03_DirtyAndOpenWriteLiveGetAttr(t *testing.T) {
 	}
 	if onlineStat.Size != 1025 || onlineStat.Blocks != 3 {
 		t.Fatalf("online-only stat = (size=%d blocks=%d), want (1025, 3)", onlineStat.Size, onlineStat.Blocks)
+	}
+
+	// Dirty blob with distinct size and mtime overrides stale SQLite size/mtime in Getattr.
+	const blobMTimeSec = int64(1700000999)
+	dirtyNode, err := st.CreateLocalNode(ctx, rootID, "dirty.bin", false, 1700000100_000000000, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode dirty.bin: %v", err)
+	}
+	if _, _, err := blobs.WriteLocalAt(ctx, dirtyNode.NodeID, bytes.Repeat([]byte("D"), 2048), 0, blobMTimeSec*1_000_000_000); err != nil {
+		t.Fatalf("WriteLocalAt dirty.bin: %v", err)
+	}
+	if _, err := st.Writer().ExecContext(ctx, `UPDATE nodes SET size = 100, mtime = 1700000100000000000 WHERE node_id = ?`, dirtyNode.NodeID); err != nil {
+		t.Fatalf("skew SQLite size/mtime: %v", err)
+	}
+	var dirtyStat unix.Stat_t
+	if err := unix.Stat(filepath.Join(mnt, "dirty.bin"), &dirtyStat); err != nil {
+		t.Fatalf("unix.Stat dirty.bin: %v", err)
+	}
+	if dirtyStat.Size != 2048 || dirtyStat.Blocks != 4 || dirtyStat.Mtim.Sec != blobMTimeSec {
+		t.Fatalf("dirty blob stat = (size=%d blocks=%d mtime=%d), want (2048, 4, %d)",
+			dirtyStat.Size, dirtyStat.Blocks, dirtyStat.Mtim.Sec, blobMTimeSec)
 	}
 
 	// Open-write file reflects live size & ceil(size/512) blocks even before close(2).

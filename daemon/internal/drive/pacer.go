@@ -29,6 +29,8 @@ var (
 	ErrDownloadQuotaExceeded = errors.New("google drive: download quota exceeded")
 	// ErrStorageQuotaExceeded indicates HTTP 403 storageQuotaExceeded (terminal, no retry).
 	ErrStorageQuotaExceeded = errors.New("google drive: storage quota exceeded")
+	// ErrConflict indicates HTTP 409 conflict (e.g. duplicate pre-generated file/folder ID).
+	ErrConflict = errors.New("google drive: conflict")
 	// ErrOffline indicates Drive is currently unreachable or inside sticky offline backoff.
 	ErrOffline = errors.New("google drive: offline")
 )
@@ -239,6 +241,10 @@ func classifyHTTPStatus(code int, reasons []string, retryAfterHeader, msg string
 	if code == http.StatusTooManyRequests {
 		ra, _ := ParseRetryAfter(retryAfterHeader, now)
 		return true, ra, fmt.Errorf("google drive HTTP 429: %s", safeMsg)
+	}
+
+	if code == http.StatusConflict {
+		return false, 0, fmt.Errorf("%w: google drive HTTP 409: %s", ErrConflict, safeMsg)
 	}
 
 	if code >= 500 && code <= 599 {

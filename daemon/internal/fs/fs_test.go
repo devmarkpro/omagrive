@@ -7,8 +7,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/hanwen/go-fuse/v2/fuse"
 
@@ -768,5 +770,90 @@ func TestFSReviewProbeAttrsMultiHandleSetattrAndEvictorProtection(t *testing.T) 
 	if hyd.calls != 3 || out.Size != 5 || tracker.opens[retryFile.NodeID] < 1 || tracker.active[retryFile.NodeID] != 0 {
 		t.Fatalf("unexpected retry/tracker result: calls=%d size=%d opens=%d active=%d",
 			hyd.calls, out.Size, tracker.opens[retryFile.NodeID], tracker.active[retryFile.NodeID])
+	}
+}
+
+type atomicUploadNotifier struct {
+	count atomic.Int32
+	ch    chan struct{}
+}
+
+func (a *atomicUploadNotifier) Notify() {
+	a.count.Add(1)
+	if a.ch != nil {
+		select {
+		case a.ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func TestFSReleaseEnqueueRetryRecoversWithoutSecondWrite(t *testing.T) {
+	ctx := context.Background()
+	st, blobs, state := setupWritableUnitHarness(t, nil, nil, nil)
+	an := &atomicUploadNotifier{ch: make(chan struct{}, 4)}
+	state.notifier = an
+	state.enqueueRetryInterval = 15 * time.Millisecond
+	t.Cleanup(state.stop)
+
+	node, err := st.CreateLocalNode(ctx, store.RootNodeID, "retry-rel.txt", false, 100, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode: %v", err)
+	}
+	if err := blobs.CreateEmptyDirtyBlob(ctx, node.NodeID); err != nil {
+		t.Fatalf("CreateEmptyDirtyBlob: %v", err)
+	}
+
+	d := newDriveNode(node.NodeID, state)
+	fh, _, errno := d.Open(ctx, syscall.O_WRONLY)
+	if errno != 0 {
+		t.Fatalf("Open O_WRONLY = %v", errno)
+	}
+	if _, errno := d.Write(ctx, fh, []byte("payload"), 0); errno != 0 {
+		t.Fatalf("Write = %v", errno)
+	}
+
+	// Inject a transient enqueue failure during Release.
+	if _, err := st.Writer().ExecContext(ctx, `CREATE TRIGGER fail_enqueue BEFORE INSERT ON upload_queue BEGIN SELECT RAISE(ABORT, 'transient busy'); END`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+	if errno := d.Release(ctx, fh); errno != 0 {
+		t.Fatalf("Release = %v", errno)
+	}
+	if an.count.Load() != 0 || !state.hasPendingRetryNodes() {
+		t.Fatalf("expected failed enqueue retained for background retry: notif=%d pendingRetry=%v", an.count.Load(), state.hasPendingRetryNodes())
+	}
+	if n, err := st.CountPendingUploads(ctx); err != nil || n != 0 {
+		t.Fatalf("expected 0 pending uploads while trigger blocks enqueue, got (%d, %v)", n, err)
+	}
+
+	// Remove the transient fault without touching the file again; background retry loop must drain it.
+	if _, err := st.Writer().ExecContext(ctx, `DROP TRIGGER fail_enqueue`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+
+	select {
+	case <-an.ch:
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for background enqueue retry (notif=%d pendingRetry=%v)", an.count.Load(), state.hasPendingRetryNodes())
+	}
+	if an.count.Load() != 1 || state.hasPendingRetryNodes() {
+		t.Fatalf("post-retry state = (notif=%d pendingRetry=%v), want (1, false)", an.count.Load(), state.hasPendingRetryNodes())
+	}
+	if n, err := st.CountPendingUploads(ctx); err != nil || n != 1 {
+		t.Fatalf("CountPendingUploads after retry = (%d, %v), want 1", n, err)
+	}
+
+	// Setattr(mtime) on regular local file updates both SQLite and blob mtime atomically via UpdateNodeMTimeSynced.
+	var mtimeIn fuse.SetAttrIn
+	mtimeIn.Valid = fuse.FATTR_MTIME
+	mtimeIn.Mtime = 4242
+	var out fuse.AttrOut
+	if errno := d.Setattr(ctx, nil, &mtimeIn, &out); errno != 0 || out.Mtime != 4242 {
+		t.Fatalf("Setattr(mtime) = (%v, mtime=%d)", errno, out.Mtime)
+	}
+	_, blobMTime, exists, err := blobs.StatLocalBlob(node.NodeID)
+	if err != nil || !exists || blobMTime != 4242_000_000_000 {
+		t.Fatalf("StatLocalBlob after Setattr(mtime) = (mtime=%d exists=%v err=%v)", blobMTime, exists, err)
 	}
 }

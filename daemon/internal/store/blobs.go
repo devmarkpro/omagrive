@@ -1,9 +1,11 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5" // #nosec G401 G501 -- Google Drive API v3 exposes md5Checksum for content verification.
 	"database/sql"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -74,6 +76,8 @@ type BlobStore struct {
 	faultBeforeReconcileCheckpoint      func(ctx context.Context) error
 	faultBeforeWriteSync                func(nodeID, chunkIndex int64) error
 	faultBeforeEvictCheckpoint          func(nodeID int64) error
+	faultBeforeLocalBlobCommit          func(nodeID int64) error
+	faultCrashBeforeLocalCommit         func(nodeID int64) error
 	writeAtFn                           func(f *os.File, data []byte, offset int64) error
 	onSyncDir                           func(dir string)
 	onSyncDirErr                        func(dir string) error
@@ -562,6 +566,44 @@ func (b *BlobStore) CreateEmptyDirtyBlob(ctx context.Context, nodeID int64) erro
 	return nil
 }
 
+const (
+	undoJournalMagic      = "OMAGUNDO"
+	undoJournalVersion    = uint32(1)
+	undoJournalHeaderSize = 64
+	copyBufSize           = 32 * 1024
+)
+
+type undoJournalHeader struct {
+	Version     uint32
+	HadBlob     bool
+	NodeID      int64
+	OrigGen     int64
+	OrigSize    int64
+	OrigMTime   int64
+	PatchOffset int64
+	PatchLen    int64
+}
+
+func (b *BlobStore) journalsDir() string {
+	return filepath.Join(b.dir, ".journals")
+}
+
+func (b *BlobStore) undoJournalPath(nodeID int64) string {
+	return filepath.Join(b.journalsDir(), strconv.FormatInt(nodeID, 10)+".undo")
+}
+
+func (b *BlobStore) uploadSnapshotsDir() string {
+	return filepath.Join(b.dir, ".upload-snapshots")
+}
+
+func (b *BlobStore) uploadSnapshotPath(opID, gen int64) string {
+	return filepath.Join(b.uploadSnapshotsDir(), fmt.Sprintf("op-%d-g%d", opID, gen))
+}
+
+func (b *BlobStore) uploadSnapshotTempPath(opID, gen int64) string {
+	return filepath.Join(b.uploadSnapshotsDir(), fmt.Sprintf(".tmp-%d-%d", opID, gen))
+}
+
 // TruncateLocal resizes an editable file locally and marks it dirty.
 // Truncating to 0 performs zero remote downloads; truncating a clean
 // Drive-backed file with missing chunks to > 0 returns ErrIncompleteHydration.
@@ -573,40 +615,24 @@ func (b *BlobStore) TruncateLocal(ctx context.Context, nodeID, newSize, mtimeNan
 		return Node{}, fmt.Errorf("truncate local node %d: invalid negative size %d: %w", nodeID, newSize, syscall.EINVAL)
 	}
 
-	unlock := b.lockNode(nodeID)
-	defer unlock()
-
-	if err := b.store.pinGate.acquireShared(ctx); err != nil {
-		return Node{}, err
-	}
-	defer b.store.pinGate.releaseShared()
-
-	node, path, f, newlyCreated, err := b.prepareLocalBlobMutationLocked(ctx, nodeID, newSize > 0, newSize == 0)
-	if err != nil {
-		return Node{}, err
-	}
-	committed := false
-	defer b.cleanupUncommittedNewBlob(&f, path, nodeID, newlyCreated, &committed)
-
-	if err := f.Truncate(newSize); err != nil {
-		return Node{}, fmt.Errorf("truncate local blob for node %d to %d: %w", nodeID, newSize, err)
-	}
-	if mtimeNano <= 0 {
-		mtimeNano = time.Now().UnixNano()
-	}
-	if err := setFileMTimeNoFollow(path, mtimeNano); err != nil {
-		return Node{}, err
-	}
-	if err := b.syncAndCloseLocalBlob(&f, nodeID, newlyCreated); err != nil {
-		return Node{}, err
-	}
-
-	updated, err := b.commitLocalBlobMutationTx(ctx, node.NodeID, newSize, mtimeNano)
-	if err != nil {
-		return Node{}, err
-	}
-	committed = true
-	return updated, nil
+	return b.runLocalBlobMutation(
+		ctx,
+		nodeID,
+		newSize > 0,
+		mtimeNano,
+		func(_ int64, origDiskSize int64) (int64, int64, int64) {
+			if newSize < origDiskSize {
+				return newSize, newSize, origDiskSize - newSize
+			}
+			return newSize, 0, 0
+		},
+		func(f *os.File) error {
+			if err := f.Truncate(newSize); err != nil {
+				return fmt.Errorf("truncate local blob for node %d to %d: %w", nodeID, newSize, err)
+			}
+			return nil
+		},
+	)
 }
 
 // WriteLocalAt writes data at offset into the local blob for nodeID and marks
@@ -623,53 +649,148 @@ func (b *BlobStore) WriteLocalAt(ctx context.Context, nodeID int64, data []byte,
 		return 0, Node{}, fmt.Errorf("write local node %d: offset+len exceeds int64: %w", nodeID, syscall.EFBIG)
 	}
 
+	updated, err := b.runLocalBlobMutation(
+		ctx,
+		nodeID,
+		true,
+		mtimeNano,
+		func(nodeSize, origDiskSize int64) (int64, int64, int64) {
+			newSize := nodeSize
+			if len(data) > 0 && offset+int64(len(data)) > newSize {
+				newSize = offset + int64(len(data))
+			}
+			var patchOff, patchLen int64
+			if len(data) > 0 && offset < origDiskSize {
+				patchOff = offset
+				patchLen = min(int64(len(data)), origDiskSize-offset)
+			}
+			return newSize, patchOff, patchLen
+		},
+		func(f *os.File) error {
+			if len(data) > 0 {
+				if err := writeAtFull(f, data, offset); err != nil {
+					return fmt.Errorf("write local blob for node %d at %d: %w", nodeID, offset, err)
+				}
+			}
+			return nil
+		},
+	)
+	if err != nil {
+		return 0, Node{}, err
+	}
+	return len(data), updated, nil
+}
+
+func (b *BlobStore) runLocalBlobMutation(
+	ctx context.Context,
+	nodeID int64,
+	checkHydrated bool,
+	mtimeNano int64,
+	planFn func(nodeSize, origDiskSize int64) (newSize, patchOffset, patchLen int64),
+	mutateFn func(f *os.File) error,
+) (Node, error) {
 	unlock := b.lockNode(nodeID)
 	defer unlock()
 
 	if err := b.store.pinGate.acquireShared(ctx); err != nil {
-		return 0, Node{}, err
+		return Node{}, err
 	}
 	defer b.store.pinGate.releaseShared()
 
-	node, path, f, newlyCreated, err := b.prepareLocalBlobMutationLocked(ctx, nodeID, true, false)
+	node, path, f, newlyCreated, err := b.prepareLocalBlobMutationLocked(ctx, nodeID, checkHydrated, false)
 	if err != nil {
-		return 0, Node{}, err
+		return Node{}, err
 	}
 	committed := false
-	defer b.cleanupUncommittedNewBlob(&f, path, nodeID, newlyCreated, &committed)
+	journalPath := ""
+	var undoHdr undoJournalHeader
+	defer func() {
+		if f != nil {
+			_ = f.Close()
+			f = nil
+		}
+		if !committed && newlyCreated && journalPath == "" {
+			_ = os.Remove(path)
+			b.clearBlobDurable(nodeID)
+		}
+	}()
 
-	if len(data) > 0 {
-		if err := writeAtFull(f, data, offset); err != nil {
-			return 0, Node{}, fmt.Errorf("write local blob for node %d at %d: %w", nodeID, offset, err)
+	var origDiskSize, origMTime int64
+	if !newlyCreated {
+		info, statErr := f.Stat()
+		if statErr != nil {
+			return Node{}, fmt.Errorf("stat local blob for node %d: %w", nodeID, statErr)
 		}
-	}
-	newSize := node.Size
-	if len(data) > 0 && offset+int64(len(data)) > newSize {
-		newSize = offset + int64(len(data))
-	}
-	if info, statErr := f.Stat(); statErr != nil {
-		return 0, Node{}, fmt.Errorf("stat local blob for node %d: %w", nodeID, statErr)
-	} else if info.Size() > newSize {
-		if truncErr := f.Truncate(newSize); truncErr != nil {
-			return 0, Node{}, fmt.Errorf("trim oversized blob for node %d to %d: %w", nodeID, newSize, truncErr)
+		// CR thread 6: trim stale oversized blob to verified logical size BEFORE
+		// journaling or extending so stale tail bytes cannot leak inside new EOF.
+		if info.Size() > node.Size {
+			if truncErr := f.Truncate(node.Size); truncErr != nil {
+				return Node{}, fmt.Errorf("trim stale oversized blob for node %d to %d: %w", nodeID, node.Size, truncErr)
+			}
+			info, statErr = f.Stat()
+			if statErr != nil {
+				return Node{}, fmt.Errorf("stat trimmed blob for node %d: %w", nodeID, statErr)
+			}
 		}
+		origDiskSize = info.Size()
+		origMTime = info.ModTime().UnixNano()
+	}
+
+	newSize, patchOffset, patchLen := planFn(node.Size, origDiskSize)
+	undoHdr = undoJournalHeader{
+		Version:     undoJournalVersion,
+		HadBlob:     !newlyCreated,
+		NodeID:      nodeID,
+		OrigGen:     node.Generation,
+		OrigSize:    origDiskSize,
+		OrigMTime:   origMTime,
+		PatchOffset: patchOffset,
+		PatchLen:    patchLen,
+	}
+	jPath := b.undoJournalPath(nodeID)
+	if jErr := b.writeUndoJournalLocked(jPath, f, undoHdr); jErr != nil {
+		return Node{}, jErr
+	}
+	journalPath = jPath
+
+	rollbackUndo := func(cause error) error {
+		if f != nil {
+			_ = f.Close()
+			f = nil
+		}
+		if rbErr := b.replayAndRemoveUndoJournalLocked(journalPath, nodeID, undoHdr); rbErr != nil {
+			return fmt.Errorf("%w (undo rollback failed: %v)", cause, rbErr)
+		}
+		return cause
+	}
+
+	if err := mutateFn(f); err != nil {
+		return Node{}, rollbackUndo(err)
 	}
 	if mtimeNano <= 0 {
 		mtimeNano = time.Now().UnixNano()
 	}
 	if err := setFileMTimeNoFollow(path, mtimeNano); err != nil {
-		return 0, Node{}, err
+		return Node{}, rollbackUndo(err)
 	}
 	if err := b.syncAndCloseLocalBlob(&f, nodeID, newlyCreated); err != nil {
-		return 0, Node{}, err
+		return Node{}, rollbackUndo(err)
+	}
+	if b.faultCrashBeforeLocalCommit != nil {
+		if cErr := b.faultCrashBeforeLocalCommit(nodeID); cErr != nil {
+			return Node{}, cErr
+		}
 	}
 
 	updated, err := b.commitLocalBlobMutationTx(ctx, node.NodeID, newSize, mtimeNano)
 	if err != nil {
-		return 0, Node{}, err
+		return Node{}, rollbackUndo(err)
 	}
 	committed = true
-	return len(data), updated, nil
+	if rmErr := os.Remove(journalPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+		_ = b.syncDir(b.journalsDir())
+	}
+	return updated, nil
 }
 
 // ReadLocalDirtyAt reads directly from the local blob of a dirty or local-only
@@ -741,6 +862,10 @@ func (b *BlobStore) SyncLocalBlob(ctx context.Context, nodeID int64) error {
 	unlock := b.lockNode(nodeID)
 	defer unlock()
 
+	return b.syncExistingBlobLocked(nodeID)
+}
+
+func (b *BlobStore) syncExistingBlobLocked(nodeID int64) error {
 	path, err := b.blobPath(nodeID)
 	if err != nil {
 		return err
@@ -802,11 +927,80 @@ func (b *BlobStore) SetLocalBlobMTime(ctx context.Context, nodeID, mtimeNano int
 	return setFileMTimeNoFollow(path, mtimeNano)
 }
 
-// OpenLocalBlobForUpload opens an existing local blob O_RDONLY|O_NOFOLLOW|O_CLOEXEC
-// and returns the regular file handle alongside its verified size.
-func (b *BlobStore) OpenLocalBlobForUpload(ctx context.Context, nodeID int64) (*os.File, int64, error) {
+// UpdateNodeMTimeSynced updates a node's mtime in both its existing regular blob
+// (fsynced before DB commit, INV-STORE-01) and SQLite under a single node lock,
+// rolling back the disk mtime if the SQLite commit fails (CR thread 4).
+func (b *BlobStore) UpdateNodeMTimeSynced(ctx context.Context, nodeID, mtimeNano int64, enqueueUtimens bool) (Node, error) {
+	if err := validateLocalBlobContext(ctx, nodeID); err != nil {
+		return Node{}, err
+	}
+	unlock := b.lockNode(nodeID)
+	defer unlock()
+
+	if err := b.store.pinGate.acquireShared(ctx); err != nil {
+		return Node{}, err
+	}
+	defer b.store.pinGate.releaseShared()
+
+	node, err := getNodeWith(ctx, b.store.writer, nodeID)
+	if err != nil {
+		return Node{}, err
+	}
+	if node.Trashed {
+		return Node{}, fmt.Errorf("%w: node_id %d trashed", ErrNotFound, nodeID)
+	}
+	if !node.CanEdit || node.IsWorkspaceStub {
+		return Node{}, fmt.Errorf("%w: node_id %d is not editable", ErrPermission, nodeID)
+	}
+
+	var (
+		blobPath  string
+		hadMTime  bool
+		origMTime int64
+	)
+	if !node.IsDir {
+		p, pErr := b.blobPath(nodeID)
+		if pErr != nil {
+			return Node{}, pErr
+		}
+		info, exists, lErr := lstatRegularBlob(p)
+		if lErr != nil {
+			return Node{}, lErr
+		}
+		if exists {
+			blobPath = p
+			origMTime = info.ModTime().UnixNano()
+			if err := setFileMTimeNoFollow(blobPath, mtimeNano); err != nil {
+				return Node{}, err
+			}
+			hadMTime = true
+			if syncErr := b.syncExistingBlobLocked(nodeID); syncErr != nil {
+				_ = setFileMTimeNoFollow(blobPath, origMTime)
+				return Node{}, syncErr
+			}
+		}
+	}
+
+	updated, err := b.store.updateNodeMTimeLocked(ctx, nodeID, mtimeNano, enqueueUtimens)
+	if err != nil {
+		if hadMTime {
+			_ = setFileMTimeNoFollow(blobPath, origMTime)
+			_ = b.syncExistingBlobLocked(nodeID)
+		}
+		return Node{}, err
+	}
+	return updated, nil
+}
+
+// OpenLocalBlobForUpload binds an upload operation (opID, expectedGen) to an
+// immutable snapshot under .upload-snapshots/op-<opID>-g<gen> (CR thread 5) and
+// returns a read-only handle alongside its verified size.
+func (b *BlobStore) OpenLocalBlobForUpload(ctx context.Context, nodeID, opID, expectedGen int64) (*os.File, int64, error) {
 	if err := validateLocalBlobContext(ctx, nodeID); err != nil {
 		return nil, 0, err
+	}
+	if opID <= 0 || expectedGen <= 0 {
+		return nil, 0, fmt.Errorf("open upload snapshot for node %d: invalid op=%d gen=%d: %w", nodeID, opID, expectedGen, syscall.EINVAL)
 	}
 	unlock := b.lockNode(nodeID)
 	defer unlock()
@@ -821,20 +1015,282 @@ func (b *BlobStore) OpenLocalBlobForUpload(ctx context.Context, nodeID int64) (*
 	if node.IsWorkspaceStub {
 		return nil, 0, fmt.Errorf("%w: workspace stub node %d", ErrPermission, nodeID)
 	}
+	if node.Generation != expectedGen {
+		return nil, 0, fmt.Errorf("%w: node %d generation %d != op generation %d", ErrStaleNodeVersion, nodeID, node.Generation, expectedGen)
+	}
 
-	path, err := b.blobPath(nodeID)
+	snapDir := b.uploadSnapshotsDir()
+	if err := ensurePrivateDir(snapDir); err != nil {
+		return nil, 0, err
+	}
+	snapPath := b.uploadSnapshotPath(opID, expectedGen)
+	if existing, info, sErr := openBlobFile(snapPath, os.O_RDONLY, 0); sErr == nil {
+		if info.Size() == node.Size {
+			return existing, info.Size(), nil
+		}
+		_ = existing.Close()
+		_ = os.Remove(snapPath)
+	} else if !os.IsNotExist(sErr) {
+		return nil, 0, sErr
+	}
+
+	blobPath, err := b.blobPath(nodeID)
 	if err != nil {
 		return nil, 0, err
 	}
-	f, info, err := openBlobFile(path, os.O_RDONLY, 0)
+	src, info, err := openBlobFile(blobPath, os.O_RDONLY, 0)
 	if err != nil {
 		return nil, 0, fmt.Errorf("open local blob for upload (node %d): %w", nodeID, err)
 	}
 	if info.Size() != node.Size {
-		_ = f.Close()
+		_ = src.Close()
 		return nil, 0, fmt.Errorf("local blob size mismatch for node %d: disk=%d db=%d", nodeID, info.Size(), node.Size)
 	}
-	return f, info.Size(), nil
+
+	tmpPath := b.uploadSnapshotTempPath(opID, expectedGen)
+	tmpF, _, err := openBlobFile(tmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		_ = src.Close()
+		return nil, 0, fmt.Errorf("create upload snapshot temp for op %d: %w", opID, err)
+	}
+	buf := make([]byte, copyBufSize)
+	_, copyErr := io.CopyBuffer(tmpF, src, buf)
+	srcCloseErr := src.Close()
+	var syncErr error
+	if copyErr == nil {
+		syncErr = tmpF.Sync()
+	}
+	tmpCloseErr := tmpF.Close()
+	if err := errors.Join(copyErr, srcCloseErr, syncErr, tmpCloseErr); err != nil {
+		_ = os.Remove(tmpPath)
+		return nil, 0, fmt.Errorf("write upload snapshot for op %d: %w", opID, err)
+	}
+	if err := os.Rename(tmpPath, snapPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return nil, 0, fmt.Errorf("publish upload snapshot for op %d: %w", opID, err)
+	}
+	if err := b.syncDir(snapDir); err != nil {
+		return nil, 0, err
+	}
+
+	snapF, snapInfo, err := openBlobFile(snapPath, os.O_RDONLY, 0)
+	if err != nil {
+		return nil, 0, fmt.Errorf("reopen upload snapshot for op %d: %w", opID, err)
+	}
+	return snapF, snapInfo.Size(), nil
+}
+
+// RemoveUploadSnapshots removes any snapshot files created for opID.
+func (b *BlobStore) RemoveUploadSnapshots(opID int64) error {
+	if opID <= 0 {
+		return nil
+	}
+	b.reconcileMu.RLock()
+	defer b.reconcileMu.RUnlock()
+
+	snapDir := b.uploadSnapshotsDir()
+	entries, err := os.ReadDir(snapDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read upload snapshots dir: %w", err)
+	}
+	prefix := fmt.Sprintf("op-%d-g", opID)
+	removed := false
+	for _, de := range entries {
+		if !strings.HasPrefix(de.Name(), prefix) {
+			continue
+		}
+		if rmErr := os.Remove(filepath.Join(snapDir, de.Name())); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return fmt.Errorf("remove upload snapshot %s: %w", de.Name(), rmErr)
+		}
+		removed = true
+	}
+	if removed {
+		return b.syncDir(snapDir)
+	}
+	return nil
+}
+
+type undoJournalWire struct {
+	Magic       [8]byte
+	Version     uint32
+	HadBlob     uint8
+	Pad         [3]byte
+	NodeID      int64
+	OrigGen     int64
+	OrigSize    int64
+	OrigMTime   int64
+	PatchOffset int64
+	PatchLen    int64
+}
+
+func encodeUndoJournalHeader(hdr undoJournalHeader) [undoJournalHeaderSize]byte {
+	var wire undoJournalWire
+	copy(wire.Magic[:], undoJournalMagic)
+	wire.Version = hdr.Version
+	if hdr.HadBlob {
+		wire.HadBlob = 1
+	}
+	wire.NodeID = hdr.NodeID
+	wire.OrigGen = hdr.OrigGen
+	wire.OrigSize = hdr.OrigSize
+	wire.OrigMTime = hdr.OrigMTime
+	wire.PatchOffset = hdr.PatchOffset
+	wire.PatchLen = hdr.PatchLen
+
+	var raw [undoJournalHeaderSize]byte
+	buf := bytes.NewBuffer(raw[:0])
+	_ = binary.Write(buf, binary.LittleEndian, wire)
+	return raw
+}
+
+func decodeUndoJournalHeader(raw []byte) (undoJournalHeader, bool) {
+	if len(raw) != undoJournalHeaderSize {
+		return undoJournalHeader{}, false
+	}
+	var wire undoJournalWire
+	if err := binary.Read(bytes.NewReader(raw), binary.LittleEndian, &wire); err != nil {
+		return undoJournalHeader{}, false
+	}
+	if string(wire.Magic[:]) != undoJournalMagic {
+		return undoJournalHeader{}, false
+	}
+	hdr := undoJournalHeader{
+		Version:     wire.Version,
+		HadBlob:     wire.HadBlob != 0,
+		NodeID:      wire.NodeID,
+		OrigGen:     wire.OrigGen,
+		OrigSize:    wire.OrigSize,
+		OrigMTime:   wire.OrigMTime,
+		PatchOffset: wire.PatchOffset,
+		PatchLen:    wire.PatchLen,
+	}
+	if hdr.Version != undoJournalVersion || hdr.NodeID <= RootNodeID || hdr.OrigSize < 0 || hdr.PatchOffset < 0 || hdr.PatchLen < 0 {
+		return undoJournalHeader{}, false
+	}
+	return hdr, true
+}
+
+func (b *BlobStore) writeUndoJournalLocked(jPath string, blobFile *os.File, hdr undoJournalHeader) error {
+	jDir := b.journalsDir()
+	if err := ensurePrivateDir(jDir); err != nil {
+		return err
+	}
+	jf, _, err := openBlobFile(jPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("open undo journal %s: %w", jPath, err)
+	}
+	cleanAbort := func() {
+		_ = jf.Close()
+		_ = os.Remove(jPath)
+	}
+	rawHdr := encodeUndoJournalHeader(hdr)
+	if err := writeAtFull(jf, rawHdr[:], 0); err != nil {
+		cleanAbort()
+		return fmt.Errorf("write undo header %s: %w", jPath, err)
+	}
+	if hdr.HadBlob && hdr.PatchLen > 0 {
+		if _, err := jf.Seek(undoJournalHeaderSize, io.SeekStart); err != nil {
+			cleanAbort()
+			return fmt.Errorf("seek undo journal %s: %w", jPath, err)
+		}
+		buf := make([]byte, copyBufSize)
+		n, copyErr := io.CopyBuffer(jf, io.NewSectionReader(blobFile, hdr.PatchOffset, hdr.PatchLen), buf)
+		if copyErr != nil || n != hdr.PatchLen {
+			cleanAbort()
+			return fmt.Errorf("copy undo slice (%d/%d) to %s: %v", n, hdr.PatchLen, jPath, copyErr)
+		}
+	}
+	if err := jf.Sync(); err != nil {
+		cleanAbort()
+		return fmt.Errorf("fsync undo journal %s: %w", jPath, err)
+	}
+	if err := jf.Close(); err != nil {
+		_ = os.Remove(jPath)
+		return fmt.Errorf("close undo journal %s: %w", jPath, err)
+	}
+	return b.syncDir(jDir)
+}
+
+func (b *BlobStore) replayAndRemoveUndoJournalLocked(jPath string, nodeID int64, hdr undoJournalHeader) error {
+	if err := b.replayUndoJournalFile(jPath, nodeID, hdr); err != nil {
+		return err
+	}
+	if rmErr := os.Remove(jPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+		return fmt.Errorf("remove applied undo journal %s: %w", jPath, rmErr)
+	}
+	_ = b.syncDir(b.journalsDir())
+	return nil
+}
+
+func (b *BlobStore) replayUndoJournalFile(jPath string, nodeID int64, hdr undoJournalHeader) error {
+	blobPath, err := b.blobPath(nodeID)
+	if err != nil {
+		return err
+	}
+	if !hdr.HadBlob {
+		if rmErr := os.Remove(blobPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return fmt.Errorf("rollback remove created blob %d: %w", nodeID, rmErr)
+		}
+		b.clearBlobDurable(nodeID)
+		return b.syncDir(b.dir)
+	}
+
+	jf, jInfo, err := openBlobFile(jPath, os.O_RDONLY, 0)
+	if err != nil {
+		return fmt.Errorf("open undo journal %s for replay: %w", jPath, err)
+	}
+	defer func() { _ = jf.Close() }()
+	if jInfo.Size() != undoJournalHeaderSize+hdr.PatchLen {
+		return fmt.Errorf("truncated undo journal %s (%d != %d)", jPath, jInfo.Size(), undoJournalHeaderSize+hdr.PatchLen)
+	}
+
+	bf, _, err := openBlobFile(blobPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return fmt.Errorf("open blob %d for undo replay: %w", nodeID, err)
+	}
+	defer func() {
+		if bf != nil {
+			_ = bf.Close()
+		}
+	}()
+
+	if hdr.PatchLen > 0 {
+		buf := make([]byte, copyBufSize)
+		sr := io.NewSectionReader(jf, undoJournalHeaderSize, hdr.PatchLen)
+		writeOff := hdr.PatchOffset
+		for remaining := hdr.PatchLen; remaining > 0; {
+			chunkLen := int(min(int64(len(buf)), remaining))
+			n, rErr := io.ReadFull(sr, buf[:chunkLen])
+			if rErr != nil {
+				return fmt.Errorf("read undo payload for node %d: %w", nodeID, rErr)
+			}
+			if wErr := writeAtFull(bf, buf[:n], writeOff); wErr != nil {
+				return fmt.Errorf("restore undo payload for node %d: %w", nodeID, wErr)
+			}
+			writeOff += int64(n)
+			remaining -= int64(n)
+		}
+	}
+	if err := bf.Truncate(hdr.OrigSize); err != nil {
+		return fmt.Errorf("restore blob %d size to %d: %w", nodeID, hdr.OrigSize, err)
+	}
+	if hdr.OrigMTime != 0 {
+		if err := setFileMTimeNoFollow(blobPath, hdr.OrigMTime); err != nil {
+			return err
+		}
+	}
+	if err := bf.Sync(); err != nil {
+		return fmt.Errorf("fsync restored blob %d: %w", nodeID, err)
+	}
+	closeErr := bf.Close()
+	bf = nil
+	if closeErr != nil {
+		return fmt.Errorf("close restored blob %d: %w", nodeID, closeErr)
+	}
+	return b.syncDir(b.dir)
 }
 
 func validateLocalBlobContext(ctx context.Context, nodeID int64) error {
@@ -1037,6 +1493,11 @@ func (b *BlobStore) commitLocalBlobMutationTx(ctx context.Context, nodeID, newSi
 	updated, err := getNodeWith(ctx, tx, nodeID)
 	if err != nil {
 		return Node{}, err
+	}
+	if b.faultBeforeLocalBlobCommit != nil {
+		if hookErr := b.faultBeforeLocalBlobCommit(nodeID); hookErr != nil {
+			return Node{}, hookErr
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return Node{}, fmt.Errorf("commit local blob tx for node %d: %w", nodeID, err)
@@ -1675,6 +2136,12 @@ func (b *BlobStore) Reconcile(ctx context.Context) error {
 	if err := b.ensureDirChainDurable(); err != nil {
 		return err
 	}
+	if err := b.reconcileUndoJournalsLocked(ctx); err != nil {
+		return err
+	}
+	if err := b.reconcileUploadSnapshotsLocked(ctx); err != nil {
+		return err
+	}
 
 	// Step 1: Prune stale chunks rows whose blob file is missing, invalid, or
 	// truncated below chunkIndex*ChunkSize + byteLen (or belongs to a clean
@@ -1773,6 +2240,9 @@ func (b *BlobStore) Reconcile(ctx context.Context) error {
 	removedAny := false
 	for _, de := range entries {
 		entryPath := filepath.Join(b.dir, de.Name())
+		if (de.Name() == ".journals" || de.Name() == ".upload-snapshots") && de.IsDir() && de.Type()&os.ModeSymlink == 0 {
+			continue
+		}
 		nodeID, ok := parseStrictBlobID(de.Name())
 		if !ok || nodeID <= RootNodeID || de.Type()&os.ModeSymlink != 0 {
 			if rmErr := removeBlobEntry(entryPath, de.IsDir() && de.Type()&os.ModeSymlink == 0); rmErr != nil {
@@ -1844,6 +2314,170 @@ func (b *BlobStore) Reconcile(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func (b *BlobStore) reconcileUndoJournalsLocked(ctx context.Context) error {
+	jDir := b.journalsDir()
+	info, err := os.Lstat(jDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("lstat journals dir %s: %w", jDir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		if rmErr := removeBlobEntry(jDir, info.IsDir() && info.Mode()&os.ModeSymlink == 0); rmErr != nil {
+			return rmErr
+		}
+		return b.syncDir(b.dir)
+	}
+
+	entries, err := os.ReadDir(jDir)
+	if err != nil {
+		return fmt.Errorf("read journals dir %s: %w", jDir, err)
+	}
+	removedAny := false
+	for _, de := range entries {
+		jPath := filepath.Join(jDir, de.Name())
+		if de.Type()&os.ModeSymlink != 0 || de.IsDir() || !strings.HasSuffix(de.Name(), ".undo") {
+			if rmErr := removeBlobEntry(jPath, de.IsDir() && de.Type()&os.ModeSymlink == 0); rmErr != nil {
+				return rmErr
+			}
+			removedAny = true
+			continue
+		}
+		nodeID, ok := parseStrictBlobID(strings.TrimSuffix(de.Name(), ".undo"))
+		if !ok || nodeID <= RootNodeID {
+			if rmErr := os.Remove(jPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return fmt.Errorf("remove invalid undo journal %s: %w", jPath, rmErr)
+			}
+			removedAny = true
+			continue
+		}
+
+		jf, jInfo, oErr := openBlobFile(jPath, os.O_RDONLY, 0)
+		if oErr != nil {
+			if rmErr := os.Remove(jPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return fmt.Errorf("remove unreadable undo journal %s: %w", jPath, rmErr)
+			}
+			removedAny = true
+			continue
+		}
+		var rawHdr [undoJournalHeaderSize]byte
+		_, rErr := io.ReadFull(jf, rawHdr[:])
+		_ = jf.Close()
+		hdr, valid := decodeUndoJournalHeader(rawHdr[:])
+		if rErr != nil || !valid || hdr.NodeID != nodeID || jInfo.Size() != undoJournalHeaderSize+hdr.PatchLen {
+			if rmErr := os.Remove(jPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return fmt.Errorf("remove corrupt undo journal %s: %w", jPath, rmErr)
+			}
+			removedAny = true
+			continue
+		}
+
+		var curGen int64
+		var trashed int
+		qErr := b.store.Reader().QueryRowContext(
+			ctx,
+			`SELECT generation, trashed FROM nodes WHERE node_id = ?`,
+			nodeID,
+		).Scan(&curGen, &trashed)
+		if qErr == nil && trashed == 0 && curGen == hdr.OrigGen {
+			if repErr := b.replayUndoJournalFile(jPath, nodeID, hdr); repErr != nil {
+				return repErr
+			}
+		} else if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+			return fmt.Errorf("query node %d during undo reconcile: %w", nodeID, qErr)
+		}
+
+		if rmErr := os.Remove(jPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return fmt.Errorf("remove processed undo journal %s: %w", jPath, rmErr)
+		}
+		removedAny = true
+	}
+	if removedAny {
+		return b.syncDir(jDir)
+	}
+	return nil
+}
+
+func (b *BlobStore) reconcileUploadSnapshotsLocked(ctx context.Context) error {
+	snapDir := b.uploadSnapshotsDir()
+	info, err := os.Lstat(snapDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("lstat upload snapshots dir %s: %w", snapDir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		if rmErr := removeBlobEntry(snapDir, info.IsDir() && info.Mode()&os.ModeSymlink == 0); rmErr != nil {
+			return rmErr
+		}
+		return b.syncDir(b.dir)
+	}
+
+	rows, err := b.store.Reader().QueryContext(
+		ctx,
+		`SELECT op_id, op_generation FROM upload_queue WHERE op_type IN ('create', 'update')`,
+	)
+	if err != nil {
+		return fmt.Errorf("query active upload snapshots: %w", err)
+	}
+	active := make(map[int64]int64)
+	for rows.Next() {
+		var opID, gen int64
+		if scanErr := rows.Scan(&opID, &gen); scanErr != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan upload snapshot op: %w", scanErr)
+		}
+		active[opID] = gen
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate upload snapshot ops: %w", rowsErr)
+	}
+	_ = rows.Close()
+
+	entries, err := os.ReadDir(snapDir)
+	if err != nil {
+		return fmt.Errorf("read upload snapshots dir %s: %w", snapDir, err)
+	}
+	removedAny := false
+	for _, de := range entries {
+		p := filepath.Join(snapDir, de.Name())
+		opID, gen, ok := parseUploadSnapshotName(de.Name())
+		activeGen, exists := active[opID]
+		if de.Type()&os.ModeSymlink != 0 || de.IsDir() || !ok || !exists || activeGen != gen {
+			if rmErr := removeBlobEntry(p, de.IsDir() && de.Type()&os.ModeSymlink == 0); rmErr != nil {
+				return rmErr
+			}
+			removedAny = true
+		}
+	}
+	if removedAny {
+		return b.syncDir(snapDir)
+	}
+	return nil
+}
+
+func parseUploadSnapshotName(name string) (opID, gen int64, ok bool) {
+	if !strings.HasPrefix(name, "op-") {
+		return 0, 0, false
+	}
+	opStr, genStr, hasSep := strings.Cut(strings.TrimPrefix(name, "op-"), "-g")
+	if !hasSep {
+		return 0, 0, false
+	}
+	id, err1 := strconv.ParseInt(opStr, 10, 64)
+	g, err2 := strconv.ParseInt(genStr, 10, 64)
+	if err1 != nil || err2 != nil || id <= 0 || g <= 0 {
+		return 0, 0, false
+	}
+	if fmt.Sprintf("op-%d-g%d", id, g) != name {
+		return 0, 0, false
+	}
+	return id, g, true
 }
 
 func (b *BlobStore) reclaimUncachedCleanExtents(ctx context.Context, nodeID int64, path string) error {

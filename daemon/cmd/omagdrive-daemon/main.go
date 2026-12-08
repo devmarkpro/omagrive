@@ -27,6 +27,7 @@ import (
 	"github.com/devmarkpro/omagrive/daemon/internal/fetch"
 	omafs "github.com/devmarkpro/omagrive/daemon/internal/fs"
 	"github.com/devmarkpro/omagrive/daemon/internal/store"
+	"github.com/devmarkpro/omagrive/daemon/internal/syncer"
 	"github.com/devmarkpro/omagrive/daemon/internal/version"
 )
 
@@ -39,6 +40,7 @@ type daemonHooks struct {
 	browserOpener           auth.BrowserOpener
 	timeout                 time.Duration
 	accessFlushPeriod       time.Duration
+	uploadDebounce          time.Duration
 	offlineBase             time.Duration
 	initialCrawlRetryBase   time.Duration
 	initialCrawlRetryMax    time.Duration
@@ -47,6 +49,7 @@ type daemonHooks struct {
 	onMounted               func(mountpoint string)
 	onCacheReady            func(ev *cache.Evictor, hy *cache.Hydrator)
 	onPinManagerReady       func(pm *cache.PinManager)
+	onUploaderReady         func(up *syncer.Uploader)
 	onInitialCrawlDone      func(drive.CrawlResult, error)
 	onInitialCrawlRetryWait func(delay time.Duration, err error)
 }
@@ -221,12 +224,16 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 	if err := blobs.Reconcile(ctx); err != nil {
 		return fmt.Errorf("reconcile blob store: %w", err)
 	}
+	if _, err := st.ReconcileDirtyUploadQueue(ctx); err != nil {
+		return fmt.Errorf("reconcile dirty upload queue: %w", err)
+	}
 
 	var (
 		endpoint                oauth2.Endpoint
 		driveEndpoint           string
 		httpClient              *http.Client
 		accessFlushPeriod       time.Duration
+		uploadDebounce          time.Duration
 		retryBase               = 5 * time.Second
 		retryMax                = 60 * time.Second
 		cacheLimit              = cfg.CacheLimitBytes
@@ -234,6 +241,7 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 		onMounted               func(string)
 		onCacheReady            func(*cache.Evictor, *cache.Hydrator)
 		onPinManagerReady       func(*cache.PinManager)
+		onUploaderReady         func(*syncer.Uploader)
 		onInitialCrawlDone      func(drive.CrawlResult, error)
 		onInitialCrawlRetryWait func(time.Duration, error)
 		offlineBase             time.Duration
@@ -243,6 +251,7 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 		driveEndpoint = hooks.driveEndpoint
 		httpClient = hooks.httpClient
 		accessFlushPeriod = hooks.accessFlushPeriod
+		uploadDebounce = hooks.uploadDebounce
 		offlineBase = hooks.offlineBase
 		diskGuard = hooks.diskGuard
 		if hooks.cacheLimitBytes > 0 {
@@ -260,6 +269,7 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 		onMounted = hooks.onMounted
 		onCacheReady = hooks.onCacheReady
 		onPinManagerReady = hooks.onPinManagerReady
+		onUploaderReady = hooks.onUploaderReady
 		onInitialCrawlDone = hooks.onInitialCrawlDone
 		onInitialCrawlRetryWait = hooks.onInitialCrawlRetryWait
 	}
@@ -362,6 +372,22 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 		return fmt.Errorf("initialize pin manager: %w", err)
 	}
 
+	uploader, err := syncer.NewUploader(syncer.UploaderOptions{
+		Store:   st,
+		Blobs:   blobs,
+		Drive:   cl,
+		Evictor: evictor,
+		Offline: cl.OfflineTracker(),
+		OnAuthError: func(authErr error) {
+			logger.Warn("upload paused pending re-authentication", "error", scrubErr(authErr, creds.ClientSecret, tok.AccessToken, tok.RefreshToken))
+		},
+		Logger: logger,
+	})
+	if err != nil {
+		return fmt.Errorf("initialize uploader: %w", err)
+	}
+	defer uploader.Stop()
+
 	syncState, err := st.GetSyncState(ctx)
 	if err != nil {
 		return fmt.Errorf("read sync state: %w", err)
@@ -373,12 +399,19 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 	if err := hydrator.Start(ctx); err != nil {
 		return fmt.Errorf("start pin hydrator: %w", err)
 	}
+	if err := uploader.Start(ctx); err != nil {
+		return fmt.Errorf("start uploader: %w", err)
+	}
 
 	mountedFS, err := omafs.Mount(ctx, omafs.MountOptions{
 		Mountpoint:          paths.MountDir,
 		Store:               st,
 		Reader:              fetcher,
+		Blobs:               blobs,
+		Hydrator:            fetcher,
 		HandleTracker:       evictor,
+		UploadNotifier:      uploader,
+		UploadDebounce:      uploadDebounce,
 		AccessFlushInterval: accessFlushPeriod,
 		Logger:              logger,
 	})
@@ -395,7 +428,11 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 	if onPinManagerReady != nil {
 		onPinManagerReady(pinMgr)
 	}
+	if onUploaderReady != nil {
+		onUploaderReady(uploader)
+	}
 	hydrator.Notify()
+	uploader.Notify()
 
 	crawlCtx, cancelCrawl := context.WithCancel(ctx)
 	defer cancelCrawl()
@@ -414,6 +451,7 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 	<-ctx.Done()
 	cancelCrawl()
 	crawlWG.Wait()
+	uploader.Stop()
 	hydrator.Stop()
 	closeFetcher()
 	evictor.Stop()

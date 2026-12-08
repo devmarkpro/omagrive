@@ -258,6 +258,11 @@ func NewClient(ctx context.Context, opts ClientOptions) (*Client, error) {
 	}, nil
 }
 
+// OfflineTracker returns the client's sticky offline backoff coordinator.
+func (c *Client) OfflineTracker() *OfflineTracker {
+	return c.offline
+}
+
 // GetAbout returns the authenticated user's permissionId and email address.
 func (c *Client) GetAbout(ctx context.Context) (auth.AccountInfo, error) {
 	var about *drive.About

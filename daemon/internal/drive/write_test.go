@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -102,6 +103,28 @@ func newMockUploadServer(t *testing.T, totalSize int64) (*httptest.Server, *reco
 				return
 			}
 			st.mu.Lock()
+			curOffset := int64(len(st.uploaded))
+			validRange := false
+			if totalSize == 0 && cr == "" && len(body) == 0 {
+				validRange = true
+			} else if strings.HasPrefix(cr, "bytes ") {
+				rangePart, totalPart, hasSlash := strings.Cut(strings.TrimPrefix(cr, "bytes "), "/")
+				startPart, endPart, hasDash := strings.Cut(rangePart, "-")
+				if hasSlash && hasDash {
+					sVal, sErr := strconv.ParseInt(startPart, 10, 64)
+					eVal, eErr := strconv.ParseInt(endPart, 10, 64)
+					tVal, tErr := strconv.ParseInt(totalPart, 10, 64)
+					if sErr == nil && eErr == nil && tErr == nil &&
+						len(body) > 0 && sVal == curOffset && eVal == curOffset+int64(len(body))-1 && tVal == totalSize {
+						validRange = true
+					}
+				}
+			}
+			if !validRange {
+				st.mu.Unlock()
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 			if len(body) > 0 {
 				st.uploaded = append(st.uploaded, body...)
 			}
@@ -169,6 +192,29 @@ func TestResumableCreateZeroBytesAndMultiChunk(t *testing.T) {
 		}
 		if !bytes.Equal(st.uploaded, payload) {
 			t.Fatalf("uploaded = %q, want %q", st.uploaded, payload)
+		}
+	})
+
+	t.Run("quantum_256k_multi_chunk_upload", func(t *testing.T) {
+		const quantum int64 = 256 * 1024
+		payload := bytes.Repeat([]byte("Q"), int(quantum)+17)
+		srv, st := newMockUploadServer(t, int64(len(payload)))
+		cl := newTestDriveClient(t, ClientOptions{HTTPClient: srv.Client(), Endpoint: srv.URL})
+
+		meta, err := cl.CreateFileResumable(ctx, ResumableUploadRequest{
+			Name:      "quantum.bin",
+			Content:   bytes.NewReader(payload),
+			Size:      int64(len(payload)),
+			ChunkSize: quantum,
+		})
+		if err != nil {
+			t.Fatalf("256 KiB quantum CreateFileResumable: %v", err)
+		}
+		if meta.Size != int64(len(payload)) || !bytes.Equal(st.uploaded, payload) {
+			t.Fatalf("quantum uploaded mismatch: metaSize=%d uploaded=%d", meta.Size, len(st.uploaded))
+		}
+		if len(st.calls) != 3 {
+			t.Fatalf("calls = %v, want 3 (init + 256KiB chunk + final 17B chunk)", st.calls)
 		}
 	})
 
@@ -296,19 +342,35 @@ func TestFolderPatchMetaChildrenAndErrorClassification(t *testing.T) {
 	ctx := context.Background()
 	var patchBody map[string]any
 	var listQuery string
+	var listCalls atomic.Int32
+	createdIDs := make(map[string]bool)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/files/generateIds"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"ids": []string{"pregen-dir-1"}})
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/files"):
 			var reqBody map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&reqBody)
+			id := "drv-dir-1"
+			if supplied, _ := reqBody["id"].(string); supplied != "" {
+				id = supplied
+			}
+			if createdIDs[id] {
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{"code": 409, "message": "File already exists"},
+				})
+				return
+			}
+			createdIDs[id] = true
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id":          "drv-dir-1",
+				"id":          id,
 				"name":        reqBody["name"],
 				"mimeType":    MimeTypeFolder,
 				"parents":     reqBody["parents"],
-				"webViewLink": "https://drive.google.com/drive/folders/drv-dir-1",
+				"webViewLink": "https://drive.google.com/drive/folders/" + id,
 			})
 		case r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/files/"):
 			_ = json.NewDecoder(r.Body).Decode(&patchBody)
@@ -327,6 +389,14 @@ func TestFolderPatchMetaChildrenAndErrorClassification(t *testing.T) {
 			})
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/files"):
 			listQuery = r.URL.Query().Get("q")
+			listCalls.Add(1)
+			if strings.Contains(listQuery, "drv-dir-paged") && r.URL.Query().Get("pageToken") == "" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"nextPageToken": "page-2",
+					"files":         []map[string]any{},
+				})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"files": []map[string]any{{"id": "child-1"}},
 			})
@@ -338,9 +408,16 @@ func TestFolderPatchMetaChildrenAndErrorClassification(t *testing.T) {
 
 	cl := newTestDriveClient(t, ClientOptions{HTTPClient: srv.Client(), Endpoint: srv.URL})
 
-	dirMeta, err := cl.CreateFolder(ctx, "", "NewFolder", 1700000000_000000000)
-	if err != nil || dirMeta.ID != "drv-dir-1" || dirMeta.MimeType != MimeTypeFolder {
+	genID, err := cl.GenerateFileID(ctx)
+	if err != nil || genID != "pregen-dir-1" {
+		t.Fatalf("GenerateFileID = (%q, %v)", genID, err)
+	}
+	dirMeta, err := cl.CreateFolder(ctx, "", "NewFolder", 1700000000_000000000, genID)
+	if err != nil || dirMeta.ID != "pregen-dir-1" || dirMeta.MimeType != MimeTypeFolder {
 		t.Fatalf("CreateFolder = (%+v, %v)", dirMeta, err)
+	}
+	if _, dupErr := cl.CreateFolder(ctx, "", "NewFolder", 1700000000_000000000, genID); !errors.Is(dupErr, ErrConflict) {
+		t.Fatalf("duplicate CreateFolder err = %v, want ErrConflict", dupErr)
 	}
 
 	trashedTrue := true
@@ -371,18 +448,32 @@ func TestFolderPatchMetaChildrenAndErrorClassification(t *testing.T) {
 		t.Fatalf("GetFileMeta = (%+v, %v)", gotMeta, err)
 	}
 
-	hasChildren, err := cl.HasNonTrashedChildren(ctx, "drv-dir-1")
-	if err != nil || !hasChildren || !strings.Contains(listQuery, "'drv-dir-1' in parents and trashed = false") {
-		t.Fatalf("HasNonTrashedChildren = (%v, %v) query=%q", hasChildren, err, listQuery)
+	listCalls.Store(0)
+	hasChildren, err := cl.HasNonTrashedChildren(ctx, "drv-dir-paged")
+	if err != nil || !hasChildren || listCalls.Load() != 2 || !strings.Contains(listQuery, "'drv-dir-paged' in parents and trashed = false") {
+		t.Fatalf("paged HasNonTrashedChildren = (%v, %v) calls=%d query=%q", hasChildren, err, listCalls.Load(), listQuery)
 	}
 
 	// Verify terminal vs retryable error classification helpers.
 	quotaSrv, quotaState := newMockUploadServer(t, 4)
 	quotaState.force403 = "storageQuotaExceeded"
 	qClient := newTestDriveClient(t, ClientOptions{HTTPClient: quotaSrv.Client(), Endpoint: quotaSrv.URL})
-	_, quotaErr := qClient.CreateFolder(ctx, "root", "fail", 0)
+	_, quotaErr := qClient.CreateFolder(ctx, "root", "fail", 0, "")
 	if !errors.Is(quotaErr, ErrStorageQuotaExceeded) || !IsTerminalDriveError(quotaErr) || IsRetryableDriveError(quotaErr) {
 		t.Fatalf("storageQuotaExceeded classification failed: err=%v term=%v retry=%v", quotaErr, IsTerminalDriveError(quotaErr), IsRetryableDriveError(quotaErr))
+	}
+
+	// Confirm mock upload fixture rejects mismatched Content-Range offsets.
+	badRangeSrv, _ := newMockUploadServer(t, 8)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPut, badRangeSrv.URL+"/upload/session-1", strings.NewReader("abcd"))
+	req.Header.Set("Content-Range", "bytes 1-4/8")
+	resp, rErr := badRangeSrv.Client().Do(req)
+	if rErr != nil {
+		t.Fatalf("mock PUT bad Content-Range: %v", rErr)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on mismatched Content-Range, got %d", resp.StatusCode)
 	}
 
 	gRateLimit := &googleapi.Error{Code: 403, Errors: []googleapi.ErrorItem{{Reason: "rateLimitExceeded"}}}

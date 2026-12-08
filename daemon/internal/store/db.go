@@ -878,8 +878,8 @@ func (s *Store) DeleteLocalNodeIfUnuploaded(ctx context.Context, nodeID int64) e
 }
 
 // UpdateNodeMTime updates mtime on an editable non-stub active node and, when
-// enqueueUtimens && node.DriveID != nil && !node.Dirty, coalesces a "utimens"
-// operation in upload_queue within the same writer transaction.
+// enqueueUtimens && node.DriveID != nil && !node.Dirty, replaces any pending
+// "utimens" operation in upload_queue with a fresh op_id in the same tx.
 func (s *Store) UpdateNodeMTime(ctx context.Context, nodeID, mtimeNano int64, enqueueUtimens bool) (Node, error) {
 	if ctx == nil {
 		return Node{}, errors.New("UpdateNodeMTime: context must not be nil")
@@ -893,6 +893,20 @@ func (s *Store) UpdateNodeMTime(ctx context.Context, nodeID, mtimeNano int64, en
 
 	unlock := s.LockNode(nodeID)
 	defer unlock()
+
+	return s.updateNodeMTimeLocked(ctx, nodeID, mtimeNano, enqueueUtimens)
+}
+
+func (s *Store) updateNodeMTimeLocked(ctx context.Context, nodeID, mtimeNano int64, enqueueUtimens bool) (Node, error) {
+	if ctx == nil {
+		return Node{}, errors.New("UpdateNodeMTime: context must not be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return Node{}, err
+	}
+	if nodeID < RootNodeID {
+		return Node{}, fmt.Errorf("invalid node_id %d", nodeID)
+	}
 
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
@@ -917,28 +931,27 @@ func (s *Store) UpdateNodeMTime(ctx context.Context, nodeID, mtimeNano int64, en
 
 	if enqueueUtimens && node.DriveID != nil && *node.DriveID != "" && !node.Dirty {
 		nowNano := time.Now().UnixNano()
-		res, err := tx.ExecContext(
+		if _, err := tx.ExecContext(
 			ctx,
-			`UPDATE upload_queue
-			SET payload_json = '{}', op_generation = ?, retry_after = ?, attempts = 0, last_error = ''
-			WHERE node_id = ? AND op_type = 'utimens'`,
-			node.Generation, nowNano, nodeID,
-		)
-		if err != nil {
-			return Node{}, fmt.Errorf("coalesce utimens op for node %d: %w", nodeID, err)
+			`DELETE FROM upload_queue WHERE node_id = ? AND op_type = 'utimens'`,
+			nodeID,
+		); err != nil {
+			return Node{}, fmt.Errorf("replace utimens op for node %d: %w", nodeID, err)
 		}
-		rows, raErr := res.RowsAffected()
-		if raErr != nil || rows == 0 {
-			if _, insErr := tx.ExecContext(
-				ctx,
-				`INSERT INTO upload_queue (
-					op_type, node_id, target_drive_id, resumable_uri,
-					op_generation, payload_json, created_at, retry_after, attempts, last_error
-				) VALUES ('utimens', ?, NULL, '', ?, '{}', ?, ?, 0, '')`,
-				nodeID, node.Generation, nowNano, nowNano,
-			); insErr != nil {
-				return Node{}, fmt.Errorf("enqueue utimens op for node %d: %w", nodeID, insErr)
-			}
+		nid := nodeID
+		payload := "{}"
+		if mtimeNano > 0 {
+			payload = fmt.Sprintf(`{"mtime":%d}`, mtimeNano)
+		}
+		if _, insErr := insertUploadOpTx(ctx, tx, UploadOp{
+			OpType:       UploadOpUtimens,
+			NodeID:       &nid,
+			OpGeneration: node.Generation,
+			PayloadJSON:  payload,
+			CreatedAt:    nowNano,
+			RetryAfter:   nowNano,
+		}); insErr != nil {
+			return Node{}, fmt.Errorf("enqueue utimens op for node %d: %w", nodeID, insErr)
 		}
 	}
 

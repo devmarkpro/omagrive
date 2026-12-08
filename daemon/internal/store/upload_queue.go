@@ -356,20 +356,30 @@ func (s *Store) NextUploadRetryAt(ctx context.Context) (int64, bool, error) {
 // UpdateUploadResumableURI persists the resumable upload session Location URI
 // on opID so interrupted uploads resume via 308 across restarts.
 func (s *Store) UpdateUploadResumableURI(ctx context.Context, opID int64, uri string) error {
-	if ctx == nil {
-		return errors.New("UpdateUploadResumableURI: context must not be nil")
+	return s.updateUploadStringField(ctx, opID, "resumable_uri", uri, `UPDATE upload_queue SET resumable_uri = ? WHERE op_id = ?`)
+}
+
+// UpdateUploadPayloadJSON persists JSON payload metadata (such as a pre-generated
+// Drive folder ID) on opID prior to remote creation.
+func (s *Store) UpdateUploadPayloadJSON(ctx context.Context, opID int64, payloadJSON string) error {
+	payload := strings.TrimSpace(payloadJSON)
+	if payload == "" {
+		payload = "{}"
 	}
-	res, err := s.writer.ExecContext(
-		ctx,
-		`UPDATE upload_queue SET resumable_uri = ? WHERE op_id = ?`,
-		uri, opID,
-	)
+	return s.updateUploadStringField(ctx, opID, "payload_json", payload, `UPDATE upload_queue SET payload_json = ? WHERE op_id = ?`)
+}
+
+func (s *Store) updateUploadStringField(ctx context.Context, opID int64, field, value, query string) error {
+	if ctx == nil {
+		return fmt.Errorf("update %s on op %d: context must not be nil", field, opID)
+	}
+	res, err := s.writer.ExecContext(ctx, query, value, opID)
 	if err != nil {
-		return fmt.Errorf("update resumable_uri on op %d: %w", opID, err)
+		return fmt.Errorf("update %s on op %d: %w", field, opID, err)
 	}
 	rows, raErr := res.RowsAffected()
 	if raErr != nil {
-		return fmt.Errorf("rows affected updating resumable_uri on op %d: %w", opID, raErr)
+		return fmt.Errorf("rows affected updating %s on op %d: %w", field, opID, raErr)
 	}
 	if rows == 0 {
 		return fmt.Errorf("%w: upload op %d", ErrNotFound, opID)
@@ -801,4 +811,83 @@ func (s *Store) ApplyUploadUpdateResult(
 // ApplyUtimensResult removes completed utimens opID from upload_queue.
 func (s *Store) ApplyUtimensResult(ctx context.Context, opID int64) error {
 	return s.CompleteUploadOp(ctx, opID)
+}
+
+// ReconcileDirtyUploadQueue enqueues "create" or "update" upload_queue rows for
+// any active, non-dir, non-stub node marked dirty=1 that currently lacks a pending
+// "create"/"update" operation (CR thread 3 startup recovery).
+func (s *Store) ReconcileDirtyUploadQueue(ctx context.Context) (int, error) {
+	if ctx == nil {
+		return 0, errors.New("ReconcileDirtyUploadQueue: context must not be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin ReconcileDirtyUploadQueue tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(
+		ctx,
+		`SELECT n.node_id, COALESCE(n.drive_id, ''), n.generation
+		FROM nodes n
+		WHERE n.dirty = 1 AND n.trashed = 0 AND n.is_dir = 0 AND n.is_workspace_stub = 0
+			AND NOT EXISTS (
+				SELECT 1 FROM upload_queue q
+				WHERE q.node_id = n.node_id AND q.op_type IN ('create', 'update')
+			)
+		ORDER BY n.node_id ASC`,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("query dirty nodes missing upload ops: %w", err)
+	}
+
+	type pendingRecover struct {
+		nodeID  int64
+		driveID string
+		gen     int64
+	}
+	var recover []pendingRecover
+	for rows.Next() {
+		var item pendingRecover
+		if scanErr := rows.Scan(&item.nodeID, &item.driveID, &item.gen); scanErr != nil {
+			_ = rows.Close()
+			return 0, fmt.Errorf("scan dirty recovery row: %w", scanErr)
+		}
+		recover = append(recover, item)
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		_ = rows.Close()
+		return 0, fmt.Errorf("iterate dirty recovery rows: %w", rowsErr)
+	}
+	if closeErr := rows.Close(); closeErr != nil {
+		return 0, fmt.Errorf("close dirty recovery rows: %w", closeErr)
+	}
+
+	nowNano := time.Now().UnixNano()
+	for _, item := range recover {
+		opType := UploadOpCreate
+		if item.driveID != "" {
+			opType = UploadOpUpdate
+		}
+		nid := item.nodeID
+		if _, insErr := insertUploadOpTx(ctx, tx, UploadOp{
+			OpType:       opType,
+			NodeID:       &nid,
+			OpGeneration: item.gen,
+			PayloadJSON:  "{}",
+			CreatedAt:    nowNano,
+			RetryAfter:   nowNano,
+		}); insErr != nil {
+			return 0, insErr
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit ReconcileDirtyUploadQueue: %w", err)
+	}
+	return len(recover), nil
 }

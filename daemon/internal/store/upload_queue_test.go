@@ -407,7 +407,84 @@ func TestUpdateNodeMTimeClearsInFlightUtimensPayload(t *testing.T) {
 		t.Fatalf("subsequent UpdateNodeMTime(T2) = (%+v, %v)", updated, err)
 	}
 	ops, err := st.ListPendingUploadOps(ctx)
-	if err != nil || len(ops) != 1 || ops[0].OpType != UploadOpUtimens || ops[0].PayloadJSON != "{}" {
-		t.Fatalf("expected coalesced utimens with cleared payload '{}', got %+v (err=%v)", ops, err)
+	if err != nil || len(ops) != 1 || ops[0].OpType != UploadOpUtimens || ops[0].PayloadJSON != `{"mtime":8888}` {
+		t.Fatalf("expected replaced utimens with T2 payload, got %+v (err=%v)", ops, err)
 	}
+	prevOpID := ops[0].OpID
+	if _, err := st.UpdateNodeMTime(ctx, f.NodeID, 9999, true); err != nil {
+		t.Fatalf("third UpdateNodeMTime(T3): %v", err)
+	}
+	ops2, err := st.ListPendingUploadOps(ctx)
+	if err != nil || len(ops2) != 1 || ops2[0].OpID == prevOpID || ops2[0].PayloadJSON != `{"mtime":9999}` {
+		t.Fatalf("expected new op_id on utimens replacement, got %+v (prev=%d, err=%v)", ops2, prevOpID, err)
+	}
+	// Completing old prevOpID must leave T3 intact.
+	if err := st.ApplyUtimensResult(ctx, prevOpID); err != nil {
+		t.Fatalf("ApplyUtimensResult(prevOpID): %v", err)
+	}
+	opsAfter, _ := st.ListPendingUploadOps(ctx)
+	if len(opsAfter) != 1 || opsAfter[0].OpID != ops2[0].OpID {
+		t.Fatalf("stale ApplyUtimensResult deleted newer op: %+v", opsAfter)
+	}
+}
+
+func TestUpdateUploadPayloadJSONAndReconcileDirtyUploadQueue(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	// 1. UpdateUploadPayloadJSON persists payload and rejects missing ops.
+	dirNode, err := st.CreateLocalNode(ctx, RootNodeID, "pregen-dir", true, 100, true)
+	if err != nil {
+		t.Fatalf("CreateLocalNode dir: %v", err)
+	}
+	dirOps, _ := st.ListPendingUploadOps(ctx)
+	if len(dirOps) != 1 {
+		t.Fatalf("expected 1 dir create op, got %+v", dirOps)
+	}
+	if err := st.UpdateUploadPayloadJSON(ctx, dirOps[0].OpID, `{"pregenerated_id":"drv-gen-1"}`); err != nil {
+		t.Fatalf("UpdateUploadPayloadJSON: %v", err)
+	}
+	if err := st.UpdateUploadPayloadJSON(ctx, 999999, `{}`); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing op UpdateUploadPayloadJSON err = %v, want ErrNotFound", err)
+	}
+	updatedDirOps, _ := st.ListPendingUploadOps(ctx)
+	if updatedDirOps[0].PayloadJSON != `{"pregenerated_id":"drv-gen-1"}` {
+		t.Fatalf("unexpected PayloadJSON: %q", updatedDirOps[0].PayloadJSON)
+	}
+	_ = st.CompleteUploadOp(ctx, dirOps[0].OpID)
+
+	// 2. ReconcileDirtyUploadQueue recovers dirty files without create/update ops.
+	localDirty := seedQueueTestFolderAndFile(t, st, ctx, "dirty-local.bin", 12)
+	existingDriveDirty, err := st.UpsertNode(ctx, Node{
+		ParentID: intPtr(RootNodeID), DriveID: strPtr("drv-dirty"), DriveName: "dirty-drive.bin", CanEdit: true, CanDownload: true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode existingDriveDirty: %v", err)
+	}
+	if _, err := st.writer.ExecContext(ctx, `UPDATE nodes SET dirty = 1, generation = 3 WHERE node_id = ?`, existingDriveDirty.NodeID); err != nil {
+		t.Fatalf("mark existingDriveDirty dirty: %v", err)
+	}
+	alreadyQueued := seedQueueTestFolderAndFile(t, st, ctx, "already-queued.bin", 4)
+	if _, err := st.EnqueueOrCoalesceContentUpload(ctx, alreadyQueued.NodeID, 0); err != nil {
+		t.Fatalf("enqueue alreadyQueued: %v", err)
+	}
+
+	recovered, err := st.ReconcileDirtyUploadQueue(ctx)
+	if err != nil || recovered != 2 {
+		t.Fatalf("ReconcileDirtyUploadQueue = (%d, %v), want 2", recovered, err)
+	}
+	pending, _ := st.ListPendingUploadOps(ctx)
+	if len(pending) != 3 {
+		t.Fatalf("expected 3 pending ops after recovery, got %+v", pending)
+	}
+	gotTypes := make(map[int64]string)
+	for _, op := range pending {
+		if op.NodeID != nil {
+			gotTypes[*op.NodeID] = op.OpType
+		}
+	}
+	if gotTypes[localDirty.NodeID] != UploadOpCreate || gotTypes[existingDriveDirty.NodeID] != UploadOpUpdate {
+		t.Fatalf("unexpected recovered op types: %+v", gotTypes)
+	}
+	_ = dirNode
 }

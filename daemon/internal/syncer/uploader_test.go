@@ -22,10 +22,12 @@ import (
 type mockDriveWriter struct {
 	mu          sync.Mutex
 	calls       []string
-	createDirFn func(ctx context.Context, parentDriveID, name string, mtime int64) (drive.FileMeta, error)
+	genIDFn     func(ctx context.Context) (string, error)
+	createDirFn func(ctx context.Context, parentDriveID, name string, mtime int64, pregeneratedID string) (drive.FileMeta, error)
 	createFn    func(ctx context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error)
 	updateFn    func(ctx context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error)
 	patchFn     func(ctx context.Context, driveID string, patch drive.MetadataPatch) (drive.FileMeta, error)
+	getMetaFn   func(ctx context.Context, driveID string) (drive.FileMeta, error)
 }
 
 func (m *mockDriveWriter) record(s string) {
@@ -34,13 +36,25 @@ func (m *mockDriveWriter) record(s string) {
 	m.mu.Unlock()
 }
 
-func (m *mockDriveWriter) CreateFolder(ctx context.Context, parentDriveID, name string, modifiedTimeNano int64) (drive.FileMeta, error) {
+func (m *mockDriveWriter) GenerateFileID(ctx context.Context) (string, error) {
+	if m.genIDFn != nil {
+		m.record("genid")
+		return m.genIDFn(ctx)
+	}
+	return "", nil
+}
+
+func (m *mockDriveWriter) CreateFolder(ctx context.Context, parentDriveID, name string, modifiedTimeNano int64, pregeneratedID string) (drive.FileMeta, error) {
 	m.record("mkdir:" + parentDriveID + ":" + name)
 	if m.createDirFn != nil {
-		return m.createDirFn(ctx, parentDriveID, name, modifiedTimeNano)
+		return m.createDirFn(ctx, parentDriveID, name, modifiedTimeNano, pregeneratedID)
+	}
+	id := pregeneratedID
+	if id == "" {
+		id = "drv-dir-" + name
 	}
 	return drive.FileMeta{
-		ID:                   "drv-dir-" + name,
+		ID:                   id,
 		Name:                 name,
 		MimeType:             drive.MimeTypeFolder,
 		ModifiedTimeUnixNano: modifiedTimeNano,
@@ -84,7 +98,11 @@ func (m *mockDriveWriter) PatchFileMetadata(ctx context.Context, driveID string,
 	return drive.FileMeta{ID: driveID}, nil
 }
 
-func (m *mockDriveWriter) GetFileMeta(context.Context, string) (drive.FileMeta, error) {
+func (m *mockDriveWriter) GetFileMeta(ctx context.Context, driveID string) (drive.FileMeta, error) {
+	m.record("get:" + driveID)
+	if m.getMetaFn != nil {
+		return m.getMetaFn(ctx, driveID)
+	}
 	return drive.FileMeta{}, nil
 }
 
@@ -256,10 +274,13 @@ func TestUploaderAuthPauseTerminal403UtimensTrashAndRenameMove(t *testing.T) {
 
 	var authBlockedOnce atomic.Bool
 	authBlockedOnce.Store(true)
-	var sawTrash, sawRename, sawMove atomic.Bool
+	var sawUtimens, sawTrash, sawRename, sawMove atomic.Bool
 	dw.patchFn = func(ctx context.Context, driveID string, patch drive.MetadataPatch) (drive.FileMeta, error) {
 		if authBlockedOnce.Swap(false) {
 			return drive.FileMeta{}, auth.ErrAuthRequired
+		}
+		if driveID == "drv-meta" && patch.ModifiedTime != nil && *patch.ModifiedTime == 5555 {
+			sawUtimens.Store(true)
 		}
 		if patch.Trashed != nil && *patch.Trashed && driveID == "drv-orphan" {
 			sawTrash.Store(true)
@@ -335,7 +356,8 @@ func TestUploaderAuthPauseTerminal403UtimensTrashAndRenameMove(t *testing.T) {
 	// Valid utimens, detached trash, rename, and move drain while terminal quota error parks cleanly (PendingCount == 1).
 	waitUntil(t, 3*time.Second, func() bool {
 		ops, err := st.ListPendingUploadOps(ctx)
-		return err == nil && len(ops) == 1 && ops[0].Attempts == 1 && sawTrash.Load() && sawRename.Load() && sawMove.Load()
+		return err == nil && len(ops) == 1 && ops[0].Attempts == 1 &&
+			sawUtimens.Load() && sawTrash.Load() && sawRename.Load() && sawMove.Load()
 	}, "valid ops drain and terminal quota op parks")
 
 	ops, err := st.ListPendingUploadOps(ctx)
@@ -485,4 +507,294 @@ func TestUploaderReviewSecurityOrphanMoveAndCanceledCommit(t *testing.T) {
 	if n, err := st.CountPendingUploads(ctx); err != nil || n != 0 {
 		t.Fatalf("expected empty queue after canceled-ctx commit: count=%d err=%v", n, err)
 	}
+}
+
+func TestUploaderPregeneratedFolderIDConflictReconcile(t *testing.T) {
+	ctx := context.Background()
+	dw := &mockDriveWriter{}
+	st, _, u, _ := setupUploaderHarness(t, dw)
+
+	var genCalls, dirCalls atomic.Int32
+	dw.genIDFn = func(context.Context) (string, error) {
+		return fmt.Sprintf("pregen-dir-%d", genCalls.Add(1)), nil
+	}
+	dw.createDirFn = func(_ context.Context, _, name string, _ int64, pregeneratedID string) (drive.FileMeta, error) {
+		n := dirCalls.Add(1)
+		if pregeneratedID != "pregen-dir-1" {
+			t.Errorf("attempt %d got pregeneratedID=%q, want pregen-dir-1", n, pregeneratedID)
+		}
+		if n == 1 {
+			return drive.FileMeta{}, errors.New("connection reset after folder create")
+		}
+		return drive.FileMeta{}, drive.ErrConflict
+	}
+	dw.getMetaFn = func(_ context.Context, id string) (drive.FileMeta, error) {
+		if id != "pregen-dir-1" {
+			return drive.FileMeta{}, fmt.Errorf("unexpected GetFileMeta id %q", id)
+		}
+		return drive.FileMeta{
+			ID:                   id,
+			Name:                 "FolderA",
+			MimeType:             drive.MimeTypeFolder,
+			ModifiedTimeUnixNano: 400,
+		}, nil
+	}
+
+	dirNode, err := st.CreateLocalNode(ctx, store.RootNodeID, "FolderA", true, 400, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode FolderA: %v", err)
+	}
+	opID, err := st.EnqueueUploadOp(ctx, store.UploadOp{OpType: store.UploadOpCreate, NodeID: &dirNode.NodeID, OpGeneration: dirNode.Generation})
+	if err != nil {
+		t.Fatalf("EnqueueUploadOp dirNode: %v", err)
+	}
+	u.step(ctx) // Attempt 1 fails after persisting pregenerated_id.
+	if _, err := st.Writer().ExecContext(ctx, `UPDATE upload_queue SET retry_after = 0 WHERE op_id = ?`, opID); err != nil {
+		t.Fatalf("reset retry_after: %v", err)
+	}
+	u.step(ctx) // Attempt 2 reuses pregen-dir-1, hits 409, reconciles via GetFileMeta.
+
+	got, err := st.GetNode(ctx, dirNode.NodeID)
+	if err != nil || got.DriveID == nil || *got.DriveID != "pregen-dir-1" || got.Dirty {
+		t.Fatalf("folder reconcile node = (%+v, %v)", got, err)
+	}
+	if n, err := st.CountPendingUploads(ctx); err != nil || n != 0 || genCalls.Load() != 1 || dirCalls.Load() != 2 {
+		t.Fatalf("unexpected state: pending=%d err=%v genCalls=%d dirCalls=%d", n, err, genCalls.Load(), dirCalls.Load())
+	}
+
+	// Non-folder conflict target must be rejected instead of bound to the folder node.
+	badDir, err := st.CreateLocalNode(ctx, store.RootNodeID, "FolderBad", true, 410, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode FolderBad: %v", err)
+	}
+	if _, err := st.EnqueueUploadOp(ctx, store.UploadOp{OpType: store.UploadOpCreate, NodeID: &badDir.NodeID, OpGeneration: badDir.Generation}); err != nil {
+		t.Fatalf("enqueue badDir: %v", err)
+	}
+	dw.createDirFn = func(_ context.Context, _, _ string, _ int64, pregeneratedID string) (drive.FileMeta, error) {
+		return drive.FileMeta{}, drive.ErrConflict
+	}
+	dw.getMetaFn = func(_ context.Context, id string) (drive.FileMeta, error) {
+		return drive.FileMeta{ID: id, Name: "not-a-folder", MimeType: "text/plain"}, nil
+	}
+	u.step(ctx)
+	gotBad, _ := st.GetNode(ctx, badDir.NodeID)
+	badOps, _ := st.ListPendingUploadOps(ctx)
+	if gotBad.DriveID != nil || len(badOps) != 1 || badOps[0].LastError == "" {
+		t.Fatalf("non-folder 409 must keep DriveID nil and retain failed op: node=%+v ops=%+v", gotBad, badOps)
+	}
+}
+
+func TestUploaderSnapshotIsolationUpdateOmitNameAndConcurrentUtimens(t *testing.T) {
+	ctx := context.Background()
+	dw := &mockDriveWriter{}
+	st, blobs, u, _ := setupUploaderHarness(t, dw)
+	rootID := store.RootNodeID
+
+	// (b) CR Thread 5: Overwriting live blob mid-upload sends pure gen1 then pure gen2 without tearing.
+	snapNode, err := st.UpsertNode(ctx, store.Node{
+		ParentID: &rootID, DriveID: strPtr("drv-snap"), DriveName: "snap.bin", CanEdit: true, CanDownload: true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode snapNode: %v", err)
+	}
+	_, snapGen1, err := blobs.WriteLocalAt(ctx, snapNode.NodeID, []byte("AAAAAAAA"), 0, 1000)
+	if err != nil {
+		t.Fatalf("WriteLocalAt gen1: %v", err)
+	}
+	if _, err := st.EnqueueOrCoalesceContentUpload(ctx, snapNode.NodeID, 0); err != nil {
+		t.Fatalf("enqueue snapNode: %v", err)
+	}
+	var uploadedBodies []string
+	var attempt atomic.Int32
+	dw.updateFn = func(opCtx context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error) {
+		cur := attempt.Add(1)
+		if cur == 1 {
+			first := make([]byte, 4)
+			if _, err := io.ReadFull(req.Content, first); err != nil {
+				t.Fatalf("read first half: %v", err)
+			}
+			if _, _, err := blobs.WriteLocalAt(opCtx, snapNode.NodeID, []byte("BBBBBBBB"), 0, 2000); err != nil {
+				t.Fatalf("overwrite gen2 mid-upload: %v", err)
+			}
+			if _, err := st.EnqueueOrCoalesceContentUpload(opCtx, snapNode.NodeID, 0); err != nil {
+				t.Fatalf("coalesce gen2 mid-upload: %v", err)
+			}
+			rest, err := io.ReadAll(req.Content)
+			if err != nil {
+				t.Fatalf("read second half: %v", err)
+			}
+			uploadedBodies = append(uploadedBodies, string(first)+string(rest))
+		} else {
+			all, err := io.ReadAll(req.Content)
+			if err != nil {
+				t.Fatalf("read gen2: %v", err)
+			}
+			uploadedBodies = append(uploadedBodies, string(all))
+		}
+		return drive.FileMeta{ID: req.DriveID, Size: req.Size, HeadRevisionID: fmt.Sprintf("r-%d", cur), ModifiedTimeUnixNano: req.ModifiedTime}, nil
+	}
+	u.step(ctx) // Uploads gen1 cleanly from snapshot; ApplyUploadUpdateResult preserves gen2 dirty state.
+	midNode, _ := st.GetNode(ctx, snapNode.NodeID)
+	if !midNode.Dirty || midNode.Generation != snapGen1.Generation+1 {
+		t.Fatalf("expected node still dirty at gen %d after concurrent overwrite, got %+v", snapGen1.Generation+1, midNode)
+	}
+	u.step(ctx) // Uploads gen2 cleanly.
+	if len(uploadedBodies) != 2 || uploadedBodies[0] != "AAAAAAAA" || uploadedBodies[1] != "BBBBBBBB" {
+		t.Fatalf("snapshot isolation mismatch: uploaded=%v", uploadedBodies)
+	}
+	cleanSnap, _ := st.GetNode(ctx, snapNode.NodeID)
+	if cleanSnap.Dirty {
+		t.Fatalf("expected snapNode clean after gen2 upload, got %+v", cleanSnap)
+	}
+
+	// (c) CR Thread 15: UpdateFileResumable omits Name even when LocalName differs from DriveName.
+	slashNode, err := st.UpsertNode(ctx, store.Node{
+		ParentID: &rootID, DriveID: strPtr("drv-slash"), DriveName: "Q1/Report.txt", LocalName: "Q1\u2215Report.txt", CanEdit: true, CanDownload: true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode slashNode: %v", err)
+	}
+	if _, _, err := blobs.WriteLocalAt(ctx, slashNode.NodeID, []byte("v2"), 0, 1500); err != nil {
+		t.Fatalf("WriteLocalAt slashNode: %v", err)
+	}
+	if _, err := st.EnqueueOrCoalesceContentUpload(ctx, slashNode.NodeID, 0); err != nil {
+		t.Fatalf("enqueue slashNode: %v", err)
+	}
+	var gotUpdateName string
+	sawUpdate := false
+	dw.updateFn = func(_ context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error) {
+		sawUpdate = true
+		gotUpdateName = req.Name
+		return drive.FileMeta{ID: req.DriveID, Size: req.Size, HeadRevisionID: "r-slash", ModifiedTimeUnixNano: req.ModifiedTime}, nil
+	}
+	u.step(ctx)
+	if !sawUpdate || gotUpdateName != "" {
+		t.Fatalf("expected UpdateFileResumable to omit Name, sawUpdate=%v name=%q", sawUpdate, gotUpdateName)
+	}
+
+	// (d) CR Thread 8: Concurrent UpdateNodeMTime(T2) during PatchFileMetadata(T1) preserves T2 for next PATCH.
+	utNode, err := st.UpsertNode(ctx, store.Node{
+		ParentID: &rootID, DriveID: strPtr("drv-ut"), DriveName: "ut.txt", CanEdit: true, MTime: 100,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode utNode: %v", err)
+	}
+	if _, err := st.UpdateNodeMTime(ctx, utNode.NodeID, 1000, true); err != nil {
+		t.Fatalf("UpdateNodeMTime T1: %v", err)
+	}
+	var sentTimes []int64
+	patchStarted := make(chan struct{})
+	releasePatch := make(chan struct{})
+	var patchCount atomic.Int32
+	dw.patchFn = func(_ context.Context, id string, patch drive.MetadataPatch) (drive.FileMeta, error) {
+		if patch.ModifiedTime != nil {
+			sentTimes = append(sentTimes, *patch.ModifiedTime)
+		}
+		if patchCount.Add(1) == 1 {
+			close(patchStarted)
+			<-releasePatch
+		}
+		return drive.FileMeta{ID: id}, nil
+	}
+	stepDone := make(chan struct{})
+	go func() {
+		u.step(ctx)
+		close(stepDone)
+	}()
+	<-patchStarted
+	if _, err := st.UpdateNodeMTime(ctx, utNode.NodeID, 2000, true); err != nil {
+		t.Fatalf("UpdateNodeMTime T2: %v", err)
+	}
+	close(releasePatch)
+	<-stepDone
+	u.step(ctx)
+	if len(sentTimes) != 2 || sentTimes[0] != 1000 || sentTimes[1] != 2000 {
+		t.Fatalf("expected utimens sequence [1000 2000], got %v", sentTimes)
+	}
+}
+
+func TestUploaderStoreErrorHandlingAndStopStartRace(t *testing.T) {
+	ctx := context.Background()
+
+	// (e) CR Thread 11: NextUploadRetryAt failure sets LastError and returns baseBackoff.
+	dwErr := &mockDriveWriter{}
+	stErr, _, uErr, _ := setupUploaderHarness(t, dwErr)
+	uErr.onAfterEmptyListReady = func() {
+		_ = stErr.Close()
+	}
+	delay, idle := uErr.step(ctx)
+	if delay != uErr.baseBackoff || !idle || uErr.Status(ctx).LastError == "" {
+		t.Fatalf("NextUploadRetryAt error handling = (delay=%v idle=%v err=%q)", delay, idle, uErr.Status(ctx).LastError)
+	}
+
+	// (f) CR Thread 12: RecordUploadFailure ErrNotFound is obsolete (false,0), store error returns (true, baseBackoff).
+	dwF := &mockDriveWriter{}
+	stF, _, uF, _ := setupUploaderHarness(t, dwF)
+	missingOp := store.UploadOp{OpID: 999999, OpType: store.UploadOpCreate}
+	if stopBatch, waitDur := uF.handleOpError(ctx, missingOp, drive.ErrStorageQuotaExceeded); stopBatch || waitDur != 0 {
+		t.Fatalf("missing terminal op handleOpError = (%v, %v), want (false, 0)", stopBatch, waitDur)
+	}
+	if stopBatch, waitDur := uF.handleOpError(ctx, missingOp, errors.New("transient")); stopBatch || waitDur != 0 {
+		t.Fatalf("missing transient op handleOpError = (%v, %v), want (false, 0)", stopBatch, waitDur)
+	}
+	_ = stF.Close()
+	if stopBatch, waitDur := uF.handleOpError(ctx, missingOp, drive.ErrStorageQuotaExceeded); !stopBatch || waitDur != uF.baseBackoff {
+		t.Fatalf("closed store terminal handleOpError = (%v, %v), want (true, %v)", stopBatch, waitDur, uF.baseBackoff)
+	}
+	if stopBatch, waitDur := uF.handleOpError(ctx, missingOp, errors.New("transient")); !stopBatch || waitDur != uF.baseBackoff {
+		t.Fatalf("closed store transient handleOpError = (%v, %v), want (true, %v)", stopBatch, waitDur, uF.baseBackoff)
+	}
+
+	// (g) CR Thread 10: Stop waits only on Run 1's done channel and does not block on subsequent Start.
+	dwRace := &mockDriveWriter{}
+	stRace, blobsRace, uRace, _ := setupUploaderHarness(t, dwRace)
+	f1, err := stRace.CreateLocalNode(ctx, store.RootNodeID, "stop1.txt", false, 100, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode stop1: %v", err)
+	}
+	if err := blobsRace.CreateEmptyDirtyBlob(ctx, f1.NodeID); err != nil {
+		t.Fatalf("CreateEmptyDirtyBlob stop1: %v", err)
+	}
+	if _, err := stRace.EnqueueOrCoalesceContentUpload(ctx, f1.NodeID, 0); err != nil {
+		t.Fatalf("enqueue stop1: %v", err)
+	}
+
+	entered1 := make(chan struct{})
+	entered2 := make(chan struct{})
+	release2 := make(chan struct{})
+	var run atomic.Int32
+	dwRace.createFn = func(opCtx context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error) {
+		if run.Add(1) == 1 {
+			close(entered1)
+			<-opCtx.Done()
+			return drive.FileMeta{}, opCtx.Err()
+		}
+		close(entered2)
+		<-release2
+		return drive.FileMeta{ID: "drv-" + req.Name, Name: req.Name}, nil
+	}
+	if err := uRace.Start(ctx); err != nil {
+		t.Fatalf("Start run1: %v", err)
+	}
+	<-entered1
+
+	stop1Done := make(chan struct{})
+	go func() {
+		uRace.Stop()
+		close(stop1Done)
+	}()
+	for uRace.Start(ctx) != nil {
+		time.Sleep(time.Millisecond)
+	}
+	<-entered2
+
+	select {
+	case <-stop1Done:
+	case <-time.After(500 * time.Millisecond):
+		close(release2)
+		uRace.Stop()
+		t.Fatal("first Stop() blocked on subsequent Start() run")
+	}
+	close(release2)
+	uRace.Stop()
 }
