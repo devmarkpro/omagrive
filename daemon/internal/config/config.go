@@ -406,8 +406,7 @@ func (m *Manager) SnapshotAuthFiles() (*AuthSnapshot, error) {
 			snap.hasConfig = true
 			snap.configIsSymlink = true
 			snap.configSymlinkTarget = target
-		}
-		if data, err := readRegularFile(cfgPath, false); err == nil {
+		} else if data, err := readRegularFile(cfgPath, false); err == nil {
 			snap.hasConfig = true
 			snap.configData = data
 		} else if !errors.Is(err, os.ErrNotExist) {

@@ -39,15 +39,24 @@ type bodyErrTrackerKey struct{}
 
 type bodyErrTracker struct {
 	mu      sync.Mutex
+	hop     uint64
 	readErr error
 }
 
-func (t *bodyErrTracker) record(err error) {
+func (t *bodyErrTracker) beginHop() uint64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.hop++
+	t.readErr = nil
+	return t.hop
+}
+
+func (t *bodyErrTracker) record(hop uint64, err error) {
 	if err == nil || errors.Is(err, io.EOF) {
 		return
 	}
 	t.mu.Lock()
-	if t.readErr == nil {
+	if hop == t.hop && t.readErr == nil {
 		t.readErr = err
 	}
 	t.mu.Unlock()
@@ -62,12 +71,13 @@ func (t *bodyErrTracker) err() error {
 type trackingReadCloser struct {
 	rc      io.ReadCloser
 	tracker *bodyErrTracker
+	hop     uint64
 }
 
 func (r *trackingReadCloser) Read(p []byte) (int, error) {
 	n, err := r.rc.Read(p)
 	if err != nil {
-		r.tracker.record(err)
+		r.tracker.record(r.hop, err)
 	}
 	return n, err
 }
@@ -81,14 +91,20 @@ type bodyErrorTrackingTransport struct {
 }
 
 func (t *bodyErrorTrackingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	tracker, _ := req.Context().Value(bodyErrTrackerKey{}).(*bodyErrTracker)
+	var hop uint64
+	if tracker != nil {
+		hop = tracker.beginHop()
+	}
 	resp, err := t.base.RoundTrip(req)
 	if err != nil || resp == nil || resp.Body == nil {
 		return resp, err
 	}
-	if tracker, ok := req.Context().Value(bodyErrTrackerKey{}).(*bodyErrTracker); ok && tracker != nil {
+	if tracker != nil {
 		resp.Body = &trackingReadCloser{
 			rc:      resp.Body,
 			tracker: tracker,
+			hop:     hop,
 		}
 	}
 	return resp, nil

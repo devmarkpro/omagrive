@@ -40,26 +40,120 @@ func newTestConfigManager(t *testing.T) (*config.Manager, config.Paths) {
 	return config.NewManager(paths), paths
 }
 
-func TestINV_SEC_03_LoopbackBindHostAndPKCE(t *testing.T) {
-	oldMask := syscall.Umask(0)
-	defer syscall.Umask(oldMask)
-
+func newTestConfigManagerWithCreds(t *testing.T, creds config.Credentials) (*config.Manager, config.Paths) {
+	t.Helper()
 	mgr, paths := newTestConfigManager(t)
-	creds := config.Credentials{
-		ClientID:     "synthetic-desktop-client-id.apps.googleusercontent.com",
-		ClientSecret: "GOCSPX-synthetic-desktop-secret",
-	}
 	if err := mgr.SaveCredentials(creds); err != nil {
 		t.Fatalf("SaveCredentials: %v", err)
 	}
+	return mgr, paths
+}
+
+func withPermissiveUmask(t *testing.T) {
+	t.Helper()
+	oldMask := syscall.Umask(0)
+	t.Cleanup(func() { syscall.Umask(oldMask) })
+}
+
+func mustNewFlowManager(t *testing.T, opts FlowOptions) *FlowManager {
+	t.Helper()
+	fm, err := NewFlowManager(opts)
+	if err != nil {
+		t.Fatalf("NewFlowManager: %v", err)
+	}
+	return fm
+}
+
+func newStaticTokenServer(t *testing.T, accessToken, refreshToken string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  accessToken,
+			"token_type":    "Bearer",
+			"refresh_token": refreshToken,
+			"expires_in":    3600,
+		})
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func completeOAuthCallback(ctx context.Context, rawAuthURL, code string) error {
+	parsed, err := url.Parse(rawAuthURL)
+	if err != nil {
+		return err
+	}
+	q := parsed.Query()
+	redir, err := url.Parse(q.Get("redirect_uri"))
+	if err != nil {
+		return err
+	}
+	cbq := redir.Query()
+	cbq.Set("state", q.Get("state"))
+	cbq.Set("code", code)
+	redir.RawQuery = cbq.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, redir.String(), nil)
+	if err != nil {
+		return err
+	}
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		return err
+	}
+	_ = resp.Body.Close()
+	return nil
+}
+
+func newMockCallbackFlowManager(
+	t *testing.T,
+	mgr *config.Manager,
+	creds *config.Credentials,
+	tokenSrv *httptest.Server,
+	authCode string,
+	acct AccountInfo,
+) *FlowManager {
+	t.Helper()
+	return mustNewFlowManager(t, FlowOptions{
+		ConfigManager: mgr,
+		Credentials:   creds,
+		Endpoint: oauth2.Endpoint{
+			AuthURL:  "https://accounts.google.com/o/oauth2/v2/auth",
+			TokenURL: tokenSrv.URL + "/token",
+		},
+		HTTPClient: tokenSrv.Client(),
+		BrowserOpener: func(ctx context.Context, rawAuthURL string) error {
+			return completeOAuthCallback(ctx, rawAuthURL, authCode)
+		},
+		AccountResolver: func(context.Context, oauth2.TokenSource) (AccountInfo, error) {
+			return acct, nil
+		},
+	})
+}
+
+func waitSignal(t *testing.T, ch <-chan struct{}, msg string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		t.Fatal(msg)
+	}
+}
+
+func TestINV_SEC_03_LoopbackBindHostAndPKCE(t *testing.T) {
+	withPermissiveUmask(t)
 
 	const (
+		clientID     = "synthetic-desktop-client-id.apps.googleusercontent.com"
+		clientSecret = "GOCSPX-synthetic-desktop-secret"
 		authCode     = "4/0A-synthetic-auth-code-pkce"
 		accessToken  = "ya29.synthetic-access-token-pkce"
 		refreshToken = "1//synthetic-refresh-token-pkce"
 		accountID    = "perm-acct-1001"
 		accountEmail = "mark@example.com"
 	)
+	creds := config.Credentials{ClientID: clientID, ClientSecret: clientSecret}
+	mgr, paths := newTestConfigManagerWithCreds(t, creds)
 
 	var (
 		mu                sync.Mutex
@@ -270,26 +364,13 @@ func TestINV_SEC_03_LoopbackBindHostAndPKCE(t *testing.T) {
 }
 
 func TestINV_SEC_03_RejectsInvalidState(t *testing.T) {
-	mgr, _ := newTestConfigManager(t)
-	if err := mgr.SaveCredentials(config.Credentials{
+	mgr, _ := newTestConfigManagerWithCreds(t, config.Credentials{
 		ClientID:     "cid",
 		ClientSecret: "csec",
-	}); err != nil {
-		t.Fatalf("SaveCredentials: %v", err)
-	}
+	})
+	tokenSrv := newStaticTokenServer(t, "ya29.valid-after-bad-state", "1//valid-after-bad-state")
 
-	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"access_token":  "ya29.valid-after-bad-state",
-			"token_type":    "Bearer",
-			"refresh_token": "1//valid-after-bad-state",
-			"expires_in":    3600,
-		})
-	}))
-	defer tokenSrv.Close()
-
-	fm, err := NewFlowManager(FlowOptions{
+	fm := mustNewFlowManager(t, FlowOptions{
 		ConfigManager: mgr,
 		Endpoint: oauth2.Endpoint{
 			AuthURL:  "https://accounts.google.com/o/oauth2/v2/auth",
@@ -302,65 +383,50 @@ func TestINV_SEC_03_RejectsInvalidState(t *testing.T) {
 			redir, _ := url.Parse(q.Get("redirect_uri"))
 			client := &http.Client{Timeout: 5 * time.Second}
 
-			// 1. Missing state -> 400 (flow stays alive).
+			sendProbe := func(method, targetURL, label string, wantStatus int) error {
+				req, reqErr := http.NewRequestWithContext(ctx, method, targetURL, nil)
+				if reqErr != nil {
+					return reqErr
+				}
+				resp, respErr := client.Do(req)
+				if respErr != nil {
+					return respErr
+				}
+				_ = resp.Body.Close()
+				if resp.StatusCode != wantStatus {
+					t.Errorf("%s status = %d, want %d", label, resp.StatusCode, wantStatus)
+				}
+				return nil
+			}
+
+			// 1. Missing state -> 400; 2. Wrong state -> 400; 3. Wrong method (POST) -> 405; 4. Unknown path -> 404.
 			uNoState := *redir
 			uNoState.RawQuery = "code=evil-code"
-			resp1, err1 := client.Get(uNoState.String())
-			if err1 != nil {
-				return err1
-			}
-			_ = resp1.Body.Close()
-			if resp1.StatusCode != http.StatusBadRequest {
-				t.Errorf("missing state status = %d, want 400", resp1.StatusCode)
-			}
-
-			// 2. Wrong state (even with error=access_denied CSRF) -> 400 (flow stays alive).
 			uBadState := *redir
 			uBadState.RawQuery = "state=wrong-state&error=access_denied"
-			resp2, err2 := client.Get(uBadState.String())
-			if err2 != nil {
-				return err2
-			}
-			_ = resp2.Body.Close()
-			if resp2.StatusCode != http.StatusBadRequest {
-				t.Errorf("wrong state status = %d, want 400", resp2.StatusCode)
-			}
-
-			// 3. Wrong method (POST) -> 405 (flow stays alive).
-			respPost, errPost := client.Post(redir.String()+"?state="+url.QueryEscape(q.Get("state"))+"&code=ok", "text/plain", nil)
-			if errPost != nil {
-				return errPost
-			}
-			_ = respPost.Body.Close()
-			if respPost.StatusCode != http.StatusMethodNotAllowed {
-				t.Errorf("POST callback status = %d, want 405", respPost.StatusCode)
-			}
-
-			// 4. Unknown path -> 404 (flow stays alive).
 			u404 := *redir
 			u404.Path = "/favicon.ico"
-			resp404, err404 := client.Get(u404.String())
-			if err404 != nil {
-				return err404
-			}
-			_ = resp404.Body.Close()
-			if resp404.StatusCode != http.StatusNotFound {
-				t.Errorf("unknown path status = %d, want 404", resp404.StatusCode)
-			}
-
-			// 5. Legitimate callback with matching state succeeds.
 			uGood := *redir
 			gq := uGood.Query()
 			gq.Set("state", q.Get("state"))
 			gq.Set("code", "4/0A-legit-code")
 			uGood.RawQuery = gq.Encode()
-			respGood, errGood := client.Get(uGood.String())
-			if errGood != nil {
-				return errGood
-			}
-			_ = respGood.Body.Close()
-			if respGood.StatusCode != http.StatusOK {
-				t.Errorf("valid callback status = %d, want 200", respGood.StatusCode)
+
+			for _, probe := range []struct {
+				method     string
+				targetURL  string
+				label      string
+				wantStatus int
+			}{
+				{http.MethodGet, uNoState.String(), "missing state", http.StatusBadRequest},
+				{http.MethodGet, uBadState.String(), "wrong state", http.StatusBadRequest},
+				{http.MethodPost, redir.String() + "?state=" + url.QueryEscape(q.Get("state")) + "&code=ok", "POST callback", http.StatusMethodNotAllowed},
+				{http.MethodGet, u404.String(), "unknown path", http.StatusNotFound},
+				{http.MethodGet, uGood.String(), "valid callback", http.StatusOK},
+			} {
+				if pErr := sendProbe(probe.method, probe.targetURL, probe.label, probe.wantStatus); pErr != nil {
+					return pErr
+				}
 			}
 			return nil
 		},
@@ -368,9 +434,6 @@ func TestINV_SEC_03_RejectsInvalidState(t *testing.T) {
 			return AccountInfo{AccountID: "acct-state-ok", Email: "ok@example.com"}, nil
 		},
 	})
-	if err != nil {
-		t.Fatalf("NewFlowManager: %v", err)
-	}
 
 	acct, err := fm.Start(context.Background())
 	if err != nil {
@@ -385,16 +448,10 @@ func TestINV_SEC_03_RejectsInvalidState(t *testing.T) {
 }
 
 func TestINV_SEC_03_RejectsConcurrentFlow(t *testing.T) {
-	mgr, _ := newTestConfigManager(t)
-	if err := mgr.SaveCredentials(config.Credentials{
-		ClientID:     "cid",
-		ClientSecret: "csec",
-	}); err != nil {
-		t.Fatalf("SaveCredentials: %v", err)
-	}
+	mgr, _ := newTestConfigManagerWithCreds(t, config.Credentials{ClientID: "cid", ClientSecret: "csec"})
 
 	started := make(chan struct{})
-	fm, err := NewFlowManager(FlowOptions{
+	fm := mustNewFlowManager(t, FlowOptions{
 		ConfigManager: mgr,
 		Timeout:       5 * time.Second,
 		BrowserOpener: func(ctx context.Context, _ string) error {
@@ -406,9 +463,6 @@ func TestINV_SEC_03_RejectsConcurrentFlow(t *testing.T) {
 			return AccountInfo{AccountID: "unused", Email: "unused@example.com"}, nil
 		},
 	})
-	if err != nil {
-		t.Fatalf("NewFlowManager: %v", err)
-	}
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -416,11 +470,7 @@ func TestINV_SEC_03_RejectsConcurrentFlow(t *testing.T) {
 		errCh <- startErr
 	}()
 
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for first flow to start")
-	}
+	waitSignal(t, started, "timed out waiting for first flow to start")
 
 	if _, concErr := fm.Start(context.Background()); !errors.Is(concErr, ErrFlowInProgress) {
 		t.Fatalf("concurrent Start err = %v, want ErrFlowInProgress", concErr)
@@ -440,66 +490,49 @@ func TestINV_SEC_03_RejectsConcurrentFlow(t *testing.T) {
 }
 
 func TestINV_SEC_03_TimeoutAndCancel(t *testing.T) {
-	t.Run("timeout", func(t *testing.T) {
-		mgr, _ := newTestConfigManager(t)
-		if err := mgr.SaveCredentials(config.Credentials{ClientID: "cid", ClientSecret: "csec"}); err != nil {
-			t.Fatalf("SaveCredentials: %v", err)
-		}
+	noopResolver := func(context.Context, oauth2.TokenSource) (AccountInfo, error) {
+		return AccountInfo{}, nil
+	}
 
-		fm, err := NewFlowManager(FlowOptions{
-			ConfigManager: mgr,
-			Timeout:       40 * time.Millisecond,
+	t.Run("timeout", func(t *testing.T) {
+		mgr, _ := newTestConfigManagerWithCreds(t, config.Credentials{ClientID: "cid", ClientSecret: "csec"})
+		fm := mustNewFlowManager(t, FlowOptions{
+			ConfigManager:   mgr,
+			Timeout:         40 * time.Millisecond,
+			AccountResolver: noopResolver,
 			BrowserOpener: func(ctx context.Context, _ string) error {
 				<-ctx.Done()
 				return ctx.Err()
 			},
-			AccountResolver: func(context.Context, oauth2.TokenSource) (AccountInfo, error) {
-				return AccountInfo{}, nil
-			},
 		})
-		if err != nil {
-			t.Fatalf("NewFlowManager: %v", err)
-		}
 		if _, err := fm.Start(context.Background()); !errors.Is(err, ErrFlowTimedOut) {
 			t.Fatalf("timeout Start err = %v, want ErrFlowTimedOut", err)
 		}
 	})
 
 	t.Run("caller_cancel", func(t *testing.T) {
-		mgr, _ := newTestConfigManager(t)
-		if err := mgr.SaveCredentials(config.Credentials{ClientID: "cid", ClientSecret: "csec"}); err != nil {
-			t.Fatalf("SaveCredentials: %v", err)
-		}
-
+		mgr, _ := newTestConfigManagerWithCreds(t, config.Credentials{ClientID: "cid", ClientSecret: "csec"})
 		ctx, cancel := context.WithCancel(context.Background())
-		fm, err := NewFlowManager(FlowOptions{
-			ConfigManager: mgr,
-			Timeout:       5 * time.Second,
+		fm := mustNewFlowManager(t, FlowOptions{
+			ConfigManager:   mgr,
+			Timeout:         5 * time.Second,
+			AccountResolver: noopResolver,
 			BrowserOpener: func(flowCtx context.Context, _ string) error {
 				cancel()
 				<-flowCtx.Done()
 				return nil
 			},
-			AccountResolver: func(context.Context, oauth2.TokenSource) (AccountInfo, error) {
-				return AccountInfo{}, nil
-			},
 		})
-		if err != nil {
-			t.Fatalf("NewFlowManager: %v", err)
-		}
 		if _, err := fm.Start(ctx); !errors.Is(err, ErrFlowCanceled) {
 			t.Fatalf("canceled Start err = %v, want ErrFlowCanceled", err)
 		}
 	})
 
 	t.Run("access_denied", func(t *testing.T) {
-		mgr, _ := newTestConfigManager(t)
-		if err := mgr.SaveCredentials(config.Credentials{ClientID: "cid", ClientSecret: "csec"}); err != nil {
-			t.Fatalf("SaveCredentials: %v", err)
-		}
-
-		fm, err := NewFlowManager(FlowOptions{
-			ConfigManager: mgr,
+		mgr, _ := newTestConfigManagerWithCreds(t, config.Credentials{ClientID: "cid", ClientSecret: "csec"})
+		fm := mustNewFlowManager(t, FlowOptions{
+			ConfigManager:   mgr,
+			AccountResolver: noopResolver,
 			BrowserOpener: func(ctx context.Context, rawAuthURL string) error {
 				parsed, _ := url.Parse(rawAuthURL)
 				q := parsed.Query()
@@ -518,13 +551,7 @@ func TestINV_SEC_03_TimeoutAndCancel(t *testing.T) {
 				}
 				return nil
 			},
-			AccountResolver: func(context.Context, oauth2.TokenSource) (AccountInfo, error) {
-				return AccountInfo{}, nil
-			},
 		})
-		if err != nil {
-			t.Fatalf("NewFlowManager: %v", err)
-		}
 		if _, err := fm.Start(context.Background()); !errors.Is(err, ErrAccessDenied) {
 			t.Fatalf("access_denied Start err = %v, want ErrAccessDenied", err)
 		}
@@ -698,48 +725,15 @@ func TestFlowManager_PreflightConfigAndPersistenceRollback(t *testing.T) {
 				newRefresh = "1//new-rollback-refresh"
 			)
 
-			tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"access_token":  newAccess,
-					"token_type":    "Bearer",
-					"refresh_token": newRefresh,
-					"expires_in":    3600,
-				})
-			}))
-			defer tokenSrv.Close()
-
-			fm, err := NewFlowManager(FlowOptions{
-				ConfigManager: mgr,
-				Credentials:   &newCreds,
-				Endpoint: oauth2.Endpoint{
-					AuthURL:  "https://accounts.google.com/o/oauth2/v2/auth",
-					TokenURL: tokenSrv.URL + "/token",
-				},
-				HTTPClient: tokenSrv.Client(),
-				BrowserOpener: func(ctx context.Context, rawAuthURL string) error {
-					parsed, _ := url.Parse(rawAuthURL)
-					q := parsed.Query()
-					redir, _ := url.Parse(q.Get("redirect_uri"))
-					cbq := redir.Query()
-					cbq.Set("state", q.Get("state"))
-					cbq.Set("code", "4/0A-rollback-code")
-					redir.RawQuery = cbq.Encode()
-					req, _ := http.NewRequestWithContext(ctx, http.MethodGet, redir.String(), nil)
-					resp, reqErr := (&http.Client{Timeout: 5 * time.Second}).Do(req)
-					if reqErr != nil {
-						return reqErr
-					}
-					_ = resp.Body.Close()
-					return nil
-				},
-				AccountResolver: func(context.Context, oauth2.TokenSource) (AccountInfo, error) {
-					return AccountInfo{AccountID: "acct-new", Email: "new@example.com"}, nil
-				},
-			})
-			if err != nil {
-				t.Fatalf("NewFlowManager: %v", err)
-			}
+			tokenSrv := newStaticTokenServer(t, newAccess, newRefresh)
+			fm := newMockCallbackFlowManager(
+				t,
+				mgr,
+				&newCreds,
+				tokenSrv,
+				"4/0A-rollback-code",
+				AccountInfo{AccountID: "acct-new", Email: "new@example.com"},
+			)
 
 			wantSaveErr := errors.New("injected config save failure")
 			installAfterRenameHook := func(targetFile string) {
@@ -801,30 +795,24 @@ func TestFlowManager_PreflightConfigAndPersistenceRollback(t *testing.T) {
 			}
 		}
 
-		t.Run("with_prior_credentials_and_token", func(t *testing.T) {
-			runRollbackCase(t, true, "before_config")
-		})
-		t.Run("fresh_install_without_prior_files", func(t *testing.T) {
-			runRollbackCase(t, false, "before_config")
-		})
-		t.Run("post_rename_credentials_failure_with_prior", func(t *testing.T) {
-			runRollbackCase(t, true, "after_creds")
-		})
-		t.Run("post_rename_credentials_failure_fresh", func(t *testing.T) {
-			runRollbackCase(t, false, "after_creds")
-		})
-		t.Run("post_rename_token_failure_with_prior", func(t *testing.T) {
-			runRollbackCase(t, true, "after_token")
-		})
-		t.Run("post_rename_token_failure_fresh", func(t *testing.T) {
-			runRollbackCase(t, false, "after_token")
-		})
-		t.Run("post_rename_config_failure_with_prior", func(t *testing.T) {
-			runRollbackCase(t, true, "after_config")
-		})
-		t.Run("post_rename_config_failure_fresh", func(t *testing.T) {
-			runRollbackCase(t, false, "after_config")
-		})
+		for _, tc := range []struct {
+			name      string
+			withPrior bool
+			hookStage string
+		}{
+			{"with_prior_credentials_and_token", true, "before_config"},
+			{"fresh_install_without_prior_files", false, "before_config"},
+			{"post_rename_credentials_failure_with_prior", true, "after_creds"},
+			{"post_rename_credentials_failure_fresh", false, "after_creds"},
+			{"post_rename_token_failure_with_prior", true, "after_token"},
+			{"post_rename_token_failure_fresh", false, "after_token"},
+			{"post_rename_config_failure_with_prior", true, "after_config"},
+			{"post_rename_config_failure_fresh", false, "after_config"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				runRollbackCase(t, tc.withPrior, tc.hookStage)
+			})
+		}
 	})
 
 	t.Run("symlinked_config_preserved_on_failed_sign_in_rollback", func(t *testing.T) {
@@ -860,49 +848,16 @@ func TestFlowManager_PreflightConfigAndPersistenceRollback(t *testing.T) {
 			t.Fatalf("SaveToken prior: %v", err)
 		}
 
-		tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"access_token":  "ya29.new-sym-access",
-				"token_type":    "Bearer",
-				"refresh_token": "1//new-sym-refresh",
-				"expires_in":    3600,
-			})
-		}))
-		defer tokenSrv.Close()
-
+		tokenSrv := newStaticTokenServer(t, "ya29.new-sym-access", "1//new-sym-refresh")
 		newCreds := config.Credentials{ClientID: "new-sym-cid", ClientSecret: "GOCSPX-new-sym"}
-		fm, err := NewFlowManager(FlowOptions{
-			ConfigManager: mgr,
-			Credentials:   &newCreds,
-			Endpoint: oauth2.Endpoint{
-				AuthURL:  "https://accounts.google.com/o/oauth2/v2/auth",
-				TokenURL: tokenSrv.URL + "/token",
-			},
-			HTTPClient: tokenSrv.Client(),
-			BrowserOpener: func(ctx context.Context, rawAuthURL string) error {
-				parsed, _ := url.Parse(rawAuthURL)
-				q := parsed.Query()
-				redir, _ := url.Parse(q.Get("redirect_uri"))
-				cbq := redir.Query()
-				cbq.Set("state", q.Get("state"))
-				cbq.Set("code", "4/0A-sym-rollback")
-				redir.RawQuery = cbq.Encode()
-				req, _ := http.NewRequestWithContext(ctx, http.MethodGet, redir.String(), nil)
-				resp, reqErr := (&http.Client{Timeout: 5 * time.Second}).Do(req)
-				if reqErr != nil {
-					return reqErr
-				}
-				_ = resp.Body.Close()
-				return nil
-			},
-			AccountResolver: func(context.Context, oauth2.TokenSource) (AccountInfo, error) {
-				return AccountInfo{AccountID: "acct-sym-new", Email: "symnew@example.com"}, nil
-			},
-		})
-		if err != nil {
-			t.Fatalf("NewFlowManager: %v", err)
-		}
+		fm := newMockCallbackFlowManager(
+			t,
+			mgr,
+			&newCreds,
+			tokenSrv,
+			"4/0A-sym-rollback",
+			AccountInfo{AccountID: "acct-sym-new", Email: "symnew@example.com"},
+		)
 
 		wantCfgErr := errors.New("injected config syncDir failure on symlink")
 		var fired atomic.Bool
@@ -952,49 +907,17 @@ func TestFlowManager_PreflightConfigAndPersistenceRollback(t *testing.T) {
 		}
 
 		newCreds := config.Credentials{ClientID: "valid-cid", ClientSecret: "GOCSPX-valid-secret"}
-		tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"access_token":  "ya29.replaced-access",
-				"token_type":    "Bearer",
-				"refresh_token": "1//replaced-refresh",
-				"expires_in":    3600,
-			})
-		}))
-		defer tokenSrv.Close()
+		tokenSrv := newStaticTokenServer(t, "ya29.replaced-access", "1//replaced-refresh")
 
 		newFlow := func(beforeCfgErr error) *FlowManager {
-			fm, err := NewFlowManager(FlowOptions{
-				ConfigManager: mgr,
-				Credentials:   &newCreds,
-				Endpoint: oauth2.Endpoint{
-					AuthURL:  "https://accounts.google.com/o/oauth2/v2/auth",
-					TokenURL: tokenSrv.URL + "/token",
-				},
-				HTTPClient: tokenSrv.Client(),
-				BrowserOpener: func(ctx context.Context, rawAuthURL string) error {
-					parsed, _ := url.Parse(rawAuthURL)
-					q := parsed.Query()
-					redir, _ := url.Parse(q.Get("redirect_uri"))
-					cbq := redir.Query()
-					cbq.Set("state", q.Get("state"))
-					cbq.Set("code", "4/0A-replace-corrupt")
-					redir.RawQuery = cbq.Encode()
-					req, _ := http.NewRequestWithContext(ctx, http.MethodGet, redir.String(), nil)
-					resp, reqErr := (&http.Client{Timeout: 5 * time.Second}).Do(req)
-					if reqErr != nil {
-						return reqErr
-					}
-					_ = resp.Body.Close()
-					return nil
-				},
-				AccountResolver: func(context.Context, oauth2.TokenSource) (AccountInfo, error) {
-					return AccountInfo{AccountID: "acct-repaired", Email: "repaired@example.com"}, nil
-				},
-			})
-			if err != nil {
-				t.Fatalf("NewFlowManager: %v", err)
-			}
+			fm := newMockCallbackFlowManager(
+				t,
+				mgr,
+				&newCreds,
+				tokenSrv,
+				"4/0A-replace-corrupt",
+				AccountInfo{AccountID: "acct-repaired", Email: "repaired@example.com"},
+			)
 			if beforeCfgErr != nil {
 				fm.beforeSaveConfigHookForTest = func() error { return beforeCfgErr }
 			}
@@ -1030,17 +953,13 @@ func TestFlowManager_PreflightConfigAndPersistenceRollback(t *testing.T) {
 }
 
 func TestPersistentTokenSource_AutoRefreshAndInvalidGrant(t *testing.T) {
-	oldMask := syscall.Umask(0)
-	defer syscall.Umask(oldMask)
+	withPermissiveUmask(t)
 
-	mgr, paths := newTestConfigManager(t)
 	creds := config.Credentials{
 		ClientID:     "cid-refresh",
 		ClientSecret: "GOCSPX-synthetic-refresh-secret",
 	}
-	if err := mgr.SaveCredentials(creds); err != nil {
-		t.Fatalf("SaveCredentials: %v", err)
-	}
+	mgr, paths := newTestConfigManagerWithCreds(t, creds)
 
 	const (
 		oldAccess   = "ya29.synthetic-expired-access"
@@ -1159,6 +1078,91 @@ func TestPersistentTokenSource_AutoRefreshAndInvalidGrant(t *testing.T) {
 	}
 }
 
+type warnHookHandler struct {
+	slog.Handler
+	onWarn func()
+}
+
+func (h *warnHookHandler) Handle(ctx context.Context, r slog.Record) error {
+	if r.Level >= slog.LevelWarn && h.onWarn != nil {
+		h.onWarn()
+	}
+	return h.Handler.Handle(ctx, r)
+}
+
+func TestPersistentTokenSource_GateUnlockedBeforeAuthWarningLog(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		refreshToken string
+	}{
+		{"missing_refresh_token", ""},
+		{"invalid_grant", "1//synthetic-revoked"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr, _ := newTestConfigManagerWithCreds(t, config.Credentials{
+				ClientID:     "cid-warn-gate",
+				ClientSecret: "GOCSPX-warn-gate-secret",
+			})
+			if err := mgr.SaveToken(config.Token{
+				AccessToken:  "ya29.expired-warn-gate",
+				TokenType:    "Bearer",
+				RefreshToken: tc.refreshToken,
+				Expiry:       time.Now().Add(-time.Hour),
+			}); err != nil {
+				t.Fatalf("SaveToken: %v", err)
+			}
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid_grant"})
+			}))
+			defer srv.Close()
+
+			var (
+				pts    *PersistentTokenSource
+				events []string
+			)
+			logger := slog.New(&warnHookHandler{
+				Handler: slog.NewTextHandler(io.Discard, nil),
+				onWarn: func() {
+					events = append(events, "warn")
+					select {
+					case pts.gate <- struct{}{}:
+						<-pts.gate
+					default:
+						t.Error("p.gate still held while slog.Warn executed")
+					}
+				},
+			})
+
+			var err error
+			pts, err = NewPersistentTokenSource(TokenSourceOptions{
+				ConfigManager: mgr,
+				Endpoint: oauth2.Endpoint{
+					AuthURL:  "https://accounts.google.com/o/oauth2/v2/auth",
+					TokenURL: srv.URL + "/token",
+				},
+				HTTPClient: srv.Client(),
+				Logger:     logger,
+				OnAuthError: func(error) {
+					events = append(events, "callback")
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewPersistentTokenSource: %v", err)
+			}
+
+			if _, tokErr := pts.TokenWithContext(context.Background()); !errors.Is(tokErr, ErrAuthRequired) {
+				t.Fatalf("TokenWithContext err = %v, want ErrAuthRequired", tokErr)
+			}
+			if len(events) != 2 || events[0] != "warn" || events[1] != "callback" {
+				t.Fatalf("event order = %v, want [warn callback]", events)
+			}
+		})
+	}
+}
+
 func TestRevokeToken_BestEffort(t *testing.T) {
 	const secretToken = "1//synthetic-revoke-secret-token"
 
@@ -1253,7 +1257,7 @@ func TestRevokeToken_BestEffort(t *testing.T) {
 
 	// Verify FlowManager.Revoke delegates using configured RevokeURL and HTTPClient.
 	mgr, _ := newTestConfigManager(t)
-	fm, err := NewFlowManager(FlowOptions{
+	fm := mustNewFlowManager(t, FlowOptions{
 		ConfigManager: mgr,
 		RevokeURL:     srv.URL,
 		HTTPClient:    srv.Client(),
@@ -1261,9 +1265,6 @@ func TestRevokeToken_BestEffort(t *testing.T) {
 			return AccountInfo{}, nil
 		},
 	})
-	if err != nil {
-		t.Fatalf("NewFlowManager for Revoke: %v", err)
-	}
 	mu.Lock()
 	gotToken = ""
 	mu.Unlock()
@@ -1307,10 +1308,7 @@ func TestIsInvalidGrant_NegativeNonOAuthError(t *testing.T) {
 }
 
 func TestPersistentTokenSource_ContextTimeoutWhileGateHeld(t *testing.T) {
-	mgr, _ := newTestConfigManager(t)
-	if err := mgr.SaveCredentials(config.Credentials{ClientID: "cid", ClientSecret: "csec"}); err != nil {
-		t.Fatalf("SaveCredentials: %v", err)
-	}
+	mgr, _ := newTestConfigManagerWithCreds(t, config.Credentials{ClientID: "cid", ClientSecret: "csec"})
 	if err := mgr.SaveToken(config.Token{
 		AccessToken:  "ya29.expired",
 		TokenType:    "Bearer",
@@ -1365,11 +1363,7 @@ func TestPersistentTokenSource_ContextTimeoutWhileGateHeld(t *testing.T) {
 		firstDone <- firstErr
 	}()
 
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for first refresh to reach token endpoint")
-	}
+	waitSignal(t, started, "timed out waiting for first refresh to reach token endpoint")
 
 	waitCtx, waitCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer waitCancel()

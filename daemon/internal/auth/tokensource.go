@@ -134,6 +134,7 @@ func (p *PersistentTokenSource) TokenWithContext(ctx context.Context) (*oauth2.T
 	}
 	if !seed.Valid() && strings.TrimSpace(seed.RefreshToken) == "" {
 		authErr := fmt.Errorf("%w: token expired and refresh token missing", ErrAuthRequired)
+		unlock()
 		p.logger.Warn("oauth token unusable", "error_code", "AUTH_REQUIRED")
 		return nil, p.reportAuthFailure(unlock, authErr)
 	}
@@ -151,6 +152,7 @@ func (p *PersistentTokenSource) TokenWithContext(ctx context.Context) (*oauth2.T
 	if err != nil {
 		if IsInvalidGrant(err) {
 			authErr := fmt.Errorf("%w: refresh token rejected (invalid_grant)", ErrAuthRequired)
+			unlock()
 			p.logger.Warn("oauth token refresh rejected", "error_code", "AUTH_REQUIRED", "reason", "invalid_grant")
 			return nil, p.reportAuthFailure(unlock, authErr)
 		}

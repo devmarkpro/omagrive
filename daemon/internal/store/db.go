@@ -1076,9 +1076,9 @@ type ApplyCrawlResult struct {
 }
 
 // ApplyInitialCrawl atomically binds rootDriveID, prunes stale clean unpinned
-// nodes leaf-first (preserving dirty rows + ancestors and direct_pin rows per
-// INV-DATA-03), upserts all staged entries in topological order, and records
-// startPageToken in a single SQLite transaction.
+// nodes leaf-first (preserving dirty rows + ancestors and active effectively
+// pinned subtrees per INV-DATA-02, INV-DATA-03), upserts all staged entries in
+// topological order, and records startPageToken in a single SQLite transaction.
 func (s *Store) ApplyInitialCrawl(ctx context.Context, rootDriveID, startPageToken string, entries []CrawlEntry) (ApplyCrawlResult, error) {
 	rootID := strings.TrimSpace(rootDriveID)
 	if rootID == "" {
@@ -1266,28 +1266,35 @@ func pruneStaleCleanNodesTx(ctx context.Context, tx *sql.Tx, keepDriveIDs map[st
 		driveID   sql.NullString
 		dirty     bool
 		directPin bool
+		trashed   bool
 	}
 
-	rows, err := tx.QueryContext(ctx, `SELECT node_id, COALESCE(parent_id, 0), drive_id, dirty, direct_pin FROM nodes`)
+	rows, err := tx.QueryContext(ctx, `SELECT node_id, COALESCE(parent_id, 0), drive_id, dirty, direct_pin, trashed FROM nodes`)
 	if err != nil {
 		return 0, 0, fmt.Errorf("list nodes for crawl reconciliation: %w", err)
 	}
 	var all []pruneNode
 	byID := make(map[int64]pruneNode)
+	childrenByParent := make(map[int64][]int64)
 	for rows.Next() {
 		var (
-			rec       pruneNode
-			dirtyInt  int
-			pinnedInt int
+			rec        pruneNode
+			dirtyInt   int
+			pinnedInt  int
+			trashedInt int
 		)
-		if scanErr := rows.Scan(&rec.nodeID, &rec.parentID, &rec.driveID, &dirtyInt, &pinnedInt); scanErr != nil {
+		if scanErr := rows.Scan(&rec.nodeID, &rec.parentID, &rec.driveID, &dirtyInt, &pinnedInt, &trashedInt); scanErr != nil {
 			_ = rows.Close()
 			return 0, 0, fmt.Errorf("scan node for crawl reconciliation: %w", scanErr)
 		}
 		rec.dirty = dirtyInt != 0
 		rec.directPin = pinnedInt != 0
+		rec.trashed = trashedInt != 0
 		all = append(all, rec)
 		byID[rec.nodeID] = rec
+		if rec.parentID != 0 {
+			childrenByParent[rec.parentID] = append(childrenByParent[rec.parentID], rec.nodeID)
+		}
 	}
 	if rowsErr := rows.Err(); rowsErr != nil {
 		_ = rows.Close()
@@ -1299,10 +1306,35 @@ func pruneStaleCleanNodesTx(ctx context.Context, tx *sql.Tx, keepDriveIDs map[st
 
 	keepSet := make(map[int64]bool, len(all))
 	var seeds []int64
+	var pinQueue []int64
 	for _, rec := range all {
+		if rec.directPin && !rec.trashed {
+			keepSet[rec.nodeID] = true
+			seeds = append(seeds, rec.nodeID)
+			pinQueue = append(pinQueue, rec.nodeID)
+		}
+	}
+
+	// Preserve all active descendants under any active directly pinned node (INV-DATA-02).
+	for head := 0; head < len(pinQueue); head++ {
+		curID := pinQueue[head]
+		for _, childID := range childrenByParent[curID] {
+			childRec, ok := byID[childID]
+			if !ok || childRec.trashed || keepSet[childID] {
+				continue
+			}
+			keepSet[childID] = true
+			seeds = append(seeds, childID)
+			pinQueue = append(pinQueue, childID)
+		}
+	}
+
+	for _, rec := range all {
+		if keepSet[rec.nodeID] {
+			continue
+		}
 		keep := rec.nodeID == RootNodeID ||
 			rec.dirty ||
-			rec.directPin ||
 			!rec.driveID.Valid ||
 			rec.driveID.String == ""
 		if !keep && rec.driveID.Valid {
@@ -1314,7 +1346,7 @@ func pruneStaleCleanNodesTx(ctx context.Context, tx *sql.Tx, keepDriveIDs map[st
 		}
 	}
 
-	// Preserve ancestor chains of every kept node (INV-DATA-03 & parent_id FK integrity).
+	// Preserve ancestor chains of every kept node (INV-DATA-02, INV-DATA-03 & parent_id FK integrity).
 	for _, seedID := range seeds {
 		cur := byID[seedID].parentID
 		steps := 0

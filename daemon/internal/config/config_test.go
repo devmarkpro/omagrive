@@ -829,6 +829,9 @@ func TestINV_SEC_01_AuthSnapshotAndRestore(t *testing.T) {
 			if !symSnap.HasConfig() {
 				t.Fatal("HasConfig unexpectedly false on symlinked config.json")
 			}
+			if symSnap.configData != nil {
+				t.Fatalf("expected symlink SnapshotAuthFiles to skip reading regular configData, got %d bytes", len(symSnap.configData))
+			}
 
 			// Simulate SaveConfig replacing config.json during sign-in (with an after-rename hook test too).
 			hookErr := errors.New("injected syncDir error")
@@ -872,5 +875,24 @@ func TestINV_SEC_01_AuthSnapshotAndRestore(t *testing.T) {
 				t.Fatalf("LoadConfig after symlink restore = (%+v, %v)", gotCfg, lcErr)
 			}
 		})
+	}
+
+	// 4. Symlink config.json pointing to a non-regular target (e.g. directory) succeeds without calling readRegularFile.
+	nonRegPaths := testPaths(t)
+	if err := os.MkdirAll(nonRegPaths.ConfigDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll non-reg ConfigDir: %v", err)
+	}
+	nonRegTarget := t.TempDir()
+	if err := os.Symlink(nonRegTarget, nonRegPaths.ConfigFilePath()); err != nil {
+		t.Fatalf("Symlink non-reg config.json: %v", err)
+	}
+	nonRegMgr := NewManager(nonRegPaths)
+	nonRegSnap, err := nonRegMgr.SnapshotAuthFiles()
+	if err != nil {
+		t.Fatalf("SnapshotAuthFiles symlink to dir: %v", err)
+	}
+	if !nonRegSnap.HasConfig() || !nonRegSnap.configIsSymlink || nonRegSnap.configSymlinkTarget != nonRegTarget || nonRegSnap.configData != nil {
+		t.Fatalf("unexpected non-reg symlink snapshot: has=%v isSym=%v target=%q dataLen=%d",
+			nonRegSnap.HasConfig(), nonRegSnap.configIsSymlink, nonRegSnap.configSymlinkTarget, len(nonRegSnap.configData))
 	}
 }

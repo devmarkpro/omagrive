@@ -1842,8 +1842,8 @@ func TestINV_DATA_03_ApplyInitialCrawlAtomicAndReconciliation(t *testing.T) {
 		t.Fatalf("ApplyInitialCrawl pass 2 res = %+v, want Committed=true Applied=2 CheckpointErr=nil", res2)
 	}
 
-	// Stale clean nested folders + leaf + clean child under pinned folder must be deleted.
-	for _, deletedID := range []string{"stale-outer", "stale-inner", "stale-leaf", "replaced-old", "clean-under-pin"} {
+	// Stale clean unpinned folders and files must be deleted.
+	for _, deletedID := range []string{"stale-outer", "stale-inner", "stale-leaf", "replaced-old"} {
 		if _, err := st.GetByDriveID(ctx, deletedID); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("stale clean node %q survived ApplyInitialCrawl reconciliation: err=%v", deletedID, err)
 		}
@@ -1855,8 +1855,8 @@ func TestINV_DATA_03_ApplyInitialCrawlAtomicAndReconciliation(t *testing.T) {
 		t.Fatalf("replaced file LookupChild(Report.txt) = (%+v, %v)", repNew, err)
 	}
 
-	// Dirty item + ancestor chain AND direct_pin item + ancestor chain remain intact (INV-DATA-03).
-	for _, keptID := range []string{"dirty-parent", "dirty-child", "pin-parent", "pin-sub", "fresh-id"} {
+	// Dirty item + ancestor chain AND active effectively pinned subtree + ancestor chain remain intact (INV-DATA-02, INV-DATA-03).
+	for _, keptID := range []string{"dirty-parent", "dirty-child", "pin-parent", "pin-sub", "clean-under-pin", "fresh-id"} {
 		if _, err := st.GetByDriveID(ctx, keptID); err != nil {
 			t.Fatalf("preserved node %q missing after reconciliation: %v", keptID, err)
 		}
@@ -2004,5 +2004,121 @@ func TestINV_DATA_03_ApplyInitialCrawlReclaimsFreedAncestorName(t *testing.T) {
 	d2Repeat, err := st.GetByDriveID(ctx, "dup-2")
 	if err != nil || d2Repeat.LocalName != "Dup (2)" {
 		t.Fatalf("dup-2 after repeat = (%+v, %v), want 'Dup (2)'", d2Repeat, err)
+	}
+}
+
+func TestINV_DATA_02_ApplyInitialCrawlPreservesPinnedSubtrees(t *testing.T) {
+	ctx := context.Background()
+	st, bs, _ := openTestBlobStore(t)
+
+	const rootID = "root-pin-subtree"
+	// Seed:
+	// (a) Active pinned folder A -> active clean cached child F (chunks present)
+	//     and A -> trashed subfolder SubT -> clean omitted child UnderSubT
+	//     vs unpinned sibling folder U -> stale clean cached child X (chunks present)
+	// (b) Trashed folders with direct_pin = 1 (clean T and dirty TDirty) -> clean omitted children C and CDirty
+	if res, err := st.ApplyInitialCrawl(ctx, rootID, "tok-1", []CrawlEntry{
+		{ParentDriveID: rootID, Node: Node{DriveID: strPtr("folder-A"), DriveName: "PinnedA", IsDir: true}},
+		{ParentDriveID: "folder-A", Node: Node{DriveID: strPtr("file-F"), DriveName: "cached.bin", Size: 4096}},
+		{ParentDriveID: "folder-A", Node: Node{DriveID: strPtr("sub-trashed"), DriveName: "SubTrashed", IsDir: true}},
+		{ParentDriveID: "sub-trashed", Node: Node{DriveID: strPtr("under-sub-trashed"), DriveName: "not_inherited.txt", Size: 512}},
+		{ParentDriveID: rootID, Node: Node{DriveID: strPtr("folder-U"), DriveName: "UnpinnedU", IsDir: true}},
+		{ParentDriveID: "folder-U", Node: Node{DriveID: strPtr("file-X"), DriveName: "stale.bin", Size: 4096}},
+		{ParentDriveID: rootID, Node: Node{DriveID: strPtr("folder-T"), DriveName: "TrashedPinned", IsDir: true}},
+		{ParentDriveID: "folder-T", Node: Node{DriveID: strPtr("file-C"), DriveName: "omitted_clean.bin", Size: 1024}},
+		{ParentDriveID: rootID, Node: Node{DriveID: strPtr("folder-T-dirty"), DriveName: "TrashedPinnedDirty", IsDir: true}},
+		{ParentDriveID: "folder-T-dirty", Node: Node{DriveID: strPtr("file-C-dirty"), DriveName: "omitted_under_dirty_trashed.bin", Size: 1024}},
+	}); err != nil || !res.Committed {
+		t.Fatalf("seed ApplyInitialCrawl = (%+v, %v)", res, err)
+	}
+
+	mustGet := func(driveID string) Node {
+		t.Helper()
+		n, err := st.GetByDriveID(ctx, driveID)
+		if err != nil {
+			t.Fatalf("GetByDriveID(%q): %v", driveID, err)
+		}
+		return n
+	}
+
+	nodeA := mustGet("folder-A")
+	nodeF := mustGet("file-F")
+	nodeSubT := mustGet("sub-trashed")
+	nodeX := mustGet("file-X")
+	nodeT := mustGet("folder-T")
+	nodeC := mustGet("file-C")
+	nodeTDirty := mustGet("folder-T-dirty")
+	nodeCDirty := mustGet("file-C-dirty")
+
+	for _, id := range []int64{nodeA.NodeID, nodeT.NodeID, nodeTDirty.NodeID} {
+		if err := st.SetDirectPin(ctx, id, true); err != nil {
+			t.Fatalf("SetDirectPin(%d): %v", id, err)
+		}
+	}
+	if err := st.SetDirty(ctx, nodeTDirty.NodeID, true); err != nil {
+		t.Fatalf("SetDirty(nodeTDirty): %v", err)
+	}
+
+	for _, id := range []int64{nodeF.NodeID, nodeX.NodeID, nodeC.NodeID, nodeCDirty.NodeID} {
+		if err := bs.WriteChunk(ctx, id, 0, []byte("cached-payload")); err != nil {
+			t.Fatalf("WriteChunk(%d): %v", id, err)
+		}
+	}
+
+	// Mark SubTrashed, folder-T, and folder-T-dirty as trashed=1 while preserving direct_pin=1.
+	if _, err := st.Writer().ExecContext(
+		ctx,
+		`UPDATE nodes SET trashed = 1 WHERE node_id IN (?, ?, ?)`,
+		nodeSubT.NodeID, nodeT.NodeID, nodeTDirty.NodeID,
+	); err != nil {
+		t.Fatalf("mark folders trashed: %v", err)
+	}
+
+	// Pass 2 omits A, F, U, X, T, C, TDirty, CDirty, SubTrashed, UnderSubTrashed.
+	res2, err := st.ApplyInitialCrawl(ctx, rootID, "tok-2", []CrawlEntry{
+		{ParentDriveID: rootID, Node: Node{DriveID: strPtr("fresh-survivor"), DriveName: "Fresh.txt", Size: 16}},
+	})
+	if err != nil || !res2.Committed || res2.CheckpointErr != nil {
+		t.Fatalf("ApplyInitialCrawl pass 2 = (%+v, %v)", res2, err)
+	}
+
+	// (a) Active pinned folder A keeps clean omitted descendant F and its chunks intact (INV-DATA-02).
+	for _, keptID := range []string{"folder-A", "file-F", "folder-T-dirty", "fresh-survivor"} {
+		if _, err := st.GetByDriveID(ctx, keptID); err != nil {
+			t.Fatalf("expected node %q preserved after ApplyInitialCrawl: %v", keptID, err)
+		}
+	}
+	if has, err := bs.HasChunk(ctx, nodeF.NodeID, 0); err != nil || !has {
+		t.Fatalf("HasChunk(file-F, 0) = (%v, %v), want true", has, err)
+	}
+	var fChunks int
+	if err := st.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM chunks WHERE node_id = ?`, nodeF.NodeID).Scan(&fChunks); err != nil || fChunks != 1 {
+		t.Fatalf("file-F chunk count = (%d, %v), want 1", fChunks, err)
+	}
+
+	// Unpinned sibling U and its stale clean child X are pruned, along with X's chunks.
+	// (b) Trashed direct_pin=1 folders never propagate pin immunity to clean omitted descendants
+	// (nor through a trashed subfolder under an active pinned folder).
+	for _, pruned := range []struct {
+		driveID string
+		nodeID  int64
+	}{
+		{"folder-U", 0},
+		{"file-X", nodeX.NodeID},
+		{"folder-T", 0},
+		{"file-C", nodeC.NodeID},
+		{"file-C-dirty", nodeCDirty.NodeID},
+		{"sub-trashed", 0},
+		{"under-sub-trashed", 0},
+	} {
+		if _, err := st.GetByDriveID(ctx, pruned.driveID); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected node %q pruned during ApplyInitialCrawl: err=%v", pruned.driveID, err)
+		}
+		if pruned.nodeID != 0 {
+			var cnt int
+			if err := st.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM chunks WHERE node_id = ?`, pruned.nodeID).Scan(&cnt); err != nil || cnt != 0 {
+				t.Fatalf("pruned node %q chunk count = (%d, %v), want 0", pruned.driveID, cnt, err)
+			}
+		}
 	}
 }
