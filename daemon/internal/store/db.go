@@ -404,9 +404,10 @@ func (s *Store) Reader() *sql.DB {
 
 // Close waits up to closeTimeout (from entry, including waiting behind another
 // concurrent Close) for any in-flight access flush, flushes remaining coalesced
-// access times, and closes both reader and writer pools. If waiting times out,
-// Close returns an error without closing the pools so a subsequent Close call
-// can retry cleanly; once terminal close runs, subsequent calls return closeErr.
+// access times, and closes both reader and writer pools. If waiting or final
+// flushing fails due to context deadline/cancellation, Close returns an error
+// without closing the pools so a subsequent Close call can retry cleanly; once
+// terminal close runs, subsequent calls return the recorded closeErr.
 func (s *Store) Close() error {
 	timeout := s.closeTimeout
 	if timeout <= 0 {
@@ -441,9 +442,15 @@ func (s *Store) Close() error {
 			return fmt.Errorf("store: close timed out waiting for in-flight access flush: %w", ctx.Err())
 		}
 		defer func() { s.flushGate <- struct{}{} }()
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("store: close timed out waiting for in-flight access flush: %w", err)
+		}
 	}
 
 	flushErr := s.flushAccessTimesLocked(ctx)
+	if flushErr != nil && (ctx.Err() != nil || errors.Is(flushErr, context.DeadlineExceeded) || errors.Is(flushErr, context.Canceled)) {
+		return fmt.Errorf("store: close timed out flushing access times: %w", flushErr)
+	}
 	readerErr := s.reader.Close()
 	writerErr := s.writer.Close()
 	s.closeErr = errors.Join(flushErr, readerErr, writerErr)

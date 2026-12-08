@@ -916,8 +916,17 @@ func TestINV_STORE_02_CloseWaitsForInFlightFlush(t *testing.T) {
 		const finalTS int64 = 8080
 		st.TouchAccess(node.NodeID, finalTS)
 
-		if closeErr := st.Close(); !errors.Is(closeErr, context.DeadlineExceeded) {
-			t.Fatalf("timed-out Close err = %v, want context.DeadlineExceeded", closeErr)
+		close1ErrCh := make(chan error, 1)
+		go func() {
+			close1ErrCh <- st.Close()
+		}()
+		select {
+		case closeErr := <-close1ErrCh:
+			if !errors.Is(closeErr, context.DeadlineExceeded) {
+				t.Fatalf("timed-out Close err = %v, want context.DeadlineExceeded", closeErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("contended Close blocked instead of timing out")
 		}
 
 		// Pools MUST remain open after Close gate timeout.
@@ -930,11 +939,26 @@ func TestINV_STORE_02_CloseWaitsForInFlightFlush(t *testing.T) {
 			t.Fatalf("flush 1: %v", err)
 		}
 
+		st.closeTimeout = 5 * time.Second
+		origReader := st.Reader()
+		origWriter := st.Writer()
+
 		if err := st.Close(); err != nil {
 			t.Fatalf("retry Close: %v", err)
 		}
 		if err := st.Close(); err != nil {
 			t.Fatalf("idempotent third Close: %v", err)
+		}
+		for _, pair := range []struct {
+			name string
+			err  error
+		}{
+			{"reader", origReader.Ping()},
+			{"writer", origWriter.Ping()},
+		} {
+			if pair.err == nil || pair.err.Error() != "sql: database is closed" {
+				t.Fatalf("%s.Ping() after Close = %v, want %q", pair.name, pair.err, "sql: database is closed")
+			}
 		}
 
 		reopened, err := Open(dbPath)
@@ -948,6 +972,95 @@ func TestINV_STORE_02_CloseWaitsForInFlightFlush(t *testing.T) {
 		}
 		if got.LastAccessed != finalTS {
 			t.Fatalf("LastAccessed = %d, want %d", got.LastAccessed, finalTS)
+		}
+	})
+
+	t.Run("deadline_expired_during_final_flush_keeps_pools_open_and_retryable", func(t *testing.T) {
+		ctx := context.Background()
+		st, dbPath := openTestStore(t)
+
+		node, err := st.UpsertNode(ctx, Node{
+			ParentID:    intPtr(RootNodeID),
+			DriveID:     strPtr("close-final-flush-timeout"),
+			DriveName:   "barrier-final.bin",
+			Size:        100,
+			CanEdit:     true,
+			CanDownload: true,
+			CanTrash:    true,
+		})
+		if err != nil {
+			t.Fatalf("UpsertNode: %v", err)
+		}
+
+		const wantTS int64 = 6060
+		st.closeTimeout = 25 * time.Millisecond
+		st.TouchAccess(node.NodeID, wantTS)
+		st.flushBeforeWriteHook = func(hCtx context.Context) error {
+			<-hCtx.Done()
+			return hCtx.Err()
+		}
+
+		origReader := st.Reader()
+		origWriter := st.Writer()
+
+		closeErrCh := make(chan error, 1)
+		go func() {
+			closeErrCh <- st.Close()
+		}()
+		select {
+		case closeErr := <-closeErrCh:
+			if !errors.Is(closeErr, context.DeadlineExceeded) {
+				t.Fatalf("Close with expired final flush err = %v, want context.DeadlineExceeded", closeErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close blocked waiting for final flush hook")
+		}
+
+		// Original pools must remain open and usable, and batch must be restored.
+		st.accessMu.Lock()
+		restoredTS, hasPending := st.pendingAccess[node.NodeID]
+		st.accessMu.Unlock()
+		if !hasPending || restoredTS != wantTS {
+			t.Fatalf("pendingAccess[%d] = (%d, %v), want (%d, true)", node.NodeID, restoredTS, hasPending, wantTS)
+		}
+		if pErr := origReader.Ping(); pErr != nil {
+			t.Fatalf("origReader.Ping() failed after final-flush timeout: %v", pErr)
+		}
+		if pErr := origWriter.Ping(); pErr != nil {
+			t.Fatalf("origWriter.Ping() failed after final-flush timeout: %v", pErr)
+		}
+		if _, gErr := st.GetNode(ctx, node.NodeID); gErr != nil {
+			t.Fatalf("GetNode failed after final-flush timeout: %v", gErr)
+		}
+
+		st.flushBeforeWriteHook = nil
+		st.closeTimeout = 5 * time.Second
+		if err := st.Close(); err != nil {
+			t.Fatalf("retry Close: %v", err)
+		}
+		for _, pair := range []struct {
+			name string
+			err  error
+		}{
+			{"reader", origReader.Ping()},
+			{"writer", origWriter.Ping()},
+		} {
+			if pair.err == nil || pair.err.Error() != "sql: database is closed" {
+				t.Fatalf("%s.Ping() after retry Close = %v, want %q", pair.name, pair.err, "sql: database is closed")
+			}
+		}
+
+		reopened, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+		got, err := reopened.GetNode(ctx, node.NodeID)
+		if err != nil {
+			t.Fatalf("GetNode: %v", err)
+		}
+		if got.LastAccessed != wantTS {
+			t.Fatalf("LastAccessed = %d, want %d (restored batch must persist on retry Close)", got.LastAccessed, wantTS)
 		}
 	})
 
@@ -1046,8 +1159,22 @@ func TestINV_STORE_02_CloseWaitsForInFlightFlush(t *testing.T) {
 		if err := <-flushErrCh; err != nil {
 			t.Fatalf("flush: %v", err)
 		}
+		st.closeTimeout = 5 * time.Second
+		origReader := st.Reader()
+		origWriter := st.Writer()
 		if err := st.Close(); err != nil {
 			t.Fatalf("retry Close after timeouts: %v", err)
+		}
+		for _, pair := range []struct {
+			name string
+			err  error
+		}{
+			{"reader", origReader.Ping()},
+			{"writer", origWriter.Ping()},
+		} {
+			if pair.err == nil || pair.err.Error() != "sql: database is closed" {
+				t.Fatalf("%s.Ping() after Close = %v, want %q", pair.name, pair.err, "sql: database is closed")
+			}
 		}
 	})
 
