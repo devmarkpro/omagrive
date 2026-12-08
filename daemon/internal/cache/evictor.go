@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log/slog"
@@ -53,12 +54,18 @@ type Evictor struct {
 	openMu         sync.Mutex
 	openCounts     map[int64]int
 	openEpoch      map[int64]uint64
-	deferredRemove map[int64]struct{}
+	deferSeq       uint64
+	deferredRemove map[int64]uint64
 
 	trigMu         sync.Mutex
 	pendingProtect map[ChunkRef]struct{}
 
 	worker *cacheWorker
+}
+
+type deferredRemovalEntry struct {
+	nodeID int64
+	seq    uint64
 }
 
 // NewEvictor validates dependencies and constructs an Evictor.
@@ -79,7 +86,7 @@ func NewEvictor(opts EvictorOptions) (*Evictor, error) {
 		retryMax:       retryMax,
 		openCounts:     make(map[int64]int),
 		openEpoch:      make(map[int64]uint64),
-		deferredRemove: make(map[int64]struct{}),
+		deferredRemove: make(map[int64]uint64),
 		pendingProtect: make(map[ChunkRef]struct{}),
 		worker:         newCacheWorker(),
 	}
@@ -144,6 +151,11 @@ func (e *Evictor) OpenCount(nodeID int64) int {
 	return e.openCounts[nodeID]
 }
 
+func (e *Evictor) markDeferredLocked(nodeID int64) {
+	e.deferSeq++
+	e.deferredRemove[nodeID] = e.deferSeq
+}
+
 func (e *Evictor) closedEpochSnapshot(nodeID int64) (uint64, bool) {
 	e.openMu.Lock()
 	defer e.openMu.Unlock()
@@ -151,6 +163,16 @@ func (e *Evictor) closedEpochSnapshot(nodeID int64) (uint64, bool) {
 		return 0, false
 	}
 	return e.openEpoch[nodeID], true
+}
+
+func (e *Evictor) closedEpochAndDeferSnapshot(nodeID int64) (epoch uint64, closed bool, deferSeq uint64, hasDefer bool) {
+	e.openMu.Lock()
+	defer e.openMu.Unlock()
+	if e.openCounts[nodeID] > 0 {
+		return 0, false, 0, false
+	}
+	deferSeq, hasDefer = e.deferredRemove[nodeID]
+	return e.openEpoch[nodeID], true, deferSeq, hasDefer
 }
 
 func (e *Evictor) isStillClosedAtEpoch(nodeID int64, epoch uint64) bool {
@@ -163,7 +185,7 @@ func (e *Evictor) snapshotOrDeferIfOpen(nodeID int64) (uint64, bool) {
 	e.openMu.Lock()
 	defer e.openMu.Unlock()
 	if e.openCounts[nodeID] > 0 {
-		e.deferredRemove[nodeID] = struct{}{}
+		e.markDeferredLocked(nodeID)
 		return 0, true
 	}
 	return e.openEpoch[nodeID], false
@@ -177,14 +199,14 @@ func (e *Evictor) confirmClosedOrDefer(nodeID int64, epoch uint64) bool {
 		return true
 	}
 	if e.openCounts[nodeID] > 0 {
-		e.deferredRemove[nodeID] = struct{}{}
+		e.markDeferredLocked(nodeID)
 	}
 	return false
 }
 
 func (e *Evictor) deferRemoval(nodeID int64) {
 	e.openMu.Lock()
-	e.deferredRemove[nodeID] = struct{}{}
+	e.markDeferredLocked(nodeID)
 	e.openMu.Unlock()
 }
 
@@ -210,59 +232,69 @@ func (e *Evictor) isOpenOrDeferred(nodeID int64) bool {
 	return deferred
 }
 
-func (e *Evictor) deferredRemovalSnapshot() []int64 {
+func (e *Evictor) deferredRemovalSnapshot() []deferredRemovalEntry {
 	e.openMu.Lock()
 	defer e.openMu.Unlock()
 	if len(e.deferredRemove) == 0 {
 		return nil
 	}
-	ids := make([]int64, 0, len(e.deferredRemove))
-	for id := range e.deferredRemove {
-		ids = append(ids, id)
+	entries := make([]deferredRemovalEntry, 0, len(e.deferredRemove))
+	for id, seq := range e.deferredRemove {
+		entries = append(entries, deferredRemovalEntry{nodeID: id, seq: seq})
 	}
-	slices.Sort(ids)
-	return ids
+	slices.SortFunc(entries, func(a, b deferredRemovalEntry) int {
+		return cmp.Compare(a.nodeID, b.nodeID)
+	})
+	return entries
 }
 
-func (e *Evictor) clearDeferredIfStillClosedAtEpoch(nodeID int64, epoch uint64) {
+func (e *Evictor) clearDeferredIfSeq(nodeID int64, seq uint64) {
 	e.openMu.Lock()
-	if e.openCounts[nodeID] == 0 && e.openEpoch[nodeID] == epoch {
+	if cur, ok := e.deferredRemove[nodeID]; ok && cur == seq {
+		delete(e.deferredRemove, nodeID)
+	}
+	e.openMu.Unlock()
+}
+
+func (e *Evictor) clearDeferredIfSeqAndStillClosedAtEpoch(nodeID int64, seq, epoch uint64) {
+	e.openMu.Lock()
+	if cur, ok := e.deferredRemove[nodeID]; ok && cur == seq && e.openCounts[nodeID] == 0 && e.openEpoch[nodeID] == epoch {
 		delete(e.deferredRemove, nodeID)
 	}
 	e.openMu.Unlock()
 }
 
 func (e *Evictor) evictDeferredBlobsLocked(ctx context.Context, stats *EvictionStats) (bool, error) {
-	ids := e.deferredRemovalSnapshot()
-	if len(ids) == 0 {
+	entries := e.deferredRemovalSnapshot()
+	if len(entries) == 0 {
 		return false, nil
 	}
 	evictedAny := false
-	for _, nodeID := range ids {
+	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return evictedAny, err
 		}
-		epoch, closed := e.closedEpochSnapshot(nodeID)
+		epoch, closed := e.closedEpochSnapshot(entry.nodeID)
 		if !closed {
 			continue
 		}
-		freed, evicted, err := e.blobs.EvictCleanBlobIf(ctx, nodeID, func() bool {
-			return e.isStillClosedAtEpoch(nodeID, epoch)
+		freed, evicted, err := e.blobs.EvictCleanBlobIf(ctx, entry.nodeID, func() bool {
+			return e.isStillClosedAtEpoch(entry.nodeID, epoch)
 		})
 		if err != nil {
 			return evictedAny, err
 		}
 		if evicted {
-			e.cancelDeferredRemoval(nodeID)
+			e.clearDeferredIfSeq(entry.nodeID, entry.seq)
 			stats.EvictedBlobs++
 			stats.FreedBytes += freed
 			evictedAny = true
 			continue
 		}
-		// Still closed at the same epoch means the node was re-pinned, marked
-		// dirty, gained a pending upload, or was deleted; drop the deferral.
-		// If reopened in the meantime, keep it queued for the next OnRelease.
-		e.clearDeferredIfStillClosedAtEpoch(nodeID, epoch)
+		// Still closed at the same epoch and sequence means the node was re-pinned,
+		// marked dirty, gained a pending upload, or was deleted; drop the deferral.
+		// If reopened or re-deferred in the meantime, keep it for the next OnRelease.
+		e.clearDeferredIfSeqAndStillClosedAtEpoch(entry.nodeID, entry.seq, epoch)
 	}
 	return evictedAny, nil
 }
@@ -398,7 +430,7 @@ func (e *Evictor) evictClosedBlobsLocked(ctx context.Context, limit, curBytes in
 		if alloc, onDisk := sizes[cand.NodeID]; !onDisk || alloc <= 0 {
 			continue
 		}
-		epoch, closed := e.closedEpochSnapshot(cand.NodeID)
+		epoch, closed, deferSeq, hasDefer := e.closedEpochAndDeferSnapshot(cand.NodeID)
 		if !closed {
 			continue
 		}
@@ -410,6 +442,9 @@ func (e *Evictor) evictClosedBlobsLocked(ctx context.Context, limit, curBytes in
 		}
 		if !evicted {
 			continue
+		}
+		if hasDefer {
+			e.clearDeferredIfSeq(cand.NodeID, deferSeq)
 		}
 		stats.EvictedBlobs++
 		if done, mErr := e.accountReclaimedAndCheckLimit(ctx, limit, freed, &curBytes, &estBytes, stats); mErr != nil || done {

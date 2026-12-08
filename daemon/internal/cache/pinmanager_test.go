@@ -719,6 +719,21 @@ func TestPinManager_UnpinDefersRemovalWhileOpenAndCleansOnRelease(t *testing.T) 
 	// Huge 64 MiB cache limit ensures normal LRU eviction will NOT touch 4 KiB files.
 	rig := newPinTestRig(t, 64*1024*1024, 10*1024*1024*1024)
 
+	pinAndHydrate := func(pinID int64, fileIDs ...int64) {
+		t.Helper()
+		if _, err := rig.pm.Pin(ctx, pinID); err != nil {
+			t.Fatalf("Pin(%d): %v", pinID, err)
+		}
+		waitUntil(t, 5*time.Second, fmt.Sprintf("hydrated pin %d", pinID), func() bool {
+			for _, id := range fileIDs {
+				ok, err := rig.fx.blobs.HasChunk(ctx, id, 0)
+				if err != nil || !ok {
+					return false
+				}
+			}
+			return true
+		})
+	}
 	assertReadableOffline := func(nodeID int64, want []byte) {
 		t.Helper()
 		assertHasChunks(t, ctx, rig.fx.blobs, nodeID, []bool{true})
@@ -727,17 +742,19 @@ func TestPinManager_UnpinDefersRemovalWhileOpenAndCleansOnRelease(t *testing.T) 
 			t.Fatalf("offline ReadChunk(%d) = (len=%d, err=%v), want exact %d-byte payload", nodeID, len(got), err, len(want))
 		}
 	}
+	waitRemoved := func(nodeID int64, desc string) {
+		t.Helper()
+		waitUntil(t, 5*time.Second, desc, func() bool {
+			has, hErr := rig.fx.blobs.HasChunk(ctx, nodeID, 0)
+			alloc, aErr := rig.fx.blobs.AllocatedBytes(nodeID)
+			return hErr == nil && !has && aErr == nil && alloc == 0
+		})
+	}
 
 	// 1. Single-file Unpin while open defers removal and Evictor cleans on OnRelease even well below limitBytes.
 	singlePayload := deterministicPayload(4096, 81)
 	singleFile := rig.fx.seedRemoteFile(t, ctx, store.RootNodeID, "open-single.bin", singlePayload, false, true)
-	if _, err := rig.pm.Pin(ctx, singleFile.NodeID); err != nil {
-		t.Fatalf("Pin(singleFile): %v", err)
-	}
-	waitUntil(t, 5*time.Second, "singleFile hydrated", func() bool {
-		ok, err := rig.fx.blobs.HasChunk(ctx, singleFile.NodeID, 0)
-		return err == nil && ok
-	})
+	pinAndHydrate(singleFile.NodeID, singleFile.NodeID)
 
 	rig.ev.OnOpen(singleFile.NodeID)
 	resSingle, err := rig.pm.Unpin(ctx, singleFile.NodeID)
@@ -753,11 +770,7 @@ func TestPinManager_UnpinDefersRemovalWhileOpenAndCleansOnRelease(t *testing.T) 
 	assertReadableOffline(singleFile.NodeID, singlePayload)
 
 	rig.ev.OnRelease(singleFile.NodeID)
-	waitUntil(t, 5*time.Second, "deferred singleFile removed on release", func() bool {
-		has, hErr := rig.fx.blobs.HasChunk(ctx, singleFile.NodeID, 0)
-		alloc, aErr := rig.fx.blobs.AllocatedBytes(singleFile.NodeID)
-		return hErr == nil && !has && aErr == nil && alloc == 0
-	})
+	waitRemoved(singleFile.NodeID, "deferred singleFile removed on release")
 
 	// 2. Folder Unpin removes closed sibling immediately while deferring open sibling until OnRelease.
 	folder := rig.fx.seedDir(t, ctx, store.RootNodeID, "OpenFolder", false)
@@ -765,14 +778,7 @@ func TestPinManager_UnpinDefersRemovalWhileOpenAndCleansOnRelease(t *testing.T) 
 	closedPayload := deterministicPayload(4096, 83)
 	openChild := rig.fx.seedRemoteFile(t, ctx, folder.NodeID, "open-child.bin", openPayload, false, true)
 	closedChild := rig.fx.seedRemoteFile(t, ctx, folder.NodeID, "closed-child.bin", closedPayload, false, true)
-	if _, err := rig.pm.Pin(ctx, folder.NodeID); err != nil {
-		t.Fatalf("Pin(folder): %v", err)
-	}
-	waitUntil(t, 5*time.Second, "folder children hydrated", func() bool {
-		ok1, e1 := rig.fx.blobs.HasChunk(ctx, openChild.NodeID, 0)
-		ok2, e2 := rig.fx.blobs.HasChunk(ctx, closedChild.NodeID, 0)
-		return e1 == nil && ok1 && e2 == nil && ok2
-	})
+	pinAndHydrate(folder.NodeID, openChild.NodeID, closedChild.NodeID)
 
 	rig.ev.OnOpen(openChild.NodeID)
 	resFolder, err := rig.pm.Unpin(ctx, folder.NodeID)
@@ -783,22 +789,12 @@ func TestPinManager_UnpinDefersRemovalWhileOpenAndCleansOnRelease(t *testing.T) 
 	assertReadableOffline(openChild.NodeID, openPayload)
 
 	rig.ev.OnRelease(openChild.NodeID)
-	waitUntil(t, 5*time.Second, "deferred openChild removed on release", func() bool {
-		has, hErr := rig.fx.blobs.HasChunk(ctx, openChild.NodeID, 0)
-		alloc, aErr := rig.fx.blobs.AllocatedBytes(openChild.NodeID)
-		return hErr == nil && !has && aErr == nil && alloc == 0
-	})
+	waitRemoved(openChild.NodeID, "deferred openChild removed on release")
 
 	// 3. Re-pinning before OnRelease cancels deferred removal (single file and ancestor folder).
 	repinPayload := deterministicPayload(4096, 84)
 	repinFile := rig.fx.seedRemoteFile(t, ctx, store.RootNodeID, "repin-open.bin", repinPayload, false, true)
-	if _, err := rig.pm.Pin(ctx, repinFile.NodeID); err != nil {
-		t.Fatalf("Pin(repinFile): %v", err)
-	}
-	waitUntil(t, 5*time.Second, "repinFile hydrated", func() bool {
-		ok, err := rig.fx.blobs.HasChunk(ctx, repinFile.NodeID, 0)
-		return err == nil && ok
-	})
+	pinAndHydrate(repinFile.NodeID, repinFile.NodeID)
 	rig.ev.OnOpen(repinFile.NodeID)
 	if res, err := rig.pm.Unpin(ctx, repinFile.NodeID); err != nil || res.KeptOpenCount != 1 {
 		t.Fatalf("Unpin(open repinFile) = (%+v, %v), want KeptOpenCount=1", res, err)
@@ -812,16 +808,50 @@ func TestPinManager_UnpinDefersRemovalWhileOpenAndCleansOnRelease(t *testing.T) 
 	}
 	assertReadableOffline(repinFile.NodeID, repinPayload)
 
-	// 4. Marking a deferred open file dirty before OnRelease protects it and clears deferral.
+	repinAnc := rig.fx.seedDir(t, ctx, store.RootNodeID, "RepinOpenAnc", false)
+	repinAncPayload := deterministicPayload(4096, 86)
+	repinAncChild := rig.fx.seedRemoteFile(t, ctx, repinAnc.NodeID, "repin-anc-child.bin", repinAncPayload, false, true)
+	pinAndHydrate(repinAnc.NodeID, repinAncChild.NodeID)
+	rig.ev.OnOpen(repinAncChild.NodeID)
+	if res, err := rig.pm.Unpin(ctx, repinAnc.NodeID); err != nil || res.KeptOpenCount != 1 || res.RemovedCount != 0 {
+		t.Fatalf("Unpin(repinAnc) = (%+v, %v), want KeptOpenCount=1 RemovedCount=0", res, err)
+	}
+	if _, err := rig.pm.Pin(ctx, repinAnc.NodeID); err != nil {
+		t.Fatalf("re-Pin(repinAnc): %v", err)
+	}
+	rig.ev.OnRelease(repinAncChild.NodeID)
+	if rig.ev.isOpenOrDeferred(repinAncChild.NodeID) {
+		t.Fatal("expected ancestor Pin to cancel deferred removal on open child")
+	}
+	if _, err := rig.ev.Evict(ctx); err != nil {
+		t.Fatalf("Evict after ancestor re-Pin+OnRelease: %v", err)
+	}
+	assertReadableOffline(repinAncChild.NodeID, repinAncPayload)
+
+	// 4. Multi-handle open (2x OnOpen): 1st OnRelease retains blob; 2nd OnRelease triggers Evictor cleanup below limitBytes.
+	multiPayload := deterministicPayload(4096, 87)
+	multiFile := rig.fx.seedRemoteFile(t, ctx, store.RootNodeID, "multi-open.bin", multiPayload, false, true)
+	pinAndHydrate(multiFile.NodeID, multiFile.NodeID)
+	rig.ev.OnOpen(multiFile.NodeID)
+	rig.ev.OnOpen(multiFile.NodeID)
+	if res, err := rig.pm.Unpin(ctx, multiFile.NodeID); err != nil || res.KeptOpenCount != 1 || res.RemovedCount != 0 {
+		t.Fatalf("Unpin(multi-open) = (%+v, %v), want KeptOpenCount=1 RemovedCount=0", res, err)
+	}
+	rig.ev.OnRelease(multiFile.NodeID)
+	if gotOpen := rig.ev.OpenCount(multiFile.NodeID); gotOpen != 1 {
+		t.Fatalf("OpenCount after 1st release = %d, want 1", gotOpen)
+	}
+	if _, err := rig.ev.Evict(ctx); err != nil {
+		t.Fatalf("Evict after 1st release: %v", err)
+	}
+	assertReadableOffline(multiFile.NodeID, multiPayload)
+	rig.ev.OnRelease(multiFile.NodeID)
+	waitRemoved(multiFile.NodeID, "multi-handle deferred blob removed after final release")
+
+	// 5. Marking a deferred open file dirty before OnRelease protects it and clears deferral.
 	dirtyPayload := deterministicPayload(4096, 85)
 	dirtyOpen := rig.fx.seedRemoteFile(t, ctx, store.RootNodeID, "dirty-open.bin", dirtyPayload, false, true)
-	if _, err := rig.pm.Pin(ctx, dirtyOpen.NodeID); err != nil {
-		t.Fatalf("Pin(dirtyOpen): %v", err)
-	}
-	waitUntil(t, 5*time.Second, "dirtyOpen hydrated", func() bool {
-		ok, err := rig.fx.blobs.HasChunk(ctx, dirtyOpen.NodeID, 0)
-		return err == nil && ok
-	})
+	pinAndHydrate(dirtyOpen.NodeID, dirtyOpen.NodeID)
 	rig.ev.OnOpen(dirtyOpen.NodeID)
 	if res, err := rig.pm.Unpin(ctx, dirtyOpen.NodeID); err != nil || res.KeptOpenCount != 1 {
 		t.Fatalf("Unpin(dirtyOpen) = (%+v, %v), want KeptOpenCount=1", res, err)
@@ -836,6 +866,28 @@ func TestPinManager_UnpinDefersRemovalWhileOpenAndCleansOnRelease(t *testing.T) 
 	assertReadableOffline(dirtyOpen.NodeID, dirtyPayload)
 	if rig.ev.isOpenOrDeferred(dirtyOpen.NodeID) {
 		t.Fatal("expected deferred removal entry cleared for dirty closed file")
+	}
+
+	// 6. Monotonic deferral sequence prevents an older clearDeferredIfSeq from erasing a newer deferral.
+	const seqNodeID int64 = 77777
+	rig.ev.deferRemoval(seqNodeID)
+	epoch, closed, oldSeq, hasOld := rig.ev.closedEpochAndDeferSnapshot(seqNodeID)
+	if !closed || !hasOld || oldSeq == 0 {
+		t.Fatalf("initial closedEpochAndDeferSnapshot = (epoch=%d closed=%v seq=%d has=%v), want closed+hasOld", epoch, closed, oldSeq, hasOld)
+	}
+	rig.ev.deferRemoval(seqNodeID)
+	_, _, newSeq, hasNew := rig.ev.closedEpochAndDeferSnapshot(seqNodeID)
+	if !hasNew || newSeq <= oldSeq {
+		t.Fatalf("second deferral seq = (%d, %v), want > %d", newSeq, hasNew, oldSeq)
+	}
+	rig.ev.clearDeferredIfSeq(seqNodeID, oldSeq)
+	rig.ev.clearDeferredIfSeqAndStillClosedAtEpoch(seqNodeID, oldSeq, epoch)
+	if !rig.ev.isOpenOrDeferred(seqNodeID) {
+		t.Fatal("older clearDeferredIfSeq erased newer deferral sequence")
+	}
+	rig.ev.clearDeferredIfSeq(seqNodeID, newSeq)
+	if rig.ev.isOpenOrDeferred(seqNodeID) {
+		t.Fatal("matching clearDeferredIfSeq failed to clear deferral")
 	}
 }
 

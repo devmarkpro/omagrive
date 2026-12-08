@@ -274,11 +274,11 @@ func (m *PinManager) evictCleanBlobIfClosed(ctx context.Context, nodeID int64) (
 		if evicted {
 			return freed, true, false, nil
 		}
-		if m.evictor.isOpenOrDeferred(nodeID) {
-			return 0, false, true, nil
-		}
 		if !deniedByCallback {
 			return 0, false, false, nil
+		}
+		if m.evictor.isOpenOrDeferred(nodeID) {
+			return 0, false, true, nil
 		}
 	}
 	m.evictor.deferRemoval(nodeID)
@@ -518,6 +518,17 @@ func (m *PinManager) evaluateMovedFileLocked(ctx context.Context, node store.Nod
 }
 
 func (m *PinManager) evaluateMovedDirLocked(ctx context.Context, dir store.Node, wasEffectivelyPinned bool, effect MoveEffect) (MoveEffect, error) {
+	demoting := wasEffectivelyPinned && !effect.EffectivelyPinned
+	wakeDemoted := demoting
+	if demoting {
+		defer func() {
+			if wakeDemoted {
+				m.wakeHydrator()
+				m.triggerEvictor()
+			}
+		}()
+	}
+
 	summary, err := m.store.InspectSubtreePinState(ctx, dir.NodeID)
 	if err != nil {
 		return MoveEffect{}, err
@@ -536,18 +547,16 @@ func (m *PinManager) evaluateMovedDirLocked(ctx context.Context, dir store.Node,
 		}
 		return effect, nil
 	}
-	if wasEffectivelyPinned && !effect.EffectivelyPinned {
+	if demoting {
 		if summary.UnpinnedFiles > 0 || !hasPinnedDescendant {
-			defer func() {
-				m.wakeHydrator()
-				m.triggerEvictor()
-			}()
 			if summary.UnpinnedFiles > 0 {
 				if err := m.interruptHydratorPass(ctx); err != nil {
 					return MoveEffect{}, err
 				}
 			}
 			effect.DemotedToNormalCache = true
+		} else {
+			wakeDemoted = false
 		}
 		if hasDirectPinnedDescendant {
 			effect.RemainedPinned = true
