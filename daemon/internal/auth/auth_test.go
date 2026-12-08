@@ -1387,3 +1387,99 @@ func TestPersistentTokenSource_ContextTimeoutWhileGateHeld(t *testing.T) {
 		t.Fatalf("first TokenWithContext failed: %v", firstErr)
 	}
 }
+
+func TestPersistentTokenSource_ExpectedAccountID(t *testing.T) {
+	mgr, _ := newTestConfigManagerWithCreds(t, config.Credentials{ClientID: "cid-acct", ClientSecret: "GOCSPX-acct-secret"})
+
+	savePair := func(acctID, email, access string, exp time.Time) {
+		t.Helper()
+		cfg := config.DefaultConfig()
+		cfg.AccountID = acctID
+		cfg.AccountEmail = email
+		if err := mgr.SaveConfig(cfg); err != nil {
+			t.Fatalf("SaveConfig(%s): %v", acctID, err)
+		}
+		if err := mgr.SaveToken(config.Token{
+			AccessToken:  access,
+			TokenType:    "Bearer",
+			RefreshToken: "1//refresh-" + acctID,
+			Expiry:       exp,
+			AccountID:    acctID,
+			AccountEmail: email,
+		}); err != nil {
+			t.Fatalf("SaveToken(%s): %v", acctID, err)
+		}
+	}
+
+	savePair("acct-A", "a@example.com", "ya29.acct-A-expired", time.Now().Add(-time.Minute))
+
+	inFlight := make(chan struct{})
+	allowResp := make(chan struct{})
+	var waitRefresh bool
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		wait := waitRefresh
+		mu.Unlock()
+		if wait {
+			close(inFlight)
+			<-allowResp
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "ya29.acct-A-refreshed",
+			"token_type":   "Bearer",
+			"expires_in":   3600,
+		})
+	}))
+	defer srv.Close()
+
+	pts, err := NewPersistentTokenSource(TokenSourceOptions{
+		ConfigManager:     mgr,
+		ExpectedAccountID: "acct-A",
+		Endpoint: oauth2.Endpoint{
+			AuthURL:  "https://accounts.google.com/o/oauth2/v2/auth",
+			TokenURL: srv.URL + "/token",
+		},
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewPersistentTokenSource: %v", err)
+	}
+
+	// 1. Matching account succeeds and refreshes.
+	tok, err := pts.TokenWithContext(context.Background())
+	if err != nil || tok.AccessToken != "ya29.acct-A-refreshed" {
+		t.Fatalf("same-account TokenWithContext = (%+v, %v)", tok, err)
+	}
+
+	// 2. Switching token/config to acct-B during in-flight refresh for acct-A fails
+	// with ErrAccountMismatch + ErrAuthRequired and does NOT overwrite acct-B's token.
+	savePair("acct-A", "a@example.com", "ya29.acct-A-stale", time.Now().Add(-time.Minute))
+	mu.Lock()
+	waitRefresh = true
+	mu.Unlock()
+
+	raceErrCh := make(chan error, 1)
+	go func() {
+		_, rErr := pts.TokenWithContext(context.Background())
+		raceErrCh <- rErr
+	}()
+	waitSignal(t, inFlight, "timed out waiting for acct-A refresh HTTP call")
+	savePair("acct-B", "b@example.com", "ya29.acct-B-live", time.Now().Add(time.Hour))
+	close(allowResp)
+
+	raceErr := <-raceErrCh
+	if !errors.Is(raceErr, ErrAccountMismatch) || !errors.Is(raceErr, ErrAuthRequired) {
+		t.Fatalf("cross-account refresh err = %v, want ErrAccountMismatch + ErrAuthRequired", raceErr)
+	}
+	latestTok, err := mgr.LoadToken()
+	if err != nil || latestTok.AccountID != "acct-B" || latestTok.AccessToken != "ya29.acct-B-live" {
+		t.Fatalf("acct-B token overwritten after mismatch: (%+v, %v)", latestTok, err)
+	}
+
+	// 3. Entry check also rejects when stored token already belongs to acct-B.
+	if _, entryErr := pts.TokenWithContext(context.Background()); !errors.Is(entryErr, ErrAccountMismatch) || !errors.Is(entryErr, ErrAuthRequired) {
+		t.Fatalf("entry mismatch err = %v, want ErrAccountMismatch + ErrAuthRequired", entryErr)
+	}
+}

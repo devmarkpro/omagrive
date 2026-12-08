@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -285,4 +286,118 @@ func TestFUSE_DaemonLifecycle(t *testing.T) {
 		},
 	}
 	runOnce(offlineClient, false)
+}
+
+func TestFUSE_InitialCrawlTransientRetryAndCancel(t *testing.T) {
+	requireDaemonFUSE(t)
+
+	t.Run("retries_transient_503_then_populates_mount", func(t *testing.T) {
+		paths := isolateDaemonEnv(t)
+		seedAuthenticatedAccount(t, paths, "acct-retry-1", "retry@example.com")
+
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/drive/v3/changes/startPageToken":
+				if calls.Add(1) == 1 {
+					http.Error(w, `{"error":{"code":503,"message":"backend error"}}`, http.StatusServiceUnavailable)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"startPageToken": "tok-retry-2"})
+			case "/drive/v3/files/root":
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": "root-retry"})
+			case "/drive/v3/files":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"files": []map[string]any{{
+						"id": "drv-ok", "name": "retry.txt", "mimeType": "text/plain", "size": "10",
+						"parents":      []string{"root-retry"},
+						"capabilities": map[string]bool{"canEdit": true, "canDownload": true, "canTrash": true},
+					}},
+				})
+			case "/drive/v3/files/drv-ok":
+				w.Header().Set("Content-Range", "bytes 0-9/10")
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write([]byte("recovered\n"))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		h, mountedCh, crawlCh := startTestDaemon(t, ctx, cancel, paths.MountDir, &daemonHooks{
+			driveEndpoint:         srv.URL,
+			httpClient:            srv.Client(),
+			initialCrawlRetryBase: 10 * time.Millisecond,
+			initialCrawlRetryMax:  30 * time.Millisecond,
+		})
+
+		select {
+		case <-mountedCh:
+		case <-h.done:
+			t.Fatalf("daemon exited early (%d): %s", h.code, h.stderr.String())
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for mount")
+		}
+		select {
+		case out := <-crawlCh:
+			if out.err != nil || out.res.Inserted != 1 {
+				t.Fatalf("retried crawl = (%+v, %v), want Inserted=1", out.res, out.err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for retried InitialCrawl")
+		}
+		if calls.Load() < 2 {
+			t.Fatalf("expected retry attempt >= 2, got %d", calls.Load())
+		}
+		got, err := os.ReadFile(filepath.Join(paths.MountDir, "retry.txt"))
+		if err != nil || string(got) != "recovered\n" {
+			t.Fatalf("read retry.txt = (%q, %v)", got, err)
+		}
+		h.waitCleanExit(t, cancel, paths.MountDir)
+	})
+
+	t.Run("shutdown_cancels_retry_wait_promptly", func(t *testing.T) {
+		paths := isolateDaemonEnv(t)
+		seedAuthenticatedAccount(t, paths, "acct-retry-cancel", "cancel@example.com")
+
+		firstHit := make(chan struct{})
+		var hitCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if hitCount.Add(1) == 1 {
+				close(firstHit)
+			}
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		h, mountedCh, _ := startTestDaemon(t, ctx, cancel, paths.MountDir, &daemonHooks{
+			driveEndpoint:         srv.URL,
+			httpClient:            srv.Client(),
+			initialCrawlRetryBase: 5 * time.Second,
+			initialCrawlRetryMax:  10 * time.Second,
+		})
+
+		select {
+		case <-mountedCh:
+		case <-h.done:
+			t.Fatalf("daemon exited early (%d): %s", h.code, h.stderr.String())
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for mount")
+		}
+		select {
+		case <-firstHit:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for initial crawl failure attempt")
+		}
+
+		start := time.Now()
+		h.waitCleanExit(t, cancel, paths.MountDir)
+		if elapsed := time.Since(start); elapsed >= 2*time.Second {
+			t.Fatalf("shutdown took %v while sleeping on 5s crawl retry backoff", elapsed)
+		}
+	})
 }

@@ -492,44 +492,128 @@ func TestDaemonRunMissingAuthAndNilContext(t *testing.T) {
 		t.Fatalf("run(nil ctx) code = %d, want 1", code)
 	}
 
-	t.Run("missing_credentials_prompts_login", func(t *testing.T) {
-		isolateDaemonEnv(t)
-		stdout.Reset()
-		stderr.Reset()
-		if code := run(context.Background(), nil, &stdout, &stderr, nil); code != 1 || !strings.Contains(stderr.String(), "--login --credentials-file") {
-			t.Fatalf("missing creds = (code=%d, stderr=%q)", code, stderr.String())
-		}
-	})
+	for _, tc := range []struct {
+		name      string
+		saveCreds bool
+		cfgAcct   string
+		tok       *config.Token
+		wantSub   string
+		forbidSub string
+	}{
+		{
+			name:    "missing_credentials_prompts_login",
+			wantSub: "--login --credentials-file",
+		},
+		{
+			name:      "missing_token_prompts_login",
+			saveCreds: true,
+			wantSub:   "--login",
+			forbidSub: "GOCSPX-secret-guard",
+		},
+		{
+			name:      "missing_account_id_prompts_login",
+			saveCreds: true,
+			tok: &config.Token{
+				AccessToken: "ya29.no-acct", TokenType: "Bearer", RefreshToken: "1//no-acct", Expiry: time.Now().Add(time.Hour),
+			},
+			wantSub: "account_id",
+		},
+		{
+			name:      "mismatched_config_and_token_account_id",
+			saveCreds: true,
+			cfgAcct:   "acct-cfg",
+			tok: &config.Token{
+				AccessToken: "ya29.mismatch", TokenType: "Bearer", RefreshToken: "1//mismatch", Expiry: time.Now().Add(time.Hour), AccountID: "acct-tok",
+			},
+			wantSub: "does not match",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			paths := isolateDaemonEnv(t)
+			mgr := config.NewManager(paths)
+			if tc.saveCreds {
+				if err := mgr.SaveCredentials(config.Credentials{ClientID: "cid", ClientSecret: "GOCSPX-secret-guard"}); err != nil {
+					t.Fatalf("SaveCredentials: %v", err)
+				}
+			}
+			if tc.cfgAcct != "" {
+				cfg := config.DefaultConfig()
+				cfg.AccountID = tc.cfgAcct
+				if err := mgr.SaveConfig(cfg); err != nil {
+					t.Fatalf("SaveConfig: %v", err)
+				}
+			}
+			if tc.tok != nil {
+				if err := mgr.SaveToken(*tc.tok); err != nil {
+					t.Fatalf("SaveToken: %v", err)
+				}
+			}
+			stdout.Reset()
+			stderr.Reset()
+			if code := run(context.Background(), nil, &stdout, &stderr, nil); code != 1 || !strings.Contains(stderr.String(), tc.wantSub) {
+				t.Fatalf("%s = (code=%d, stderr=%q), want %q", tc.name, code, stderr.String(), tc.wantSub)
+			}
+			if tc.forbidSub != "" && strings.Contains(stderr.String(), tc.forbidSub) {
+				t.Fatalf("stderr leaked %q: %s", tc.forbidSub, stderr.String())
+			}
+		})
+	}
+}
 
-	t.Run("missing_token_prompts_login", func(t *testing.T) {
-		paths := isolateDaemonEnv(t)
-		mgr := config.NewManager(paths)
-		if err := mgr.SaveCredentials(config.Credentials{ClientID: "cid", ClientSecret: "GOCSPX-missing-tok"}); err != nil {
-			t.Fatalf("SaveCredentials: %v", err)
-		}
-		stdout.Reset()
-		stderr.Reset()
-		if code := run(context.Background(), nil, &stdout, &stderr, nil); code != 1 || !strings.Contains(stderr.String(), "--login") {
-			t.Fatalf("missing token = (code=%d, stderr=%q)", code, stderr.String())
-		}
-		if strings.Contains(stderr.String(), "GOCSPX-missing-tok") {
-			t.Fatalf("stderr leaked client_secret: %s", stderr.String())
-		}
-	})
+func TestDaemonAccountLockPreventsReconcile(t *testing.T) {
+	paths := isolateDaemonEnv(t)
+	mgr := config.NewManager(paths)
+	if err := mgr.SaveCredentials(config.Credentials{ClientID: "cid-lock", ClientSecret: "GOCSPX-lock"}); err != nil {
+		t.Fatalf("SaveCredentials: %v", err)
+	}
+	const acctID = "acct-locked-1"
+	cfg := config.DefaultConfig()
+	cfg.AccountID = acctID
+	if err := mgr.SaveConfig(cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	if err := mgr.SaveToken(config.Token{
+		AccessToken: "ya29.locked", TokenType: "Bearer", RefreshToken: "1//locked",
+		Expiry: time.Now().Add(time.Hour), AccountID: acctID,
+	}); err != nil {
+		t.Fatalf("SaveToken: %v", err)
+	}
 
-	t.Run("missing_account_id_prompts_login", func(t *testing.T) {
-		paths := isolateDaemonEnv(t)
-		mgr := config.NewManager(paths)
-		if err := mgr.SaveCredentials(config.Credentials{ClientID: "cid", ClientSecret: "GOCSPX-no-acct"}); err != nil {
-			t.Fatalf("SaveCredentials: %v", err)
-		}
-		if err := mgr.SaveToken(config.Token{AccessToken: "ya29.no-acct", TokenType: "Bearer", RefreshToken: "1//no-acct", Expiry: time.Now().Add(time.Hour)}); err != nil {
-			t.Fatalf("SaveToken: %v", err)
-		}
-		stdout.Reset()
-		stderr.Reset()
-		if code := run(context.Background(), nil, &stdout, &stderr, nil); code != 1 || !strings.Contains(stderr.String(), "account_id") {
-			t.Fatalf("missing account_id = (code=%d, stderr=%q)", code, stderr.String())
-		}
-	})
+	acctDir, err := paths.AccountDataDir(acctID)
+	if err != nil {
+		t.Fatalf("AccountDataDir: %v", err)
+	}
+	blobsDir, err := paths.BlobsDir(acctID)
+	if err != nil {
+		t.Fatalf("BlobsDir: %v", err)
+	}
+	if err := os.MkdirAll(blobsDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll blobsDir: %v", err)
+	}
+	orphanBlob := filepath.Join(blobsDir, "999")
+	if err := os.WriteFile(orphanBlob, []byte("owned-by-active-daemon"), 0o600); err != nil {
+		t.Fatalf("WriteFile orphanBlob: %v", err)
+	}
+
+	unlock, err := acquireAccountLock(acctDir)
+	if err != nil {
+		t.Fatalf("acquireAccountLock: %v", err)
+	}
+	defer unlock()
+
+	var stdout, stderr bytes.Buffer
+	if code := run(context.Background(), nil, &stdout, &stderr, nil); code != 1 || !strings.Contains(stderr.String(), "account daemon lock") {
+		t.Fatalf("second daemon run = (code=%d, stderr=%q), want account lock failure", code, stderr.String())
+	}
+	if data, rErr := os.ReadFile(orphanBlob); rErr != nil || string(data) != "owned-by-active-daemon" {
+		t.Fatalf("second daemon touched blobs/ during active lock: data=%q err=%v", string(data), rErr)
+	}
+	unlock()
+
+	// Lock can be re-acquired immediately once released.
+	unlockAgain, err := acquireAccountLock(acctDir)
+	if err != nil {
+		t.Fatalf("re-acquireAccountLock after unlock: %v", err)
+	}
+	unlockAgain()
 }

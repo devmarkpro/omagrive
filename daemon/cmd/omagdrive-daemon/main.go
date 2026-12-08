@@ -32,14 +32,16 @@ import (
 const maxCredentialsFileBytes int64 = 1 << 20 // 1 MiB
 
 type daemonHooks struct {
-	endpoint           oauth2.Endpoint
-	driveEndpoint      string
-	httpClient         *http.Client
-	browserOpener      auth.BrowserOpener
-	timeout            time.Duration
-	accessFlushPeriod  time.Duration
-	onMounted          func(mountpoint string)
-	onInitialCrawlDone func(drive.CrawlResult, error)
+	endpoint              oauth2.Endpoint
+	driveEndpoint         string
+	httpClient            *http.Client
+	browserOpener         auth.BrowserOpener
+	timeout               time.Duration
+	accessFlushPeriod     time.Duration
+	initialCrawlRetryBase time.Duration
+	initialCrawlRetryMax  time.Duration
+	onMounted             func(mountpoint string)
+	onInitialCrawlDone    func(drive.CrawlResult, error)
 }
 
 func main() {
@@ -151,9 +153,14 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
-	accountID := strings.TrimSpace(cfg.AccountID)
+	cfgAccountID := strings.TrimSpace(cfg.AccountID)
+	tokAccountID := strings.TrimSpace(tok.AccountID)
+	if cfgAccountID != "" && tokAccountID != "" && cfgAccountID != tokAccountID {
+		return fmt.Errorf("%w: config account_id %q does not match token account_id %q (run omagdrive-daemon --login)", auth.ErrAccountMismatch, cfgAccountID, tokAccountID)
+	}
+	accountID := cfgAccountID
 	if accountID == "" {
-		accountID = strings.TrimSpace(tok.AccountID)
+		accountID = tokAccountID
 	}
 	if err := config.ValidateAccountID(accountID); err != nil {
 		return fmt.Errorf("missing or invalid account_id (run omagdrive-daemon --login): %w", err)
@@ -167,6 +174,12 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 	if _, err := ensureSecureStateDir(accountDir); err != nil {
 		return fmt.Errorf("prepare account data directory: %w", err)
 	}
+	unlockAccount, err := acquireAccountLock(accountDir)
+	if err != nil {
+		return err
+	}
+	defer unlockAccount()
+
 	dbPath, err := paths.IndexDBPath(accountID)
 	if err != nil {
 		return err
@@ -207,6 +220,8 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 		driveEndpoint      string
 		httpClient         *http.Client
 		accessFlushPeriod  time.Duration
+		retryBase          = 5 * time.Second
+		retryMax           = 60 * time.Second
 		onMounted          func(string)
 		onInitialCrawlDone func(drive.CrawlResult, error)
 	)
@@ -215,15 +230,25 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 		driveEndpoint = hooks.driveEndpoint
 		httpClient = hooks.httpClient
 		accessFlushPeriod = hooks.accessFlushPeriod
+		if hooks.initialCrawlRetryBase > 0 {
+			retryBase = hooks.initialCrawlRetryBase
+		}
+		if hooks.initialCrawlRetryMax > 0 {
+			retryMax = hooks.initialCrawlRetryMax
+		}
+		if retryMax < retryBase {
+			retryMax = retryBase
+		}
 		onMounted = hooks.onMounted
 		onInitialCrawlDone = hooks.onInitialCrawlDone
 	}
 
 	pts, err := auth.NewPersistentTokenSource(auth.TokenSourceOptions{
-		ConfigManager: cfgMgr,
-		Endpoint:      endpoint,
-		HTTPClient:    httpClient,
-		Logger:        logger,
+		ConfigManager:     cfgMgr,
+		Endpoint:          endpoint,
+		HTTPClient:        httpClient,
+		Logger:            logger,
+		ExpectedAccountID: accountID,
 		OnAuthError: func(authErr error) {
 			logger.Warn("google drive authentication requires re-login", "error", scrubErr(authErr, creds.ClientSecret, tok.AccessToken, tok.RefreshToken))
 		},
@@ -295,15 +320,10 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 		crawlWG.Add(1)
 		go func() {
 			defer crawlWG.Done()
-			res, crawlErr := drive.InitialCrawl(crawlCtx, cl, st)
-			if crawlErr != nil && crawlCtx.Err() == nil {
-				logger.Warn("initial drive crawl failed", "error", scrubErr(crawlErr, creds.ClientSecret, tok.AccessToken, tok.RefreshToken))
-			} else if crawlErr == nil {
-				logger.Info("initial drive crawl completed", "inserted", res.Inserted, "discarded_orphans", res.DiscardedOrphans)
-			}
-			if onInitialCrawlDone != nil {
-				onInitialCrawlDone(res, crawlErr)
-			}
+			runInitialCrawlLoop(
+				crawlCtx, cl, st, logger, retryBase, retryMax,
+				onInitialCrawlDone, creds.ClientSecret, tok.AccessToken, tok.RefreshToken,
+			)
 		}()
 	}
 
@@ -317,6 +337,47 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 	unmountErr := mountedFS.Unmount(shutdownCtx)
 	closeErr := closeStore()
 	return errors.Join(unmountErr, closeErr)
+}
+
+func runInitialCrawlLoop(
+	ctx context.Context,
+	cl *drive.Client,
+	st *store.Store,
+	logger *slog.Logger,
+	retryBase, retryMax time.Duration,
+	onDone func(drive.CrawlResult, error),
+	secrets ...string,
+) {
+	delay := retryBase
+	for {
+		res, crawlErr := drive.InitialCrawl(ctx, cl, st)
+		if crawlErr == nil {
+			logger.Info("initial drive crawl completed", "inserted", res.Inserted, "discarded_orphans", res.DiscardedOrphans)
+			if onDone != nil {
+				onDone(res, nil)
+			}
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if errors.Is(crawlErr, auth.ErrAuthRequired) || errors.Is(crawlErr, auth.ErrAccountMismatch) {
+			logger.Warn("initial drive crawl aborted due to authentication error", "error", scrubErr(crawlErr, secrets...))
+			if onDone != nil {
+				onDone(res, crawlErr)
+			}
+			return
+		}
+		logger.Warn("initial drive crawl failed; retrying", "retry_in", delay, "error", scrubErr(crawlErr, secrets...))
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		delay = min(delay*2, retryMax)
+	}
 }
 
 func runLogin(
@@ -462,41 +523,54 @@ func ensureSecureStateDir(stateDir string) (string, error) {
 	return cleanDir, nil
 }
 
-func acquireLoginLock(stateDir string) (func(), error) {
-	cleanDir, err := ensureSecureStateDir(stateDir)
+var errAccountLocked = errors.New("account daemon lock already held")
+
+func acquireProcessLock(dir, lockName, role string, busyErr error) (func(), error) {
+	cleanDir, err := ensureSecureStateDir(dir)
 	if err != nil {
 		return nil, err
 	}
-	lockPath := filepath.Join(cleanDir, ".login.lock")
-	// #nosec G304 -- lockPath is fixed inside verified 0700 non-symlink StateDir with O_NOFOLLOW.
+	lockPath := filepath.Join(cleanDir, lockName)
+	// #nosec G304 -- lockPath is fixed inside verified 0700 non-symlink directory with O_NOFOLLOW.
 	fd, err := unix.Open(lockPath, unix.O_CREAT|unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if err != nil {
-		return nil, fmt.Errorf("open login lock %q: %w", lockPath, err)
+		return nil, fmt.Errorf("open %s lock %q: %w", role, lockPath, err)
 	}
 	if fd < 0 {
-		return nil, fmt.Errorf("open login lock %q: invalid file descriptor", lockPath)
+		return nil, fmt.Errorf("open %s lock %q: invalid file descriptor", role, lockPath)
 	}
 	f := os.NewFile(uintptr(fd), lockPath)
 
 	info, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
-		return nil, fmt.Errorf("stat login lock %q: %w", lockPath, err)
+		return nil, fmt.Errorf("stat %s lock %q: %w", role, lockPath, err)
 	}
 	if !info.Mode().IsRegular() {
 		_ = f.Close()
-		return nil, fmt.Errorf("login lock %q must be a regular file", lockPath)
+		return nil, fmt.Errorf("%s lock %q must be a regular file", role, lockPath)
 	}
 	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		_ = f.Close()
 		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
-			return nil, fmt.Errorf("%w: another login process holds %s", auth.ErrFlowInProgress, lockPath)
+			return nil, fmt.Errorf("%w: another %s process holds %s", busyErr, role, lockPath)
 		}
-		return nil, fmt.Errorf("lock login file %q: %w", lockPath, err)
+		return nil, fmt.Errorf("lock %s file %q: %w", role, lockPath, err)
 	}
+	var releaseOnce sync.Once
 	return func() {
-		_ = f.Close()
+		releaseOnce.Do(func() {
+			_ = f.Close()
+		})
 	}, nil
+}
+
+func acquireLoginLock(stateDir string) (func(), error) {
+	return acquireProcessLock(stateDir, ".login.lock", "login", auth.ErrFlowInProgress)
+}
+
+func acquireAccountLock(accountDir string) (func(), error) {
+	return acquireProcessLock(accountDir, ".daemon.lock", "daemon", errAccountLocked)
 }
 
 func loadCredentialsFile(path string) (config.Credentials, error) {

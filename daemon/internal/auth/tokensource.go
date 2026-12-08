@@ -20,22 +20,24 @@ const defaultTokenRefreshTimeout = 30 * time.Second
 
 // TokenSourceOptions configures a PersistentTokenSource.
 type TokenSourceOptions struct {
-	ConfigManager *config.Manager
-	Endpoint      oauth2.Endpoint
-	HTTPClient    *http.Client
-	Logger        *slog.Logger
-	OnAuthError   func(error)
+	ConfigManager     *config.Manager
+	Endpoint          oauth2.Endpoint
+	HTTPClient        *http.Client
+	Logger            *slog.Logger
+	OnAuthError       func(error)
+	ExpectedAccountID string
 }
 
 // PersistentTokenSource implements oauth2.TokenSource backed by config.Manager's
 // 0600 atomic token persistence, preserving refresh tokens across refreshes and
 // surfacing invalid_grant errors as ErrAuthRequired (INV-SEC-01, INV-SEC-02).
 type PersistentTokenSource struct {
-	cfgMgr      *config.Manager
-	endpoint    oauth2.Endpoint
-	httpClient  *http.Client
-	logger      *slog.Logger
-	onAuthError func(error)
+	cfgMgr            *config.Manager
+	endpoint          oauth2.Endpoint
+	httpClient        *http.Client
+	logger            *slog.Logger
+	onAuthError       func(error)
+	expectedAccountID string
 
 	gate chan struct{}
 }
@@ -52,12 +54,13 @@ func NewPersistentTokenSource(opts TokenSourceOptions) (*PersistentTokenSource, 
 	}
 
 	return &PersistentTokenSource{
-		cfgMgr:      opts.ConfigManager,
-		endpoint:    endpoint,
-		httpClient:  httpClient,
-		logger:      logger,
-		onAuthError: opts.OnAuthError,
-		gate:        make(chan struct{}, 1),
+		cfgMgr:            opts.ConfigManager,
+		endpoint:          endpoint,
+		httpClient:        httpClient,
+		logger:            logger,
+		onAuthError:       opts.OnAuthError,
+		expectedAccountID: strings.TrimSpace(opts.ExpectedAccountID),
+		gate:              make(chan struct{}, 1),
 	}, nil
 }
 
@@ -84,6 +87,34 @@ func (p *PersistentTokenSource) handleLoadAuthError(unlock func(), what, missing
 	}
 	unlock()
 	return fmt.Errorf("load oauth %s: %s", what, scrubSecrets(err.Error(), secrets...))
+}
+
+func (p *PersistentTokenSource) resolvedAccountID(tok config.Token) (string, error) {
+	if acct := strings.TrimSpace(tok.AccountID); acct != "" {
+		return acct, nil
+	}
+	cfg, err := p.cfgMgr.LoadConfig()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(cfg.AccountID), nil
+}
+
+func (p *PersistentTokenSource) verifyExpectedAccount(unlock func(), tok config.Token, msg string, secrets ...string) error {
+	if p.expectedAccountID == "" {
+		return nil
+	}
+	acct, err := p.resolvedAccountID(tok)
+	if err != nil {
+		return p.handleLoadAuthError(unlock, "config", "unable to verify token account", err, secrets...)
+	}
+	if acct != p.expectedAccountID {
+		authErr := fmt.Errorf("%w: %w", ErrAccountMismatch, ErrAuthRequired)
+		unlock()
+		p.logger.Warn(msg, "error_code", "AUTH_REQUIRED")
+		return p.reportAuthFailure(unlock, authErr)
+	}
+	return nil
 }
 
 // TokenWithContext returns a valid OAuth2 access token using ctx for refresh HTTP calls.
@@ -124,6 +155,9 @@ func (p *PersistentTokenSource) TokenWithContext(ctx context.Context) (*oauth2.T
 	stored, err := p.cfgMgr.LoadToken()
 	if err != nil {
 		return nil, p.handleLoadAuthError(unlock, "token", "missing stored OAuth token", err, creds.ClientSecret)
+	}
+	if err := p.verifyExpectedAccount(unlock, stored, "oauth token account mismatch", creds.ClientSecret, stored.AccessToken, stored.RefreshToken); err != nil {
+		return nil, err
 	}
 
 	seed := &oauth2.Token{
@@ -179,6 +213,15 @@ func (p *PersistentTokenSource) TokenWithContext(ctx context.Context) (*oauth2.T
 		!newTok.Expiry.Equal(stored.Expiry)
 
 	if changed {
+		if p.expectedAccountID != "" {
+			latestStored, latestErr := p.cfgMgr.LoadToken()
+			if latestErr != nil {
+				return nil, p.handleLoadAuthError(unlock, "token", "stored OAuth token vanished during refresh", latestErr, creds.ClientSecret, newTok.AccessToken, newTok.RefreshToken, stored.AccessToken, stored.RefreshToken)
+			}
+			if err := p.verifyExpectedAccount(unlock, latestStored, "oauth token account changed during refresh", creds.ClientSecret, newTok.AccessToken, newTok.RefreshToken, stored.AccessToken, stored.RefreshToken); err != nil {
+				return nil, err
+			}
+		}
 		updated := config.Token{
 			AccessToken:  newTok.AccessToken,
 			TokenType:    newTok.TokenType,

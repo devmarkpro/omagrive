@@ -84,6 +84,16 @@ func isOctalDigit(c byte) bool {
 	return c >= '0' && c <= '7'
 }
 
+func trimASCIIWhitespace(s string) string {
+	return strings.Trim(s, " \t\r\n")
+}
+
+func splitASCIIFields(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '\t'
+	})
+}
+
 // ParseMountinfo parses Linux /proc/self/mountinfo lines in file order.
 func ParseMountinfo(r io.Reader) ([]MountEntry, error) {
 	if r == nil {
@@ -94,11 +104,11 @@ func ParseMountinfo(r io.Reader) ([]MountEntry, error) {
 
 	var entries []MountEntry
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+		line := trimASCIIWhitespace(scanner.Text())
 		if line == "" {
 			continue
 		}
-		fields := strings.Fields(line)
+		fields := splitASCIIFields(line)
 		sepIdx := -1
 		for i := 6; i < len(fields); i++ {
 			if fields[i] == "-" {

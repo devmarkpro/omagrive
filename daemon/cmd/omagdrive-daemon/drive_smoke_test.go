@@ -31,7 +31,7 @@ func canonicalPathForCompare(p string) string {
 	return filepath.Clean(absPath)
 }
 
-func validateIsolatedTestStateDir(t *testing.T, testStateDir string) string {
+func validateIsolatedTestStateDir(t *testing.T, testStateDir string, extraForbidden ...string) string {
 	t.Helper()
 	info, err := os.Lstat(testStateDir)
 	if err != nil {
@@ -56,12 +56,12 @@ func validateIsolatedTestStateDir(t *testing.T, testStateDir string) string {
 	if err != nil {
 		t.Fatalf("UserHomeDir: %v", err)
 	}
-	forbidden := []string{filepath.Join(homeDir, ".local", "state", "omagdrive")}
+	forbidden := append([]string{filepath.Join(homeDir, ".local", "state", "omagdrive")}, extraForbidden...)
 	if xdgState := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdgState != "" {
 		forbidden = append(forbidden, filepath.Join(xdgState, "omagdrive"))
 	}
 	for _, realRaw := range forbidden {
-		if canonTestState == canonicalPathForCompare(realRaw) {
+		if strings.TrimSpace(realRaw) != "" && canonTestState == canonicalPathForCompare(realRaw) {
 			t.Fatalf("OMAGDRIVE_TEST_STATE_DIR must not point at real state directory %q", realRaw)
 		}
 	}
@@ -75,7 +75,11 @@ func TestDriveReadOnlySmoke(t *testing.T) {
 		t.Skip("set OMAGDRIVE_TEST_ROOT_FOLDER_ID and isolated OMAGDRIVE_TEST_STATE_DIR to run real-Drive smoke test")
 	}
 
-	canonTestState := validateIsolatedTestStateDir(t, testStateDir)
+	baselinePaths, err := config.ResolvePaths()
+	if err != nil {
+		t.Fatalf("ResolvePaths baseline: %v", err)
+	}
+	canonTestState := validateIsolatedTestStateDir(t, testStateDir, baselinePaths.StateDir)
 	if _, err := os.Stat("/dev/fuse"); err != nil {
 		t.Fatalf("/dev/fuse required for drive smoke test: %v", err)
 	}

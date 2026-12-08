@@ -93,16 +93,14 @@ func nodeAttrMode(n store.Node) uint32 {
 }
 
 func splitUnixNano(ns int64) (uint64, uint32) {
-	if ns <= 0 {
-		return 0, 0
-	}
-	sec := uint64(ns / int64(time.Second))
+	sec := ns / int64(time.Second)
 	rem := ns % int64(time.Second)
-	var nsec uint32
-	if rem > 0 && rem < int64(time.Second) {
-		nsec = uint32(rem)
+	if rem < 0 {
+		sec--
+		rem += int64(time.Second)
 	}
-	return sec, nsec
+	// #nosec G115 -- FUSE attr wire format carries signed Unix seconds as two's complement uint64 and rem is normalized to [0, 999999999].
+	return uint64(sec), uint32(rem)
 }
 
 func fillAttr(n store.Node, out *fuse.Attr) {

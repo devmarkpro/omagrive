@@ -9,7 +9,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -87,10 +86,16 @@ func mountTestFS(t *testing.T, mnt string, st *store.Store, reader ContentReader
 	}
 	t.Cleanup(func() {
 		uCtx, uCancel := newTestShutdownContext()
-		defer uCancel()
-		if uErr := mfs.Unmount(uCtx); uErr != nil {
-			if bin, bErr := FindFusermount3(); bErr == nil {
-				_ = exec.CommandContext(uCtx, bin, "-u", "-z", "--", mnt).Run()
+		uErr := mfs.Unmount(uCtx)
+		uCancel()
+		if uErr != nil {
+			staleCtx, staleCancel := newTestShutdownContext()
+			defer staleCancel()
+			if _, staleErr := UnmountStale(staleCtx, mnt); staleErr != nil {
+				t.Errorf("fallback UnmountStale(%s): %v (initial unmount err: %v)", mnt, staleErr, uErr)
+			}
+			if stillMounted, checkErr := IsOmaGDriveMount(mnt); checkErr != nil || stillMounted {
+				t.Errorf("mountpoint %s still attached after fallback UnmountStale: mounted=%v err=%v", mnt, stillMounted, checkErr)
 			}
 		}
 	})
@@ -509,5 +514,45 @@ func TestFUSE_BusyLazyUnmount(t *testing.T) {
 	}
 	if err := openFile.Close(); err != nil {
 		t.Fatalf("close held fd after lazy unmount: %v", err)
+	}
+}
+
+func TestFUSE_MountAbortsIfFileAppearsDuringAttach(t *testing.T) {
+	requireFUSE(t)
+	_, _, st, blobs := setupFuseStorage(t)
+
+	f, err := fetch.NewFetcher(fetch.Options{Store: st, Blobs: blobs})
+	if err != nil {
+		t.Fatalf("NewFetcher: %v", err)
+	}
+	t.Cleanup(f.Close)
+
+	mnt := t.TempDir()
+	raceFile := filepath.Join(mnt, "race.txt")
+	ctx, cancel := newTestShutdownContext()
+	defer cancel()
+
+	mfs, err := Mount(ctx, MountOptions{
+		Mountpoint: mnt,
+		Store:      st,
+		Reader:     f,
+		beforeAttachHook: func() {
+			if wErr := os.WriteFile(raceFile, []byte("keep-local"), 0o600); wErr != nil {
+				t.Errorf("beforeAttachHook write: %v", wErr)
+			}
+		},
+	})
+	if !errors.Is(err, ErrMountpointNotEmpty) || mfs != nil {
+		if mfs != nil {
+			_ = mfs.Unmount(ctx)
+		}
+		t.Fatalf("Mount = (%v, %v), want ErrMountpointNotEmpty", mfs, err)
+	}
+	if mounted, mErr := IsOmaGDriveMount(mnt); mErr != nil || mounted {
+		t.Fatalf("mount remained active after attach abort: (%v, %v)", mounted, mErr)
+	}
+	got, rErr := os.ReadFile(raceFile)
+	if rErr != nil || string(got) != "keep-local" {
+		t.Fatalf("race file after aborted Mount = (%q, %v), want %q", string(got), rErr, "keep-local")
 	}
 }

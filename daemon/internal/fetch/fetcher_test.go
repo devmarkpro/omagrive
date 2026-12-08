@@ -556,6 +556,11 @@ func TestFetcher_WaiterZeroCancelDoesNotPoisonNextReader(t *testing.T) {
 	flight1Started := make(chan struct{})
 	flight1SawCancel := make(chan struct{})
 	releaseFlight1 := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(releaseFlight1) })
+	}
+	t.Cleanup(release)
 	var calls atomic.Int32
 
 	dl := stubRangeDownloader(func(ctx context.Context, _ string, start, end int64) ([]byte, error) {
@@ -583,15 +588,16 @@ func TestFetcher_WaiterZeroCancelDoesNotPoisonNextReader(t *testing.T) {
 	cancel1()
 	<-flight1SawCancel
 	if err1 := <-res1; !errors.Is(err1, syscall.EINTR) {
-		close(releaseFlight1)
 		t.Fatalf("canceled waiter 1 err = %v, want EINTR", err1)
 	}
 
 	// Waiter 2 arrives while flight 1 is still exiting DownloadRange:
 	// waiter 2 must not receive EIO from flight 1 and must cleanly download.
+	waiter2Ctx, waiter2Cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer waiter2Cancel()
 	buf2 := make([]byte, 128)
-	n2, err2 := f.ReadAt(context.Background(), node, buf2, 64)
-	close(releaseFlight1)
+	n2, err2 := f.ReadAt(waiter2Ctx, node, buf2, 64)
+	release()
 	if err2 != nil || n2 != len(buf2) {
 		t.Fatalf("waiter 2 ReadAt = (%d, %v), want (128, nil)", n2, err2)
 	}
@@ -636,5 +642,75 @@ func TestFetcher_PartialErrorTouchesAccessAndBounds(t *testing.T) {
 	hugeNode.Size = math.MaxInt64
 	if _, bErr := f.ReadAt(context.Background(), hugeNode, make([]byte, 16), math.MaxInt64-16); !errors.Is(bErr, syscall.EINVAL) {
 		t.Fatalf("near-MaxInt64 ReadAt err = %v, want EINVAL", bErr)
+	}
+}
+
+func TestFetcher_RevisionChangeInFlightDoesNotCacheStaleChunk(t *testing.T) {
+	dlStarted := make(chan struct{})
+	releaseDL1 := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseDL1) }) }
+	t.Cleanup(release)
+
+	var calls atomic.Int32
+	dl := stubRangeDownloader(func(_ context.Context, _ string, start, end int64) ([]byte, error) {
+		if calls.Add(1) == 1 {
+			close(dlStarted)
+			<-releaseDL1
+			return deterministicBytes(41, start, end-start+1), nil
+		}
+		return deterministicBytes(83, start, end-start+1), nil
+	})
+
+	st, blobs, f := setupFetcherEnv(t, dl, 2)
+	rootID := store.RootNodeID
+	driveID := "drv-rev-race"
+	upsertRev := func(rev, md5 string) store.Node {
+		t.Helper()
+		n, uErr := st.UpsertNode(context.Background(), store.Node{
+			ParentID:         &rootID,
+			DriveID:          &driveID,
+			DriveName:        "doc.bin",
+			MimeType:         "application/octet-stream",
+			Size:             8192,
+			CanEdit:          true,
+			CanDownload:      true,
+			CanTrash:         true,
+			RemoteRevisionID: rev,
+			RemoteMD5:        md5,
+		})
+		if uErr != nil {
+			t.Fatalf("upsert %s: %v", rev, uErr)
+		}
+		return n
+	}
+	revANode := upsertRev("rev-A", "md5-A")
+
+	resA := make(chan error, 1)
+	go func() {
+		_, rErr := f.ReadAt(context.Background(), revANode, make([]byte, 128), 1024)
+		resA <- rErr
+	}()
+
+	<-dlStarted
+	// Commit same-size revision B while revision A download is still in flight.
+	revBNode := upsertRev("rev-B", "md5-B")
+	release()
+
+	errA := <-resA
+	if !errors.Is(errA, store.ErrStaleNodeVersion) || !errors.Is(errA, syscall.EIO) {
+		t.Fatalf("stale revA read err = %v, want ErrStaleNodeVersion + EIO", errA)
+	}
+	if has, hErr := blobs.HasChunk(context.Background(), revBNode.NodeID, 0); hErr != nil || has {
+		t.Fatalf("stale revA chunk recorded in chunks table: (%v, %v)", has, hErr)
+	}
+
+	// Reading under revision B fetches B cleanly and serves cached sub-slice reads.
+	bufB := make([]byte, 256)
+	if n, rErr := f.ReadAt(context.Background(), revBNode, bufB, 2048); rErr != nil || n != len(bufB) {
+		t.Fatalf("revB ReadAt = (%d, %v)", n, rErr)
+	}
+	if !bytes.Equal(bufB, deterministicBytes(83, 2048, 256)) {
+		t.Fatal("revB payload mismatch (got stale revA bytes)")
 	}
 }

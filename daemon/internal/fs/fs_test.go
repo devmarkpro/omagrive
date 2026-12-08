@@ -379,3 +379,44 @@ func TestFillAttrAndWriteErrno(t *testing.T) {
 		})
 	}
 }
+
+func TestParseMountinfo_NonBreakingSpace(t *testing.T) {
+	line := "202 28 0:51 / /home/user/Drive\u00a0Data rw,nosuid - fuse.omagdrive omagdrive rw\n"
+	entries, err := ParseMountinfo(strings.NewReader(line))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("ParseMountinfo = (%+v, %v)", entries, err)
+	}
+	if entries[0].MountPoint != "/home/user/Drive\u00a0Data" || entries[0].FSType != "fuse.omagdrive" {
+		t.Fatalf("NBSP mountpoint corrupted: %+v", entries[0])
+	}
+	got, found, err := findMountIn(strings.NewReader(line), "/home/user/Drive\u00a0Data")
+	if err != nil || !found || got.FSType != "fuse.omagdrive" {
+		t.Fatalf("findMountIn NBSP = (%+v, %v, %v)", got, found, err)
+	}
+}
+
+func TestSplitUnixNanoAndFillAttrPre1970(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		ns       int64
+		wantSec  uint64
+		wantNsec uint32
+	}{
+		{"zero", 0, 0, 0},
+		{"positive", 1700000001_500000000, 1700000001, 500000000},
+		{"neg_exact_sec", -1_000_000_000, ^uint64(0), 0},
+		{"neg_half_sec", -500_000_000, ^uint64(0), 500000000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sec, nsec := splitUnixNano(tc.ns)
+			if sec != tc.wantSec || nsec != tc.wantNsec {
+				t.Fatalf("splitUnixNano(%d) = (%d, %d), want (%d, %d)", tc.ns, sec, nsec, tc.wantSec, tc.wantNsec)
+			}
+			var attr fuse.Attr
+			fillAttr(store.Node{NodeID: 7, Size: 10, MTime: tc.ns}, &attr)
+			if attr.Mtime != tc.wantSec || attr.Mtimensec != tc.wantNsec || attr.Atime != tc.wantSec || attr.Atimensec != tc.wantNsec {
+				t.Fatalf("fillAttr pre-1970 mismatch: got (%d.%d), want (%d.%d)", attr.Mtime, attr.Mtimensec, tc.wantSec, tc.wantNsec)
+			}
+		})
+	}
+}

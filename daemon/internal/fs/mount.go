@@ -15,6 +15,7 @@ import (
 
 	gofusefs "github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
+	"golang.org/x/sys/unix"
 
 	"github.com/devmarkpro/omagrive/daemon/internal/store"
 )
@@ -45,6 +46,7 @@ type MountOptions struct {
 	AccessFlushInterval time.Duration
 	Logger              *slog.Logger
 	DebugFUSE           bool
+	beforeAttachHook    func()
 }
 
 // MountedFS owns a live FUSE3 mount and its background access-time flusher.
@@ -189,19 +191,14 @@ func Mount(ctx context.Context, opts MountOptions) (*MountedFS, error) {
 		flushInterval = defaultAccessFlushInterval
 	}
 
-	if err := EnsureMountpointEmpty(ctx, cleanMount); err != nil {
-		return nil, err
-	}
 	if _, err := opts.Store.GetNode(ctx, store.RootNodeID); err != nil {
 		return nil, fmt.Errorf("load root node: %w", err)
 	}
-
 	rootNode := newDriveNode(store.RootNodeID, opts.Store, opts.Reader, logger)
 	uid, gid := currentUIDGID()
 	entryTimeout := time.Second
 	attrTimeout := time.Second
-
-	server, err := gofusefs.Mount(cleanMount, rootNode, &gofusefs.Options{
+	fuseOpts := &gofusefs.Options{
 		MountOptions: fuse.MountOptions{
 			Name:          "omagdrive",
 			FsName:        "omagdrive",
@@ -218,9 +215,52 @@ func Mount(ctx context.Context, opts MountOptions) (*MountedFS, error) {
 			Mode: fuse.S_IFDIR,
 			Ino:  uint64(store.RootNodeID),
 		},
-	})
+	}
+
+	if err := EnsureMountpointEmpty(ctx, cleanMount); err != nil {
+		return nil, err
+	}
+
+	dirFD, err := unix.Open(cleanMount, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open mountpoint %q: %w", cleanMount, err)
+	}
+	if dirFD < 0 {
+		return nil, fmt.Errorf("open mountpoint %q: invalid file descriptor", cleanMount)
+	}
+	dirFDClosed := false
+	closeDirFD := func() {
+		if !dirFDClosed {
+			dirFDClosed = true
+			_ = unix.Close(dirFD)
+		}
+	}
+	defer closeDirFD()
+
+	empty, emptyErr := checkUnderlyingDirEmpty(dirFD, cleanMount)
+	if emptyErr != nil {
+		return nil, fmt.Errorf("verify mountpoint %q is empty: %w", cleanMount, emptyErr)
+	}
+	if !empty {
+		return nil, fmt.Errorf("%w: %s", ErrMountpointNotEmpty, cleanMount)
+	}
+	if opts.beforeAttachHook != nil {
+		opts.beforeAttachHook()
+	}
+
+	server, err := gofusefs.Mount(cleanMount, rootNode, fuseOpts)
 	if err != nil {
 		return nil, fmt.Errorf("fuse mount %q: %w", cleanMount, err)
+	}
+
+	stillEmpty, postErr := checkUnderlyingDirEmpty(dirFD, cleanMount)
+	closeDirFD()
+	if postErr != nil || !stillEmpty {
+		_ = unmountServerWithFallback(ctx, cleanMount, server)
+		if postErr != nil {
+			return nil, fmt.Errorf("verify mountpoint %q after attach: %w", cleanMount, postErr)
+		}
+		return nil, fmt.Errorf("%w: %s", ErrMountpointNotEmpty, cleanMount)
 	}
 
 	m := &MountedFS{
@@ -233,6 +273,30 @@ func Mount(ctx context.Context, opts MountOptions) (*MountedFS, error) {
 	}
 	go m.runAccessFlusher(flushInterval)
 	return m, nil
+}
+
+func checkUnderlyingDirEmpty(dirFD int, path string) (bool, error) {
+	dupFD, err := unix.FcntlInt(uintptr(dirFD), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return false, err
+	}
+	if dupFD < 0 {
+		return false, fmt.Errorf("dup fd %q: negative fd", path)
+	}
+	dupFile := os.NewFile(uintptr(dupFD), path)
+	defer func() { _ = dupFile.Close() }()
+
+	if _, err := unix.Seek(dupFD, 0, io.SeekStart); err != nil {
+		return false, err
+	}
+	names, err := dupFile.Readdirnames(1)
+	if errors.Is(err, io.EOF) {
+		return len(names) == 0, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return len(names) == 0, nil
 }
 
 // Mountpoint returns the resolved mount directory path.
@@ -291,36 +355,41 @@ func (m *MountedFS) Unmount(ctx context.Context) error {
 
 	m.stopFlusher(ctx)
 
-	unmountErr := m.server.Unmount()
+	if err := unmountServerWithFallback(ctx, m.mountpoint, m.server); err != nil {
+		return err
+	}
+	m.unmounted = true
+	return nil
+}
+
+func unmountServerWithFallback(ctx context.Context, mountpoint string, server *fuse.Server) error {
+	unmountErr := server.Unmount()
 	if unmountErr == nil {
 		waitDone := make(chan struct{})
 		go func() {
-			m.server.Wait()
+			server.Wait()
 			close(waitDone)
 		}()
 		select {
 		case <-waitDone:
-			m.unmounted = true
 			return nil
 		case <-ctx.Done():
 			return ctx.Err()
 		}
 	}
 
-	stillMounted, checkErr := IsOmaGDriveMount(m.mountpoint)
+	stillMounted, checkErr := IsOmaGDriveMount(mountpoint)
 	if checkErr == nil && !stillMounted {
-		m.unmounted = true
 		return nil
 	}
 
 	// Fallback to lazy unmount (e.g., EBUSY / "Device or resource busy" while an external process holds an open fd).
-	lazyUnmounted, staleErr := UnmountStale(ctx, m.mountpoint)
+	lazyUnmounted, staleErr := UnmountStale(ctx, mountpoint)
 	if staleErr != nil {
-		return fmt.Errorf("unmount %q (%v) and lazy unmount failed: %w", m.mountpoint, unmountErr, staleErr)
+		return fmt.Errorf("unmount %q (%v) and lazy unmount failed: %w", mountpoint, unmountErr, staleErr)
 	}
 	if lazyUnmounted {
-		m.unmounted = true
 		return nil
 	}
-	return fmt.Errorf("unmount %q: %w", m.mountpoint, unmountErr)
+	return fmt.Errorf("unmount %q: %w", mountpoint, unmountErr)
 }

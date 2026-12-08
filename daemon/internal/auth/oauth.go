@@ -55,6 +55,8 @@ var (
 	ErrAccessDenied = errors.New("oauth access denied")
 	// ErrAuthRequired indicates stored OAuth credentials/tokens are missing or revoked (invalid_grant).
 	ErrAuthRequired = errors.New("google drive authentication required")
+	// ErrAccountMismatch indicates stored OAuth token/config belongs to a different Google account.
+	ErrAccountMismatch = errors.New("oauth token account mismatch")
 )
 
 // AccountInfo identifies the authenticated Google Drive account resolved via About.Get.
