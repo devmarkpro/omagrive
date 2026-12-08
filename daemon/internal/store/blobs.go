@@ -352,6 +352,10 @@ func (b *BlobStore) writeChunk(ctx context.Context, nodeID, chunkIndex int64, da
 	unlock := b.lockNode(nodeID)
 	defer unlock()
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	if err := validateNodeWriteState(ctx, b.store.Reader(), nodeID, expect); err != nil {
 		return err
 	}
@@ -412,15 +416,24 @@ func (b *BlobStore) writeChunk(ctx context.Context, nodeID, chunkIndex int64, da
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	cleanupNewBlob := func() {
+		if newlyCreated {
+			_ = os.Remove(path)
+			b.clearBlobDurable(nodeID)
+		}
+	}
+
 	f, _, err := openBlobFile(path, unix.O_RDWR|unix.O_CREAT, 0o600)
 	if err != nil {
 		return fmt.Errorf("open blob %d: %w", nodeID, err)
 	}
 	abortNewBlob := func() {
 		_ = f.Close()
-		if newlyCreated {
-			_ = os.Remove(path)
-		}
+		cleanupNewBlob()
 	}
 	if newlyCreated {
 		if chErr := f.Chmod(0o600); chErr != nil {
@@ -448,20 +461,32 @@ func (b *BlobStore) writeChunk(ctx context.Context, nodeID, chunkIndex int64, da
 		return fmt.Errorf("fsync blob %d: %w", nodeID, err)
 	}
 	if err := f.Close(); err != nil {
+		cleanupNewBlob()
 		return fmt.Errorf("close blob %d: %w", nodeID, err)
 	}
 	if newlyCreated || !b.isBlobDurable(nodeID) {
 		if err := b.syncDir(b.dir); err != nil {
+			cleanupNewBlob()
 			return err
 		}
 		b.markBlobDurable(nodeID)
 	}
 
+	// faultBeforeCommit simulates an abrupt process crash after fsync and
+	// before SQLite commit, intentionally skipping in-process cleanup so
+	// startup Reconcile crash recovery can be verified.
 	if b.faultBeforeCommit != nil {
 		if err := b.faultBeforeCommit(nodeID, chunkIndex); err != nil {
 			return err
 		}
 	}
+
+	committed := false
+	defer func() {
+		if !committed {
+			cleanupNewBlob()
+		}
+	}()
 
 	tx, err := b.store.Writer().BeginTx(ctx, nil)
 	if err != nil {
@@ -489,6 +514,7 @@ func (b *BlobStore) writeChunk(ctx context.Context, nodeID, chunkIndex int64, da
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit chunk (%d, %d): %w", nodeID, chunkIndex, err)
 	}
+	committed = true
 	return nil
 }
 
@@ -1476,10 +1502,28 @@ func (b *BlobStore) ReclaimTrashedOrRemoved(ctx context.Context, nodeID int64) e
 	return nil
 }
 
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r ctxReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
+}
+
 // VerifyFullHydrationMD5 verifies every expected chunk of nodeID is cached in
 // SQLite and streams blobs/<node_id> up to node.Size bytes through MD5. On
 // checksum mismatch or truncation for clean files, it purges chunk rows and blob.
 func (b *BlobStore) VerifyFullHydrationMD5(ctx context.Context, nodeID int64, expectedMD5 string) error {
+	if ctx == nil {
+		return errors.New("verify full hydration MD5: context must not be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	wantMD5 := strings.TrimSpace(expectedMD5)
 	if wantMD5 == "" {
 		return errors.New("expectedMD5 must not be empty")
@@ -1492,6 +1536,10 @@ func (b *BlobStore) VerifyFullHydrationMD5(ctx context.Context, nodeID int64, ex
 
 	unlock := b.lockNode(nodeID)
 	defer unlock()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	var size int64
 	var dirty int
@@ -1582,7 +1630,7 @@ func (b *BlobStore) VerifyFullHydrationMD5(ctx context.Context, nodeID int64, ex
 
 	// #nosec G401 G501 -- Google Drive API v3 exposes md5Checksum for content verification.
 	h := md5.New()
-	_, copyErr := io.CopyN(h, f, size)
+	_, copyErr := io.CopyN(h, ctxReader{ctx: ctx, r: f}, size)
 	closeErr := f.Close()
 	if copyErr != nil {
 		if errors.Is(copyErr, io.EOF) || errors.Is(copyErr, io.ErrUnexpectedEOF) {

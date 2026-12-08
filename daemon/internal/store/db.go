@@ -544,6 +544,10 @@ type rowScanner interface {
 }
 
 func scanNode(row rowScanner) (Node, error) {
+	return scanNodeWithPrefix(row)
+}
+
+func scanNodeWithPrefix(row rowScanner, prefixDest ...any) (Node, error) {
 	var (
 		n             Node
 		parentID      sql.NullInt64
@@ -558,14 +562,17 @@ func scanNode(row rowScanner) (Node, error) {
 		dirty         int
 		trashed       int
 	)
-	err := row.Scan(
+	dest := make([]any, 0, len(prefixDest)+25)
+	dest = append(dest, prefixDest...)
+	dest = append(
+		dest,
 		&n.NodeID, &parentID, &driveID, &n.DriveName, &n.LocalName, &n.MimeType,
 		&n.Size, &n.MTime, &canEdit, &canDownload, &canTrash,
 		&n.BaseRevisionID, &n.BaseMD5, &n.RemoteRevisionID, &n.RemoteMD5, &remoteChanged,
 		&isDir, &isStub, &n.WebViewLink, &n.ShortcutTargetID, &directPin, &dirty,
 		&n.Generation, &trashed, &n.LastAccessed,
 	)
-	if err != nil {
+	if err := row.Scan(dest...); err != nil {
 		return Node{}, err
 	}
 	if parentID.Valid {
@@ -874,28 +881,8 @@ func upsertNodeWithMetaTx(ctx context.Context, tx *sql.Tx, n Node) (out Node, ch
 		return Node{}, 0, false, pErr
 	}
 	if existing.IsDir {
-		if *n.ParentID == existing.NodeID {
-			return Node{}, 0, false, fmt.Errorf("cannot move directory node_id %d under itself", existing.NodeID)
-		}
-		var cycle int
-		cycleErr := tx.QueryRowContext(
-			ctx,
-			`WITH RECURSIVE ancestors(node_id, parent_id) AS (
-				SELECT node_id, parent_id FROM nodes WHERE node_id = ?
-				UNION
-				SELECT n.node_id, n.parent_id
-				FROM nodes n
-				JOIN ancestors a ON n.node_id = a.parent_id
-			)
-			SELECT CASE WHEN EXISTS(SELECT 1 FROM ancestors WHERE node_id = ?) THEN 1 ELSE 0 END`,
-			*n.ParentID,
-			existing.NodeID,
-		).Scan(&cycle)
-		if cycleErr != nil {
-			return Node{}, 0, false, fmt.Errorf("check directory cycle for node_id %d: %w", existing.NodeID, cycleErr)
-		}
-		if cycle != 0 {
-			return Node{}, 0, false, fmt.Errorf("cannot move directory node_id %d under descendant %d", existing.NodeID, *n.ParentID)
+		if cycleErr := checkDirMoveCycleTx(ctx, tx, existing.NodeID, *n.ParentID); cycleErr != nil {
+			return Node{}, 0, false, cycleErr
 		}
 		if !n.IsDir {
 			var hasChildren int
@@ -997,6 +984,33 @@ func ensureDirParentTx(ctx context.Context, tx *sql.Tx, parentID int64) error {
 	}
 	if isDir == 0 {
 		return fmt.Errorf("parent node_id %d is not a directory", parentID)
+	}
+	return nil
+}
+
+func checkDirMoveCycleTx(ctx context.Context, tx *sql.Tx, dirNodeID, newParentID int64) error {
+	if newParentID == dirNodeID {
+		return fmt.Errorf("cannot move directory node_id %d under itself", dirNodeID)
+	}
+	var cycle int
+	cycleErr := tx.QueryRowContext(
+		ctx,
+		`WITH RECURSIVE ancestors(node_id, parent_id) AS (
+			SELECT node_id, parent_id FROM nodes WHERE node_id = ?
+			UNION
+			SELECT n.node_id, n.parent_id
+			FROM nodes n
+			JOIN ancestors a ON n.node_id = a.parent_id
+		)
+		SELECT CASE WHEN EXISTS(SELECT 1 FROM ancestors WHERE node_id = ?) THEN 1 ELSE 0 END`,
+		newParentID,
+		dirNodeID,
+	).Scan(&cycle)
+	if cycleErr != nil {
+		return fmt.Errorf("check directory cycle for node_id %d: %w", dirNodeID, cycleErr)
+	}
+	if cycle != 0 {
+		return fmt.Errorf("cannot move directory node_id %d under descendant %d", dirNodeID, newParentID)
 	}
 	return nil
 }

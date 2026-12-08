@@ -46,6 +46,7 @@ type daemonHooks struct {
 	diskGuard               *cache.DiskGuard
 	onMounted               func(mountpoint string)
 	onCacheReady            func(ev *cache.Evictor, hy *cache.Hydrator)
+	onPinManagerReady       func(pm *cache.PinManager)
 	onInitialCrawlDone      func(drive.CrawlResult, error)
 	onInitialCrawlRetryWait func(delay time.Duration, err error)
 }
@@ -232,6 +233,7 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 		diskGuard               *cache.DiskGuard
 		onMounted               func(string)
 		onCacheReady            func(*cache.Evictor, *cache.Hydrator)
+		onPinManagerReady       func(*cache.PinManager)
 		onInitialCrawlDone      func(drive.CrawlResult, error)
 		onInitialCrawlRetryWait func(time.Duration, error)
 		offlineBase             time.Duration
@@ -257,6 +259,7 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 		}
 		onMounted = hooks.onMounted
 		onCacheReady = hooks.onCacheReady
+		onPinManagerReady = hooks.onPinManagerReady
 		onInitialCrawlDone = hooks.onInitialCrawlDone
 		onInitialCrawlRetryWait = hooks.onInitialCrawlRetryWait
 	}
@@ -346,6 +349,19 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 	}
 	defer hydrator.Stop()
 
+	pinMgr, err := cache.NewPinManager(cache.PinManagerOptions{
+		Store:     st,
+		Blobs:     blobs,
+		Hydrator:  hydrator,
+		Evictor:   evictor,
+		DiskGuard: diskGuard,
+		BlobsDir:  blobsDir,
+		Logger:    logger,
+	})
+	if err != nil {
+		return fmt.Errorf("initialize pin manager: %w", err)
+	}
+
 	syncState, err := st.GetSyncState(ctx)
 	if err != nil {
 		return fmt.Errorf("read sync state: %w", err)
@@ -375,6 +391,9 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 	}
 	if onCacheReady != nil {
 		onCacheReady(evictor, hydrator)
+	}
+	if onPinManagerReady != nil {
+		onPinManagerReady(pinMgr)
 	}
 	hydrator.Notify()
 

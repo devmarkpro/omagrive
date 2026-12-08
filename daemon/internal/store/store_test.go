@@ -2866,3 +2866,487 @@ func TestBlobStore_ReclaimCleanZeroChunkBlob(t *testing.T) {
 		t.Fatalf("post-reclaim WAL checkpoint state = (busy=%d log=%d checkpointed=%d, err=%v), want all frames checkpointed", busy, logFrames, checkpointed, err)
 	}
 }
+
+func seedPinTestDir(t *testing.T, st *Store, parentID int64, driveID, name string, directPin bool) Node {
+	t.Helper()
+	n, err := st.UpsertNode(context.Background(), Node{
+		ParentID:    intPtr(parentID),
+		DriveID:     strPtr(driveID),
+		DriveName:   name,
+		IsDir:       true,
+		DirectPin:   directPin,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode dir %q: %v", name, err)
+	}
+	return n
+}
+
+func TestStore_FindNearestPinnedAncestorAndCycleProtection(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	var nilCtx context.Context
+	if _, _, err := st.FindNearestPinnedAncestor(nilCtx, RootNodeID); err == nil {
+		t.Fatal("expected error for nil context")
+	}
+	if _, _, err := st.FindNearestPinnedAncestor(ctx, 0); err == nil {
+		t.Fatal("expected error for invalid node_id 0")
+	}
+	if _, found, err := st.FindNearestPinnedAncestor(ctx, 99999); !errors.Is(err, ErrNotFound) || found {
+		t.Fatalf("missing node = (found=%v, err=%v), want ErrNotFound", found, err)
+	}
+
+	dirA := seedPinTestDir(t, st, RootNodeID, "near-a", "A", true)
+	dirB := seedPinTestDir(t, st, dirA.NodeID, "near-b", "B", true)
+	leaf := seedEvictTestFile(t, st, nil, dirB.NodeID, "near-leaf", "leaf.bin", 128, false)
+	trashedLeaf := seedEvictTestFile(t, st, nil, dirB.NodeID, "near-tr", "tr.bin", 128, false)
+	if _, err := st.Writer().ExecContext(ctx, `UPDATE nodes SET trashed = 1 WHERE node_id = ?`, trashedLeaf.NodeID); err != nil {
+		t.Fatalf("trash node: %v", err)
+	}
+
+	if anc, found, err := st.FindNearestPinnedAncestor(ctx, trashedLeaf.NodeID); err != nil || found || anc.NodeID != 0 {
+		t.Fatalf("trashed target = (%+v, %v, %v), want (zero, false, nil)", anc, found, err)
+	}
+
+	// Nearest pinned ancestor at depth 1 must win over grandparent at depth 2.
+	anc, found, err := st.FindNearestPinnedAncestor(ctx, leaf.NodeID)
+	if err != nil || !found || anc.NodeID != dirB.NodeID || anc.LocalName != "B" {
+		t.Fatalf("FindNearestPinnedAncestor(leaf) = (id=%d name=%q found=%v err=%v), want B(%d)", anc.NodeID, anc.LocalName, found, err, dirB.NodeID)
+	}
+
+	// Unpinning B reveals A at depth 2.
+	if err := st.SetDirectPin(ctx, dirB.NodeID, false); err != nil {
+		t.Fatalf("unpin B: %v", err)
+	}
+	anc, found, err = st.FindNearestPinnedAncestor(ctx, leaf.NodeID)
+	if err != nil || !found || anc.NodeID != dirA.NodeID || anc.LocalName != "A" {
+		t.Fatalf("after unpin B: got (id=%d found=%v err=%v), want A(%d)", anc.NodeID, found, err, dirA.NodeID)
+	}
+
+	// Trashed intermediate directory cuts off ancestor pin inheritance.
+	if _, err := st.Writer().ExecContext(ctx, `UPDATE nodes SET trashed = 1 WHERE node_id = ?`, dirB.NodeID); err != nil {
+		t.Fatalf("trash B: %v", err)
+	}
+	if anc, found, err := st.FindNearestPinnedAncestor(ctx, leaf.NodeID); err != nil || found || anc.NodeID != 0 {
+		t.Fatalf("across trashed B = (%+v, %v, %v), want false", anc, found, err)
+	}
+
+	// Cycle protection: cyc1 <-> cyc2 terminates and cyc1 does not treat itself as its own ancestor.
+	cyc1 := seedPinTestDir(t, st, RootNodeID, "cyc-1", "Cyc1", true)
+	cyc2 := seedPinTestDir(t, st, cyc1.NodeID, "cyc-2", "Cyc2", false)
+	cycLeaf := seedEvictTestFile(t, st, nil, cyc2.NodeID, "cyc-leaf", "c.bin", 64, false)
+	if _, err := st.Writer().ExecContext(ctx, `UPDATE nodes SET parent_id = ? WHERE node_id = ?`, cyc2.NodeID, cyc1.NodeID); err != nil {
+		t.Fatalf("inject cycle: %v", err)
+	}
+	if _, found, err := st.FindNearestPinnedAncestor(ctx, cyc1.NodeID); err != nil || found {
+		t.Fatalf("FindNearestPinnedAncestor(cyc1) = (found=%v, err=%v), want (false, nil)", found, err)
+	}
+	ancCyc, found, err := st.FindNearestPinnedAncestor(ctx, cycLeaf.NodeID)
+	if err != nil || !found || ancCyc.NodeID != cyc1.NodeID {
+		t.Fatalf("FindNearestPinnedAncestor(cycLeaf) = (id=%d found=%v err=%v), want cyc1(%d)", ancCyc.NodeID, found, err, cyc1.NodeID)
+	}
+}
+
+func TestStore_EstimateRemainingPinBytes(t *testing.T) {
+	ctx := context.Background()
+	st, bs, _ := openTestBlobStore(t)
+
+	var nilCtx context.Context
+	if _, err := st.EstimateRemainingPinBytes(nilCtx, RootNodeID); err == nil {
+		t.Fatal("expected error for nil context")
+	}
+	if _, err := st.EstimateRemainingPinBytes(ctx, 0); err == nil {
+		t.Fatal("expected error for invalid node_id 0")
+	}
+	if _, err := st.EstimateRemainingPinBytes(ctx, 99999); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing node err = %v, want ErrNotFound", err)
+	}
+
+	dir := seedPinTestDir(t, st, RootNodeID, "est-dir", "Est", false)
+	sub := seedPinTestDir(t, st, dir.NodeID, "est-sub", "Sub", false)
+
+	// Partial file: size 10000 with 4096 cached -> 5904 remaining.
+	partial := seedEvictTestFile(t, st, bs, dir.NodeID, "est-partial", "partial.bin", 10000, false)
+	// Full file: size 4096 with 4096 cached -> 0 remaining.
+	_ = seedEvictTestFile(t, st, bs, sub.NodeID, "est-full", "full.bin", 4096, false)
+	// Uncached file in subdir: size 2500 -> 2500 remaining.
+	_ = seedEvictTestFile(t, st, nil, sub.NodeID, "est-uncached", "uncached.bin", 2500, false)
+	// Dirty, stub, download-disabled, local-only (missing/empty drive_id), and trashed files must be excluded.
+	dirty := seedEvictTestFile(t, st, nil, dir.NodeID, "est-dirty", "dirty.bin", 8192, false)
+	if err := st.SetDirty(ctx, dirty.NodeID, true); err != nil {
+		t.Fatalf("SetDirty: %v", err)
+	}
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID: intPtr(dir.NodeID), DriveID: strPtr("est-stub"), DriveName: "Doc",
+		MimeType: "application/vnd.google-apps.document", Size: 512, IsWorkspaceStub: true,
+	}); err != nil {
+		t.Fatalf("UpsertNode stub: %v", err)
+	}
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID: intPtr(dir.NodeID), DriveID: strPtr("est-nodl"), DriveName: "no-download.bin",
+		Size: 7000, CanDownload: false,
+	}); err != nil {
+		t.Fatalf("UpsertNode can_download=0: %v", err)
+	}
+	if _, err := st.Writer().ExecContext(
+		ctx,
+		`INSERT INTO nodes (parent_id, drive_id, drive_name, local_name, mime_type, size, can_download)
+		VALUES (?, NULL, 'local.bin', 'local.bin', 'application/octet-stream', 6000, 1),
+		       (?, '', 'empty-id.bin', 'empty-id.bin', 'application/octet-stream', 5000, 1)`,
+		dir.NodeID, dir.NodeID,
+	); err != nil {
+		t.Fatalf("insert local-only/empty-drive-id rows: %v", err)
+	}
+	trashed := seedEvictTestFile(t, st, nil, dir.NodeID, "est-trashed", "tr.bin", 9000, false)
+	if _, err := st.Writer().ExecContext(ctx, `UPDATE nodes SET trashed = 1 WHERE node_id = ?`, trashed.NodeID); err != nil {
+		t.Fatalf("trash file: %v", err)
+	}
+	if _, err := st.EstimateRemainingPinBytes(ctx, trashed.NodeID); err == nil {
+		t.Fatal("expected error estimating trashed node")
+	}
+
+	gotDir, err := st.EstimateRemainingPinBytes(ctx, dir.NodeID)
+	if err != nil || gotDir != 5904+2500 {
+		t.Fatalf("EstimateRemainingPinBytes(dir) = (%d, %v), want 8404", gotDir, err)
+	}
+	gotSingle, err := st.EstimateRemainingPinBytes(ctx, partial.NodeID)
+	if err != nil || gotSingle != 5904 {
+		t.Fatalf("EstimateRemainingPinBytes(partial) = (%d, %v), want 5904", gotSingle, err)
+	}
+}
+
+func TestStore_EstimatePendingPinBytesWithTarget(t *testing.T) {
+	ctx := context.Background()
+	st, bs, _ := openTestBlobStore(t)
+
+	var nilCtx context.Context
+	if _, _, err := st.EstimatePendingPinBytesWithTarget(nilCtx, RootNodeID); err == nil {
+		t.Fatal("expected error for nil context")
+	}
+	if _, _, err := st.EstimatePendingPinBytesWithTarget(ctx, 0); err == nil {
+		t.Fatal("expected error for invalid node_id 0")
+	}
+	if _, _, err := st.EstimatePendingPinBytesWithTarget(ctx, 99999); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing node err = %v, want ErrNotFound", err)
+	}
+
+	pinnedExt := seedEvictTestFile(t, st, nil, RootNodeID, "pend-ext", "ext.bin", 6000, true)
+	// Download-disabled pinned file must not contribute to pending bytes.
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID: intPtr(RootNodeID), DriveID: strPtr("pend-nodl"), DriveName: "nodl.bin",
+		Size: 9999, CanDownload: false, DirectPin: true,
+	}); err != nil {
+		t.Fatalf("UpsertNode pend-nodl: %v", err)
+	}
+
+	targetDir := seedPinTestDir(t, st, RootNodeID, "pend-dir", "TargetDir", false)
+	// Already directly pinned file inside targetDir tests deduplication between pinned_subtree and subtree(targetDir).
+	_ = seedEvictTestFile(t, st, nil, targetDir.NodeID, "pend-inside", "inside.bin", 3000, true)
+	targetPartial := seedEvictTestFile(t, st, bs, targetDir.NodeID, "pend-partial", "partial.bin", 10000, false)
+	_ = seedEvictTestFile(t, st, nil, targetDir.NodeID, "pend-uncached", "uncached.bin", 2500, false)
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID: intPtr(targetDir.NodeID), DriveID: strPtr("pend-dir-nodl"), DriveName: "dir-nodl.bin",
+		Size: 7777, CanDownload: false,
+	}); err != nil {
+		t.Fatalf("UpsertNode pend-dir-nodl: %v", err)
+	}
+
+	trashed := seedEvictTestFile(t, st, nil, RootNodeID, "pend-trashed", "tr.bin", 4096, false)
+	if _, err := st.Writer().ExecContext(ctx, `UPDATE nodes SET trashed = 1 WHERE node_id = ?`, trashed.NodeID); err != nil {
+		t.Fatalf("trash node: %v", err)
+	}
+	if _, _, err := st.EstimatePendingPinBytesWithTarget(ctx, trashed.NodeID); err == nil {
+		t.Fatal("expected error for trashed node")
+	}
+
+	// targetDir remaining = 3000 (inside) + 5904 (partial) + 2500 (uncached) = 11404.
+	// total remaining = 6000 (pinnedExt) + 11404 (deduplicated) = 17404 (NOT 20404).
+	targetRem, totalRem, err := st.EstimatePendingPinBytesWithTarget(ctx, targetDir.NodeID)
+	if err != nil || targetRem != 11404 || totalRem != 17404 {
+		t.Fatalf("EstimatePendingPinBytesWithTarget(targetDir) = (target=%d, total=%d, err=%v), want (11404, 17404, nil)", targetRem, totalRem, err)
+	}
+
+	// Targeting a single unpinned file adds only that file on top of pinnedExt(6000) + inside(3000) = 9000.
+	singleTarget, singleTotal, err := st.EstimatePendingPinBytesWithTarget(ctx, targetPartial.NodeID)
+	if err != nil || singleTarget != 5904 || singleTotal != 9000+5904 {
+		t.Fatalf("EstimatePendingPinBytesWithTarget(targetPartial) = (target=%d, total=%d, err=%v), want (5904, 14904, nil)", singleTarget, singleTotal, err)
+	}
+
+	// Targeting a child inside an already-pinned ancestor deduplicates against pinned_subtree.
+	pinnedAnc := seedPinTestDir(t, st, RootNodeID, "pend-anc", "PinnedAnc", true)
+	ancChild := seedEvictTestFile(t, st, nil, pinnedAnc.NodeID, "pend-anc-child", "child.bin", 1200, false)
+	_ = seedEvictTestFile(t, st, nil, pinnedAnc.NodeID, "pend-anc-sib", "sib.bin", 1800, false)
+	childTarget, childTotal, err := st.EstimatePendingPinBytesWithTarget(ctx, ancChild.NodeID)
+	if err != nil || childTarget != 1200 || childTotal != 9000+1200+1800 {
+		t.Fatalf("EstimatePendingPinBytesWithTarget(ancChild) = (target=%d, total=%d, err=%v), want (1200, 12000, nil)", childTarget, childTotal, err)
+	}
+
+	// Hydrating 2000 bytes of pinnedExt reduces totalRemaining by 2000; unpinning pinnedExt drops the rest.
+	if err := bs.WriteChunk(ctx, pinnedExt.NodeID, 0, bytes.Repeat([]byte("P"), 2000)); err != nil {
+		t.Fatalf("WriteChunk pinnedExt: %v", err)
+	}
+	_, totalAfterChunk, err := st.EstimatePendingPinBytesWithTarget(ctx, ancChild.NodeID)
+	if err != nil || totalAfterChunk != 10000 {
+		t.Fatalf("totalRemaining after partial write = (%d, %v), want 10000", totalAfterChunk, err)
+	}
+	if err := st.SetDirectPin(ctx, pinnedExt.NodeID, false); err != nil {
+		t.Fatalf("unpin pinnedExt: %v", err)
+	}
+	_, totalAfterUnpin, err := st.EstimatePendingPinBytesWithTarget(ctx, ancChild.NodeID)
+	if err != nil || totalAfterUnpin != 6000 {
+		t.Fatalf("totalRemaining after unpinning pinnedExt = (%d, %v), want 6000", totalAfterUnpin, err)
+	}
+}
+
+func TestStore_PrepareUnpinSingleAndNestedFolders(t *testing.T) {
+	ctx := context.Background()
+	st, bs, _ := openTestBlobStore(t)
+
+	// Nested directly pinned folders A -> A/B alongside clean, dirty, pending-upload, and direct files.
+	dirA := seedPinTestDir(t, st, RootNodeID, "prep-a", "A", true)
+	dirB := seedPinTestDir(t, st, dirA.NodeID, "prep-b", "B", true)
+
+	alpha := seedEvictTestFile(t, st, bs, dirA.NodeID, "prep-alpha", "alpha.bin", 4096, false)
+	directInA := seedEvictTestFile(t, st, bs, dirA.NodeID, "prep-direct-a", "direct-a.bin", 4096, true)
+	dirtyInA := seedEvictTestFile(t, st, bs, dirA.NodeID, "prep-dirty-a", "dirty-a.bin", 4096, false)
+	if err := st.SetDirty(ctx, dirtyInA.NodeID, true); err != nil {
+		t.Fatalf("SetDirty: %v", err)
+	}
+	pendingInA := seedEvictTestFile(t, st, bs, dirA.NodeID, "prep-pend-a", "pend-a.bin", 4096, false)
+	if _, err := st.Writer().ExecContext(ctx, `INSERT INTO upload_queue (op_type, node_id, created_at) VALUES ('update', ?, 1)`, pendingInA.NodeID); err != nil {
+		t.Fatalf("enqueue update: %v", err)
+	}
+	beta := seedEvictTestFile(t, st, bs, dirB.NodeID, "prep-beta", "beta.bin", 4096, false)
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID: intPtr(dirA.NodeID), DriveID: strPtr("prep-stub"), DriveName: "Notes",
+		MimeType: "application/vnd.google-apps.document", Size: 99, IsWorkspaceStub: true,
+	}); err != nil {
+		t.Fatalf("UpsertNode stub: %v", err)
+	}
+
+	// Single-file and folder unpin inside pinned ancestor A must fail with *PinnedByAncestorError naming A.
+	for _, blockedID := range []int64{alpha.NodeID, dirB.NodeID} {
+		var uErr error
+		if blockedID == dirB.NodeID {
+			_, uErr = st.PrepareFolderUnpin(ctx, blockedID)
+		} else {
+			_, _, uErr = st.PrepareSingleFileUnpin(ctx, blockedID)
+		}
+		var pErr *PinnedByAncestorError
+		if !errors.Is(uErr, ErrPinnedByAncestor) || !errors.As(uErr, &pErr) || pErr.AncestorID != dirA.NodeID || pErr.AncestorName != "A" {
+			t.Fatalf("blocked unpin(%d) err = %v, want *PinnedByAncestorError(A)", blockedID, uErr)
+		}
+		if !strings.Contains(uErr.Error(), "A") {
+			t.Fatalf("PinnedByAncestorError message %q missing ancestor name A", uErr.Error())
+		}
+	}
+
+	// Verify B stayed directly pinned after refused unpin.
+	if gotB, err := st.GetNode(ctx, dirB.NodeID); err != nil || !gotB.DirectPin {
+		t.Fatalf("dirB lost direct_pin after refused unpin: (%+v, %v)", gotB, err)
+	}
+
+	// PrepareFolderUnpin(A) clears ONLY A's direct_pin and classifies all non-dir non-stub descendants.
+	descs, err := st.PrepareFolderUnpin(ctx, dirA.NodeID)
+	if err != nil {
+		t.Fatalf("PrepareFolderUnpin(A): %v", err)
+	}
+	gotA, _ := st.GetNode(ctx, dirA.NodeID)
+	gotB, _ := st.GetNode(ctx, dirB.NodeID)
+	if gotA.DirectPin || !gotB.DirectPin {
+		t.Fatalf("expected A.DirectPin=false and B.DirectPin=true, got A=%v B=%v", gotA.DirectPin, gotB.DirectPin)
+	}
+	byID := make(map[int64]UnpinDescendant, len(descs))
+	for _, d := range descs {
+		byID[d.NodeID] = d
+	}
+	if len(byID) != 5 {
+		t.Fatalf("descendant count = %d, want 5: %+v", len(byID), descs)
+	}
+	if byID[alpha.NodeID] != (UnpinDescendant{NodeID: alpha.NodeID, HasChunks: true}) {
+		t.Fatalf("alpha classification = %+v", byID[alpha.NodeID])
+	}
+	if !byID[dirtyInA.NodeID].DirtyOrPending || !byID[pendingInA.NodeID].DirtyOrPending {
+		t.Fatalf("dirty/pending not marked: dirty=%+v pending=%+v", byID[dirtyInA.NodeID], byID[pendingInA.NodeID])
+	}
+	if !byID[directInA.NodeID].StillPinned || !byID[beta.NodeID].StillPinned {
+		t.Fatalf("direct/nested pins not preserved: directInA=%+v beta=%+v", byID[directInA.NodeID], byID[beta.NodeID])
+	}
+
+	// Subtree summary on A matches: 5 non-stub files (2 still pinned, 3 unpinned), 1 pinned subdir B, 2 directly pinned descendants (B + directInA).
+	sum, err := st.InspectSubtreePinState(ctx, dirA.NodeID)
+	if err != nil || sum.NonStubFiles != 5 || sum.PinnedNonStubFiles != 2 || sum.UnpinnedFiles != 3 || sum.PinnedSubdirs != 1 || sum.DirectPinnedDescendants != 2 {
+		t.Fatalf("InspectSubtreePinState(A) = (%+v, %v)", sum, err)
+	}
+	// B itself is directly pinned, while beta only inherits B's pin -> DirectPinnedDescendants == 0.
+	sumB, err := st.InspectSubtreePinState(ctx, dirB.NodeID)
+	if err != nil || sumB.NonStubFiles != 1 || sumB.PinnedNonStubFiles != 1 || sumB.UnpinnedFiles != 0 || sumB.PinnedSubdirs != 0 || sumB.DirectPinnedDescendants != 0 {
+		t.Fatalf("InspectSubtreePinState(B) = (%+v, %v)", sumB, err)
+	}
+
+	// Single-file unpin rejects dirty/pending without clearing direct_pin, and clears clean direct_pin.
+	dirtyRoot := seedEvictTestFile(t, st, bs, RootNodeID, "prep-dirty-root", "droot.bin", 4096, true)
+	if err := st.SetDirty(ctx, dirtyRoot.NodeID, true); err != nil {
+		t.Fatalf("SetDirty dirtyRoot: %v", err)
+	}
+	if _, _, err := st.PrepareSingleFileUnpin(ctx, dirtyRoot.NodeID); !errors.Is(err, ErrUnsyncedChanges) {
+		t.Fatalf("PrepareSingleFileUnpin(dirty) err = %v, want ErrUnsyncedChanges", err)
+	}
+	if gotDirty, _ := st.GetNode(ctx, dirtyRoot.NodeID); !gotDirty.DirectPin {
+		t.Fatal("dirtyRoot lost direct_pin after refused unpin")
+	}
+
+	cleanRoot := seedEvictTestFile(t, st, bs, RootNodeID, "prep-clean-root", "croot.bin", 4096, true)
+	prepNode, hasChunks, err := st.PrepareSingleFileUnpin(ctx, cleanRoot.NodeID)
+	if err != nil || prepNode.DirectPin || !hasChunks {
+		t.Fatalf("PrepareSingleFileUnpin(clean) = (%+v, hasChunks=%v, err=%v)", prepNode, hasChunks, err)
+	}
+	if gotClean, _ := st.GetNode(ctx, cleanRoot.NodeID); gotClean.DirectPin {
+		t.Fatal("cleanRoot kept direct_pin after PrepareSingleFileUnpin")
+	}
+}
+
+func TestBlobStore_WriteChunkCanceledAfterLockCleansNewBlob(t *testing.T) {
+	ctx := context.Background()
+	st, bs, blobsDir := openTestBlobStore(t)
+
+	// 1. Context canceled while waiting on node lock aborts before creating any blob file.
+	lockedFile := seedEvictTestFile(t, st, nil, RootNodeID, "cancel-wait-lock", "waitlock.bin", 4096, false)
+	unlock := st.LockNode(lockedFile.NodeID)
+	waitCtx, cancelWait := context.WithCancel(ctx)
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- bs.WriteChunk(waitCtx, lockedFile.NodeID, 0, bytes.Repeat([]byte("W"), 4096))
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancelWait()
+	unlock()
+
+	if err := <-writeDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("WriteChunk canceled while waiting on lock err = %v, want context.Canceled", err)
+	}
+	lockedBlobPath := filepath.Join(blobsDir, fmt.Sprintf("%d", lockedFile.NodeID))
+	if _, stErr := os.Stat(lockedBlobPath); !errors.Is(stErr, os.ErrNotExist) {
+		t.Fatalf("canceled locked WriteChunk created blob: %v", stErr)
+	}
+	if alloc, aErr := bs.AllocatedBytes(lockedFile.NodeID); aErr != nil || alloc != 0 {
+		t.Fatalf("AllocatedBytes(lockedFile) = (%d, %v), want (0, nil)", alloc, aErr)
+	}
+
+	// 2. Context canceled after writeAtFull (before BeginTx) removes the newly created orphan blob.
+	newFile := seedEvictTestFile(t, st, nil, RootNodeID, "cancel-before-tx", "orphan.bin", 4096, false)
+	txCtx, cancelTx := context.WithCancel(ctx)
+	bs.SetWriteFailureHookForTest(func(int64, int64) error {
+		cancelTx()
+		return nil
+	})
+	err := bs.WriteChunk(txCtx, newFile.NodeID, 0, bytes.Repeat([]byte("O"), 4096))
+	bs.SetWriteFailureHookForTest(nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("WriteChunk canceled before BeginTx err = %v, want context.Canceled", err)
+	}
+	newBlobPath := filepath.Join(blobsDir, fmt.Sprintf("%d", newFile.NodeID))
+	if _, stErr := os.Stat(newBlobPath); !errors.Is(stErr, os.ErrNotExist) {
+		t.Fatalf("orphan blob left on disk after canceled BeginTx: %v", stErr)
+	}
+	if alloc, aErr := bs.AllocatedBytes(newFile.NodeID); aErr != nil || alloc != 0 {
+		t.Fatalf("AllocatedBytes(newFile) = (%d, %v), want (0, nil)", alloc, aErr)
+	}
+	if bs.isBlobDurable(newFile.NodeID) {
+		t.Fatal("durableBlobs entry not cleared after orphan cleanup")
+	}
+
+	// 3. Pre-existing blob (newlyCreated == false) preserves chunk 0 when chunk 1 BeginTx is canceled.
+	existing := seedEvictTestFile(t, st, bs, RootNodeID, "cancel-existing", "keep0.bin", 2*ChunkSize, false)
+	txCtx2, cancelTx2 := context.WithCancel(ctx)
+	bs.SetWriteFailureHookForTest(func(int64, int64) error {
+		cancelTx2()
+		return nil
+	})
+	err = bs.WriteChunk(txCtx2, existing.NodeID, 1, bytes.Repeat([]byte("K"), 4096))
+	bs.SetWriteFailureHookForTest(nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("WriteChunk chunk 1 canceled before BeginTx err = %v, want context.Canceled", err)
+	}
+	if has0, hErr := bs.HasChunk(ctx, existing.NodeID, 0); hErr != nil || !has0 {
+		t.Fatalf("existing chunk 0 lost after chunk 1 cancel: (%v, %v)", has0, hErr)
+	}
+	if has1, hErr := bs.HasChunk(ctx, existing.NodeID, 1); hErr != nil || has1 {
+		t.Fatalf("chunk 1 unexpectedly recorded after cancel: (%v, %v)", has1, hErr)
+	}
+
+	// 4. VerifyFullHydrationMD5 with already-canceled ctx returns context.Canceled cleanly without purging chunks.
+	md5File := seedEvictTestFile(t, st, bs, RootNodeID, "cancel-md5", "md5.bin", 4096, false)
+	canceledCtx, cancelNow := context.WithCancel(ctx)
+	cancelNow()
+	if err := bs.VerifyFullHydrationMD5(canceledCtx, md5File.NodeID, "d41d8cd98f00b204e9800998ecf8427e"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("VerifyFullHydrationMD5(canceled) err = %v, want context.Canceled", err)
+	}
+	if has0, hErr := bs.HasChunk(ctx, md5File.NodeID, 0); hErr != nil || !has0 {
+		t.Fatalf("canceled VerifyFullHydrationMD5 purged chunk 0: (%v, %v)", has0, hErr)
+	}
+	var buf [16]byte
+	if n, rErr := (ctxReader{ctx: canceledCtx, r: bytes.NewReader([]byte("hello"))}).Read(buf[:]); n != 0 || !errors.Is(rErr, context.Canceled) {
+		t.Fatalf("ctxReader.Read(canceled) = (%d, %v), want (0, context.Canceled)", n, rErr)
+	}
+}
+
+func TestStore_MoveNodeParentDisambiguationAndCycleRejection(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	if _, err := st.HasPinnedAncestor(nil, RootNodeID); err == nil { //nolint:staticcheck // intentional nil ctx check
+		t.Fatal("expected HasPinnedAncestor(nil) error")
+	}
+	if _, _, err := st.MoveNodeParent(ctx, RootNodeID, RootNodeID); err == nil {
+		t.Fatal("expected MoveNodeParent to reject moving RootNodeID")
+	}
+
+	srcDir := seedPinTestDir(t, st, RootNodeID, "mv-src", "Src", false)
+	dstDir := seedPinTestDir(t, st, RootNodeID, "mv-dst", "Dst", false)
+	pinnedSrc := seedPinTestDir(t, st, RootNodeID, "mv-pinned-src", "PinnedSrc", true)
+	childDir := seedPinTestDir(t, st, srcDir.NodeID, "mv-child-dir", "Sub", false)
+
+	// Pre-populate collision in dstDir so moving Src/report.txt resolves to "report (2).txt".
+	_ = seedEvictTestFile(t, st, nil, dstDir.NodeID, "mv-existing", "report.txt", 10, false)
+	movingFile := seedEvictTestFile(t, st, nil, srcDir.NodeID, "mv-file", "report.txt", 20, false)
+
+	moved, wasPinned, err := st.MoveNodeParent(ctx, movingFile.NodeID, dstDir.NodeID)
+	if err != nil {
+		t.Fatalf("MoveNodeParent(file): %v", err)
+	}
+	if wasPinned || moved.ParentID == nil || *moved.ParentID != dstDir.NodeID || moved.LocalName != "report (2).txt" {
+		t.Fatalf("moved file = (parent=%v name=%q wasPinned=%v), want (%d, %q, false)", moved.ParentID, moved.LocalName, wasPinned, dstDir.NodeID, "report (2).txt")
+	}
+
+	// Moving a file out of a pinned parent reports wasPinned=true atomically.
+	pinnedChild := seedEvictTestFile(t, st, nil, pinnedSrc.NodeID, "mv-pinned-child", "inside.txt", 30, false)
+	movedOut, wasPinnedOut, err := st.MoveNodeParent(ctx, pinnedChild.NodeID, dstDir.NodeID)
+	if err != nil || !wasPinnedOut || movedOut.ParentID == nil || *movedOut.ParentID != dstDir.NodeID {
+		t.Fatalf("MoveNodeParent(out of pinned) = (%+v, wasPinned=%v, err=%v)", movedOut, wasPinnedOut, err)
+	}
+
+	// Directory cycle checks: cannot move srcDir under itself or under childDir.
+	if _, _, err := st.MoveNodeParent(ctx, srcDir.NodeID, srcDir.NodeID); err == nil {
+		t.Fatal("expected cycle error moving dir under itself")
+	}
+	if _, _, err := st.MoveNodeParent(ctx, srcDir.NodeID, childDir.NodeID); err == nil {
+		t.Fatal("expected cycle error moving dir under descendant")
+	}
+
+	// Moving under non-directory or trashed directory must fail.
+	if _, _, err := st.MoveNodeParent(ctx, movingFile.NodeID, movingFile.NodeID); err == nil {
+		t.Fatal("expected error moving under non-directory")
+	}
+	trashedDir := seedPinTestDir(t, st, RootNodeID, "mv-tr-dir", "Trashed", false)
+	if _, err := st.Writer().ExecContext(ctx, `UPDATE nodes SET trashed = 1 WHERE node_id = ?`, trashedDir.NodeID); err != nil {
+		t.Fatalf("trash dir: %v", err)
+	}
+	if _, _, err := st.MoveNodeParent(ctx, movingFile.NodeID, trashedDir.NodeID); err == nil {
+		t.Fatal("expected error moving under trashed directory")
+	}
+}
