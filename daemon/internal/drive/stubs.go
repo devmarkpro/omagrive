@@ -60,8 +60,9 @@ func StubExtension(mimeType string) (ext string, isStub bool) {
 }
 
 // ResolveStubURL returns rawWebViewLink if it is a strictly valid https:// URL,
-// or falls back to the canonical https://drive.google.com/open?id=<docID> URL.
-func ResolveStubURL(docID, rawWebViewLink string) (string, error) {
+// or falls back to the canonical https://drive.google.com/open?id=<docID> URL
+// (appending &resourcekey=<resourceKey> when non-empty).
+func ResolveStubURL(docID, resourceKey, rawWebViewLink string) (string, error) {
 	cleanID := strings.TrimSpace(docID)
 	if cleanID == "" {
 		return "", errors.New("stub document requires non-empty doc_id")
@@ -69,22 +70,28 @@ func ResolveStubURL(docID, rawWebViewLink string) (string, error) {
 	if u, ok := parseStrictHTTPSLink(rawWebViewLink); ok {
 		return u.String(), nil
 	}
-	return "https://drive.google.com/open?id=" + url.QueryEscape(cleanID), nil
+	fallback := "https://drive.google.com/open?id=" + url.QueryEscape(cleanID)
+	if cleanKey := strings.TrimSpace(resourceKey); cleanKey != "" {
+		fallback += "&resourcekey=" + url.QueryEscape(cleanKey)
+	}
+	return fallback, nil
 }
 
 // BuildStub builds the deterministic JSON stub payload (ending with '\n') and
 // resolved HTTPS target URL for a Google Workspace item or Drive shortcut.
 func BuildStub(f RemoteFile) (stubBytes []byte, resolvedURL string, err error) {
 	docID := strings.TrimSpace(f.ID)
+	var resourceKey string
 	if f.MimeType == MimeTypeShortcut {
 		if target := strings.TrimSpace(f.ShortcutTargetID); target != "" {
 			docID = target
 		}
+		resourceKey = f.ShortcutTargetResourceKey
 	}
 	if docID == "" {
 		return nil, "", errors.New("cannot build stub for file with empty ID")
 	}
-	resolvedURL, err = ResolveStubURL(docID, f.WebViewLink)
+	resolvedURL, err = ResolveStubURL(docID, resourceKey, f.WebViewLink)
 	if err != nil {
 		return nil, "", err
 	}

@@ -12,7 +12,9 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -79,6 +81,9 @@ type FlowOptions struct {
 	AccountResolver AccountResolver
 	Logger          *slog.Logger
 	OnAuthURL       func(authURL string)
+	// Credentials supplies optional pending OAuth client credentials to use during
+	// sign-in and persist atomically after authorization succeeds (with rollback on error).
+	Credentials *config.Credentials
 }
 
 type activeFlow struct {
@@ -99,6 +104,7 @@ type FlowManager struct {
 	accountResolver AccountResolver
 	logger          *slog.Logger
 	onAuthURL       func(authURL string)
+	pendingCreds    *config.Credentials
 
 	mu         sync.Mutex
 	active     bool
@@ -156,6 +162,12 @@ func NewFlowManager(opts FlowOptions) (*FlowManager, error) {
 		logger = slog.New(slog.NewTextHandler(io.Discard, config.NewLoggerOptions(slog.LevelInfo)))
 	}
 
+	var pendingCreds *config.Credentials
+	if opts.Credentials != nil {
+		c := *opts.Credentials
+		pendingCreds = &c
+	}
+
 	return &FlowManager{
 		cfgMgr:          opts.ConfigManager,
 		endpoint:        endpoint,
@@ -166,33 +178,108 @@ func NewFlowManager(opts FlowOptions) (*FlowManager, error) {
 		accountResolver: opts.AccountResolver,
 		logger:          logger,
 		onAuthURL:       opts.OnAuthURL,
+		pendingCreds:    pendingCreds,
 	}, nil
 }
 
+var defaultBrowserOpeners = []string{
+	"/usr/bin/xdg-open",
+	"/usr/local/bin/xdg-open",
+	"/bin/xdg-open",
+}
+
 // OpenBrowser validates authURL strictly as an https:// URL without control or
-// whitespace characters and opens it via xdg-open without shell interpolation.
+// whitespace characters and opens it via an absolute xdg-open binary from fixed
+// standard directories without shell interpolation or PATH lookups.
 func OpenBrowser(ctx context.Context, authURL string) error {
+	return openBrowserWithCandidates(ctx, authURL, defaultBrowserOpeners)
+}
+
+func openBrowserWithCandidates(ctx context.Context, authURL string, candidates []string) error {
+	if ctx == nil {
+		return errors.New("open browser: context must not be nil")
+	}
 	u, err := validateHTTPSURL(authURL)
 	if err != nil {
 		return fmt.Errorf("open browser: %w", err)
 	}
-	if ctx == nil {
-		ctx = context.Background()
+	openerPath, err := resolveBrowserOpener(candidates)
+	if err != nil {
+		return err
 	}
-	// #nosec G204 -- INV-SEC-03/05: u is strictly validated https URL with no control/whitespace chars and passed as a single argv item.
-	cmd := exec.CommandContext(ctx, "xdg-open", u.String())
+	// #nosec G204 -- INV-SEC-03/05: openerPath is resolved strictly from fixed system candidate paths and u is a validated https URL passed as a single argv item.
+	cmd := exec.CommandContext(ctx, openerPath, u.String())
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("xdg-open: %w", err)
 	}
 	return nil
 }
 
+func resolveBrowserOpener(candidates []string) (string, error) {
+	for _, candidate := range candidates {
+		if !filepath.IsAbs(candidate) {
+			continue
+		}
+		info, err := os.Stat(candidate)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		perm := info.Mode().Perm()
+		if perm&0o111 == 0 || perm&0o002 != 0 {
+			continue
+		}
+		return candidate, nil
+	}
+	return "", errors.New("open browser: no non-world-writable executable xdg-open found in standard system directories")
+}
+
+func (m *FlowManager) loadFlowCredentials() (config.Credentials, bool, error) {
+	if m.pendingCreds != nil {
+		creds := *m.pendingCreds
+		if strings.TrimSpace(creds.ClientID) == "" || strings.TrimSpace(creds.ClientSecret) == "" {
+			return config.Credentials{}, false, errors.New("oauth client_id and client_secret must be configured")
+		}
+		return creds, true, nil
+	}
+	creds, err := m.cfgMgr.LoadCredentials()
+	if err != nil {
+		return config.Credentials{}, false, fmt.Errorf("load oauth credentials: %s", scrubSecrets(err.Error()))
+	}
+	if strings.TrimSpace(creds.ClientID) == "" || strings.TrimSpace(creds.ClientSecret) == "" {
+		return config.Credentials{}, false, errors.New("oauth client_id and client_secret must be configured")
+	}
+	return creds, false, nil
+}
+
 // Start runs a single OAuth2 Desktop PKCE loopback sign-in flow (INV-SEC-03),
-// persists token.json with 0600 permissions (INV-SEC-01), updates config.json
-// with non-secret account metadata, and returns the resolved AccountInfo.
+// persists 0600 credentials (when supplied) and token.json (INV-SEC-01), updates
+// config.json with non-secret account metadata, and returns the resolved AccountInfo.
 func (m *FlowManager) Start(ctx context.Context) (AccountInfo, error) {
 	if ctx == nil {
-		ctx = context.Background()
+		return AccountInfo{}, errors.New("auth: context must not be nil")
+	}
+
+	m.mu.Lock()
+	if m.active {
+		m.mu.Unlock()
+		return AccountInfo{}, ErrFlowInProgress
+	}
+	m.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return AccountInfo{}, ErrFlowTimedOut
+		}
+		return AccountInfo{}, ErrFlowCanceled
+	}
+
+	if _, err := m.cfgMgr.LoadConfig(); err != nil {
+		return AccountInfo{}, fmt.Errorf("load config before oauth: %w", err)
+	}
+
+	creds, saveCreds, err := m.loadFlowCredentials()
+	if err != nil {
+		return AccountInfo{}, err
 	}
 
 	m.mu.Lock()
@@ -254,14 +341,6 @@ func (m *FlowManager) Start(ctx context.Context) (AccountInfo, error) {
 	defer wg.Wait()
 	defer cancel()
 	defer shutdownServer()
-
-	creds, err := m.cfgMgr.LoadCredentials()
-	if err != nil {
-		return AccountInfo{}, fmt.Errorf("load oauth credentials: %s", scrubSecrets(err.Error()))
-	}
-	if strings.TrimSpace(creds.ClientID) == "" || strings.TrimSpace(creds.ClientSecret) == "" {
-		return AccountInfo{}, errors.New("oauth client_id and client_secret must be configured")
-	}
 
 	state, err := generateRandomState()
 	if err != nil {
@@ -450,6 +529,89 @@ func (m *FlowManager) Start(ctx context.Context) (AccountInfo, error) {
 		return AccountInfo{}, ErrFlowTimedOut
 	}
 
+	if err := m.persistSignInResult(creds, saveCreds, oauthTok, acct); err != nil {
+		return AccountInfo{}, err
+	}
+
+	m.logger.Info("oauth sign-in completed", "account_id", acct.AccountID, "account_email", acct.Email)
+	return acct, nil
+}
+
+func (m *FlowManager) persistSignInResult(
+	creds config.Credentials,
+	saveCreds bool,
+	oauthTok *oauth2.Token,
+	acct AccountInfo,
+) error {
+	cfg, err := m.cfgMgr.LoadConfig()
+	if err != nil {
+		return fmt.Errorf("load config after sign-in: %w", err)
+	}
+
+	var hadPrevCreds bool
+	var prevCreds config.Credentials
+	if saveCreds {
+		c, loadErr := m.cfgMgr.LoadCredentials()
+		if loadErr == nil {
+			hadPrevCreds = true
+			prevCreds = c
+		} else if !errors.Is(loadErr, os.ErrNotExist) {
+			return fmt.Errorf("snapshot prior oauth credentials: %s", scrubSecrets(loadErr.Error(), creds.ClientSecret))
+		}
+	}
+
+	var hadPrevToken bool
+	var prevToken config.Token
+	t, loadErr := m.cfgMgr.LoadToken()
+	if loadErr == nil {
+		hadPrevToken = true
+		prevToken = t
+	} else if !errors.Is(loadErr, os.ErrNotExist) {
+		return fmt.Errorf(
+			"snapshot prior oauth token: %s",
+			scrubSecrets(loadErr.Error(), creds.ClientSecret, oauthTok.AccessToken, oauthTok.RefreshToken),
+		)
+	}
+
+	rollbackCreds := func(cause error) error {
+		if !saveCreds {
+			return cause
+		}
+		var rbErr error
+		if hadPrevCreds {
+			rbErr = m.cfgMgr.SaveCredentials(prevCreds)
+		} else {
+			rbErr = m.cfgMgr.ClearCredentials()
+		}
+		if rbErr != nil {
+			return fmt.Errorf("%w (rollback credentials failed: %s)", cause, scrubSecrets(rbErr.Error(), creds.ClientSecret, prevCreds.ClientSecret))
+		}
+		return cause
+	}
+
+	rollbackToken := func(cause error) error {
+		var rbErr error
+		if hadPrevToken {
+			rbErr = m.cfgMgr.SaveToken(prevToken)
+		} else {
+			rbErr = m.cfgMgr.ClearToken()
+		}
+		if rbErr != nil {
+			return fmt.Errorf(
+				"%w (rollback token failed: %s)",
+				cause,
+				scrubSecrets(rbErr.Error(), creds.ClientSecret, oauthTok.AccessToken, oauthTok.RefreshToken, prevToken.AccessToken, prevToken.RefreshToken),
+			)
+		}
+		return cause
+	}
+
+	if saveCreds {
+		if err := m.cfgMgr.SaveCredentials(creds); err != nil {
+			return fmt.Errorf("save oauth credentials: %s", scrubSecrets(err.Error(), creds.ClientSecret))
+		}
+	}
+
 	if err := m.cfgMgr.SaveToken(config.Token{
 		AccessToken:  oauthTok.AccessToken,
 		TokenType:    oauthTok.TokenType,
@@ -458,24 +620,22 @@ func (m *FlowManager) Start(ctx context.Context) (AccountInfo, error) {
 		AccountID:    acct.AccountID,
 		AccountEmail: acct.Email,
 	}); err != nil {
-		return AccountInfo{}, fmt.Errorf(
+		saveErr := fmt.Errorf(
 			"save oauth token: %s",
 			scrubSecrets(err.Error(), creds.ClientSecret, oauthTok.AccessToken, oauthTok.RefreshToken),
 		)
+		return rollbackCreds(saveErr)
 	}
 
-	cfg, err := m.cfgMgr.LoadConfig()
-	if err != nil {
-		return AccountInfo{}, fmt.Errorf("load config after sign-in: %w", err)
-	}
 	cfg.AccountID = acct.AccountID
 	cfg.AccountEmail = acct.Email
 	if err := m.cfgMgr.SaveConfig(cfg); err != nil {
-		return AccountInfo{}, fmt.Errorf("save config after sign-in: %w", err)
+		saveErr := fmt.Errorf("save config after sign-in: %w", err)
+		saveErr = rollbackToken(saveErr)
+		return rollbackCreds(saveErr)
 	}
 
-	m.logger.Info("oauth sign-in completed", "account_id", acct.AccountID, "account_email", acct.Email)
-	return acct, nil
+	return nil
 }
 
 // Cancel stops the active OAuth sign-in flow (if any) and closes its loopback listener.

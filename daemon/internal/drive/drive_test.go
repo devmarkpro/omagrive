@@ -120,12 +120,13 @@ func TestStubExtensionAndMarshalStub(t *testing.T) {
 		t.Fatalf("unexpected shortcut stub doc: %+v", scDoc)
 	}
 
-	// Valid https webViewLink is preserved verbatim.
+	// Valid https webViewLink is preserved verbatim even if resourceKey is provided.
 	validURL := "https://docs.google.com/spreadsheets/d/sheet-1/edit?usp=drivesdk"
 	validData, err := MarshalStub(RemoteFile{
-		ID:          "sheet-1",
-		MimeType:    MimeTypeSpreadsheet,
-		WebViewLink: validURL,
+		ID:                        "sheet-1",
+		MimeType:                  MimeTypeSpreadsheet,
+		WebViewLink:               validURL,
+		ShortcutTargetResourceKey: "ignored-when-webviewlink-valid",
 	})
 	if err != nil {
 		t.Fatalf("MarshalStub valid https: %v", err)
@@ -136,6 +137,121 @@ func TestStubExtensionAndMarshalStub(t *testing.T) {
 	}
 	if validDoc.URL != validURL {
 		t.Fatalf("stub URL = %q, want %q", validDoc.URL, validURL)
+	}
+
+	// Fallback open URL includes &resourcekey=... when resourceKey is present.
+	gotRKURL, err := ResolveStubURL("doc-rk-1", "rk value/1", "")
+	if err != nil {
+		t.Fatalf("ResolveStubURL resourcekey: %v", err)
+	}
+	if gotRKURL != "https://drive.google.com/open?id=doc-rk-1&resourcekey=rk+value%2F1" {
+		t.Fatalf("ResolveStubURL resourcekey = %q", gotRKURL)
+	}
+	gotKeepValid, err := ResolveStubURL("doc-rk-1", "rk-ignored", validURL)
+	if err != nil || gotKeepValid != validURL {
+		t.Fatalf("ResolveStubURL preserved validURL = (%q, %v), want %q", gotKeepValid, err, validURL)
+	}
+}
+
+func TestShortcutTargetResourceKey_OfflineRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	const rootID = "root-rk-1"
+	var sawTargetResourceKeyField atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/drive/v3/changes/startPageToken":
+			_ = json.NewEncoder(w).Encode(map[string]any{"startPageToken": "tok-rk-1"})
+		case "/drive/v3/files/root":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": rootID})
+		case "/drive/v3/files":
+			if strings.Contains(r.URL.Query().Get("fields"), "targetResourceKey") {
+				sawTargetResourceKeyField.Store(true)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"files": []map[string]any{
+					{
+						"id":       "sc-rk-node",
+						"name":     "KeyedTarget",
+						"mimeType": MimeTypeShortcut,
+						"parents":  []string{rootID},
+						"shortcutDetails": map[string]any{
+							"targetId":          "target-keyed-folder",
+							"targetMimeType":    MimeTypeFolder,
+							"targetResourceKey": "rk-secret-xyz",
+						},
+					},
+					{
+						"id":          "sc-explicit-link",
+						"name":        "ExplicitLinkTarget",
+						"mimeType":    MimeTypeShortcut,
+						"parents":     []string{rootID},
+						"webViewLink": "https://drive.google.com/drive/folders/target-explicit?resourcekey=from-link",
+						"shortcutDetails": map[string]any{
+							"targetId":          "target-explicit",
+							"targetMimeType":    MimeTypeFolder,
+							"targetResourceKey": "rk-unused",
+						},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cl, err := NewClient(ctx, ClientOptions{
+		HTTPClient: srv.Client(),
+		Endpoint:   srv.URL,
+		Pacer:      fastTestPacer(),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	if _, err := InitialCrawl(ctx, cl, st); err != nil {
+		t.Fatalf("InitialCrawl: %v", err)
+	}
+	if !sawTargetResourceKeyField.Load() {
+		t.Fatal("ListMyDrivePage did not request shortcutDetails.targetResourceKey field")
+	}
+
+	keyedNode, err := st.LookupChild(ctx, store.RootNodeID, "KeyedTarget.glink")
+	if err != nil {
+		t.Fatalf("LookupChild KeyedTarget.glink: %v", err)
+	}
+	rebuilt, err := MarshalStubFromNode(keyedNode)
+	if err != nil {
+		t.Fatalf("MarshalStubFromNode keyedNode: %v", err)
+	}
+	if int64(len(rebuilt)) != keyedNode.Size {
+		t.Fatalf("MarshalStubFromNode len=%d != node.Size=%d", len(rebuilt), keyedNode.Size)
+	}
+	var doc StubDocument
+	if err := json.Unmarshal(rebuilt, &doc); err != nil {
+		t.Fatalf("unmarshal rebuilt keyed stub: %v", err)
+	}
+	if doc.URL != "https://drive.google.com/open?id=target-keyed-folder&resourcekey=rk-secret-xyz" {
+		t.Fatalf("offline rebuilt URL = %q", doc.URL)
+	}
+
+	explicitNode, err := st.LookupChild(ctx, store.RootNodeID, "ExplicitLinkTarget.glink")
+	if err != nil {
+		t.Fatalf("LookupChild ExplicitLinkTarget.glink: %v", err)
+	}
+	rebuiltExp, err := MarshalStubFromNode(explicitNode)
+	if err != nil || int64(len(rebuiltExp)) != explicitNode.Size {
+		t.Fatalf("MarshalStubFromNode explicitNode = (%d, %v), want size %d", len(rebuiltExp), err, explicitNode.Size)
+	}
+	var expDoc StubDocument
+	if err := json.Unmarshal(rebuiltExp, &expDoc); err != nil {
+		t.Fatalf("unmarshal explicit stub: %v", err)
+	}
+	if expDoc.URL != "https://drive.google.com/drive/folders/target-explicit?resourcekey=from-link" {
+		t.Fatalf("explicit webViewLink URL altered: %q", expDoc.URL)
 	}
 }
 
@@ -576,6 +692,14 @@ func TestPacer_403ReasonClassificationAndRetryAfter(t *testing.T) {
 	if capped := fastTestPacer().nextDelay(0, 24*time.Hour); capped > maxRetryAfterCap {
 		t.Fatalf("nextDelay Retry-After cap = %v, want <= %v", capped, maxRetryAfterCap)
 	}
+	highMaxPacer := NewPacer(PacerOptions{
+		BaseBackoff: time.Second,
+		MaxBackoff:  5 * time.Minute,
+		Jitter:      func(d time.Duration) time.Duration { return d },
+	})
+	if capped := highMaxPacer.nextDelay(0, 86400*time.Second); capped > 2*time.Minute {
+		t.Fatalf("nextDelay with MaxBackoff=5m and Retry-After=86400 = %v, want <= 2m", capped)
+	}
 
 	t.Run("transient_403_429_503_retries_and_succeeds", func(t *testing.T) {
 		var attempts atomic.Int32
@@ -833,14 +957,14 @@ func TestINV_FUSE_03_StickyOfflineBackoffAndConnectTimeout(t *testing.T) {
 		if allowRepeated, _ := offline.Allow(); !allowRepeated {
 			t.Fatal("Allow() mutated probeInFlight instead of remaining side-effect-free")
 		}
-		allowProbe, _, releaseProbe := offline.AcquireProbe()
+		allowProbe, _, _, releaseProbe := offline.AcquireProbe()
 		if !allowProbe {
 			t.Fatal("expected single probe acquired after 10s window")
 		}
 		if allow2, _ := offline.Allow(); allow2 {
 			t.Fatal("expected Allow()==false while probe in flight")
 		}
-		if allow3, _, _ := offline.AcquireProbe(); allow3 {
+		if allow3, _, _, _ := offline.AcquireProbe(); allow3 {
 			t.Fatal("expected second concurrent AcquireProbe rejected while probe in flight")
 		}
 		// Canceling probe restores probe slot without advancing backoff.
@@ -866,7 +990,7 @@ func TestINV_FUSE_03_StickyOfflineBackoffAndConnectTimeout(t *testing.T) {
 		}
 	})
 
-	t.Run("connect_timeout_fails_promptly_and_trips_offline", func(t *testing.T) {
+	t.Run("response_header_timeout_fails_promptly_and_trips_offline", func(t *testing.T) {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatalf("net.Listen: %v", err)
@@ -915,6 +1039,291 @@ func TestINV_FUSE_03_StickyOfflineBackoffAndConnectTimeout(t *testing.T) {
 		}
 		if allow, _ := offline.Allow(); allow {
 			t.Fatal("expected OfflineTracker to enter backoff after timeout")
+		}
+	})
+
+	t.Run("connect_timeout_fails_promptly_and_trips_offline", func(t *testing.T) {
+		// ResponseHeaderTimeout remains 30s; connect timeout (40ms) must fire first.
+		tr := newDriveTransportWithDial(40*time.Millisecond, 5*time.Second, 30*time.Second, func(dCtx context.Context, _, _ string) (net.Conn, error) {
+			<-dCtx.Done()
+			return nil, dCtx.Err()
+		})
+		defer tr.CloseIdleConnections()
+		if tr.ResponseHeaderTimeout != 30*time.Second {
+			t.Fatalf("ResponseHeaderTimeout = %v, want 30s", tr.ResponseHeaderTimeout)
+		}
+
+		offline := NewOfflineTracker(OfflineOptions{Base: 5 * time.Second, Max: 30 * time.Second})
+		cl, err := NewClient(context.Background(), ClientOptions{
+			HTTPClient: &http.Client{Transport: tr},
+			Endpoint:   "http://127.0.0.1:1",
+			Pacer:      fastTestPacer(),
+			Offline:    offline,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		start := time.Now()
+		_, dlErr := cl.DownloadRange(context.Background(), "connect-timeout", 0, 100)
+		elapsed := time.Since(start)
+		if !errors.Is(dlErr, ErrOffline) {
+			t.Fatalf("connect timeout err = %v, want ErrOffline", dlErr)
+		}
+		if elapsed > time.Second {
+			t.Fatalf("connect timeout took %v, expected prompt failure well under 30s ResponseHeaderTimeout", elapsed)
+		}
+		if allow, _ := offline.Allow(); allow {
+			t.Fatal("expected OfflineTracker to enter backoff after connect timeout")
+		}
+	})
+
+	t.Run("stale_success_does_not_clear_newer_offline_failure", func(t *testing.T) {
+		var nowMu sync.Mutex
+		curTime := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+		nowFn := func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return curTime
+		}
+		offline := NewOfflineTracker(OfflineOptions{
+			Base: 5 * time.Second,
+			Max:  30 * time.Second,
+			Now:  nowFn,
+		})
+
+		allow1, _, gen1, rel1 := offline.AcquireProbe()
+		if !allow1 {
+			t.Fatal("expected initial online AcquireProbe allowed")
+		}
+		defer rel1()
+
+		// Another request hits a network failure while request 1 is in flight.
+		offline.RecordNetworkFailure()
+		if allow, _ := offline.Allow(); allow {
+			t.Fatal("expected offline after RecordNetworkFailure")
+		}
+
+		// Request 1 finishing with stale generation MUST NOT wipe the newer backoff.
+		offline.RecordSuccess(gen1)
+		if allow, _ := offline.Allow(); allow {
+			t.Fatal("stale RecordSuccess(gen1) cleared newer offline failure")
+		}
+
+		// Once backoff expires and a probe acquires gen2, matching RecordSuccess clears it.
+		nowMu.Lock()
+		curTime = curTime.Add(6 * time.Second)
+		nowMu.Unlock()
+		allow2, _, gen2, rel2 := offline.AcquireProbe()
+		if !allow2 {
+			t.Fatal("expected probe allowed after backoff window")
+		}
+		defer rel2()
+		offline.RecordSuccess(gen2)
+		if allow, _ := offline.Allow(); !allow {
+			t.Fatal("matching RecordSuccess(gen2) did not clear backoff")
+		}
+
+		// Reset() unconditionally clears backoff regardless of generation.
+		offline.RecordNetworkFailure()
+		offline.Reset()
+		if allow, _ := offline.Allow(); !allow {
+			t.Fatal("Reset() did not clear offline backoff")
+		}
+	})
+
+	t.Run("range_attempt_timeout_bounds_stalled_body_and_trips_offline", func(t *testing.T) {
+		stopBody := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Range", "bytes 0-99/100")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("head"))
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			<-stopBody
+		}))
+		defer srv.Close()
+		defer close(stopBody)
+
+		offline := NewOfflineTracker(OfflineOptions{Base: 5 * time.Second, Max: 30 * time.Second})
+		cl, err := NewClient(context.Background(), ClientOptions{
+			HTTPClient:          srv.Client(),
+			Endpoint:            srv.URL,
+			Pacer:               fastTestPacer(),
+			Offline:             offline,
+			RangeAttemptTimeout: 40 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		start := time.Now()
+		_, dlErr := cl.DownloadRange(context.Background(), "stalled-body", 0, 99)
+		elapsed := time.Since(start)
+		if !errors.Is(dlErr, ErrOffline) {
+			t.Fatalf("stalled body err = %v, want ErrOffline", dlErr)
+		}
+		if elapsed > time.Second {
+			t.Fatalf("stalled body took %v, expected prompt RangeAttemptTimeout", elapsed)
+		}
+		if allow, _ := offline.Allow(); allow {
+			t.Fatal("stalled body timeout did not trip OfflineTracker")
+		}
+	})
+
+	t.Run("truncated_206_and_200_body_trips_offline", func(t *testing.T) {
+		var respMode atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if respMode.Load() == 0 {
+				w.Header().Set("Content-Range", "bytes 0-9/10")
+				w.WriteHeader(http.StatusPartialContent)
+			} else {
+				w.Header().Set("Content-Length", "10")
+				w.WriteHeader(http.StatusOK)
+			}
+			_, _ = w.Write([]byte("1234"))
+		}))
+		defer srv.Close()
+
+		offline := NewOfflineTracker(OfflineOptions{Base: 5 * time.Second, Max: 30 * time.Second})
+		cl, err := NewClient(context.Background(), ClientOptions{
+			HTTPClient: srv.Client(),
+			Endpoint:   srv.URL,
+			Pacer:      fastTestPacer(),
+			Offline:    offline,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		// Truncated 206 -> ErrOffline + io.ErrUnexpectedEOF and trips OfflineTracker.
+		if _, err := cl.DownloadRange(context.Background(), "trunc-206", 0, 9); !errors.Is(err, ErrOffline) || !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("truncated 206 err = %v, want ErrOffline + io.ErrUnexpectedEOF", err)
+		}
+		if allow, _ := offline.Allow(); allow {
+			t.Fatal("truncated 206 did not trip OfflineTracker")
+		}
+
+		offline.Reset()
+		respMode.Store(1)
+		// Truncated 200 -> ErrOffline + io.ErrUnexpectedEOF and trips OfflineTracker.
+		if _, err := cl.DownloadRange(context.Background(), "trunc-200", 0, 9); !errors.Is(err, ErrOffline) || !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("truncated 200 err = %v, want ErrOffline + io.ErrUnexpectedEOF", err)
+		}
+		if allow, _ := offline.Allow(); allow {
+			t.Fatal("truncated 200 did not trip OfflineTracker")
+		}
+	})
+
+	t.Run("retry_releases_probe_and_respects_backoff_between_attempts", func(t *testing.T) {
+		var nowMu sync.Mutex
+		curTime := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+		nowFn := func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return curTime
+		}
+		offline := NewOfflineTracker(OfflineOptions{
+			Base: 5 * time.Second,
+			Max:  30 * time.Second,
+			Now:  nowFn,
+		})
+
+		// Start in offline state, then advance past 5s window so attempt 1 acquires probe.
+		offline.RecordNetworkFailure()
+		nowMu.Lock()
+		curTime = curTime.Add(6 * time.Second)
+		nowMu.Unlock()
+
+		var serverHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			serverHits.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer srv.Close()
+
+		sleepCalled := false
+		pacer := NewPacer(PacerOptions{
+			RequestsPerSecond: 1000,
+			Burst:             1000,
+			BaseBackoff:       time.Millisecond,
+			MaxBackoff:        5 * time.Millisecond,
+			MaxRetries:        3,
+			Jitter:            func(d time.Duration) time.Duration { return d },
+			Sleep: func(ctx context.Context, _ time.Duration) error {
+				sleepCalled = true
+				// Probe slot must already be released before retry backoff sleep.
+				if allow, _ := offline.Allow(); !allow {
+					t.Error("expected probe slot released before retry backoff sleep")
+				}
+				// Concurrent failure during sleep must block attempt 2 via AcquireProbe().
+				offline.RecordNetworkFailure()
+				return ctx.Err()
+			},
+		})
+
+		cl, err := NewClient(context.Background(), ClientOptions{
+			HTTPClient: srv.Client(),
+			Endpoint:   srv.URL,
+			Pacer:      pacer,
+			Offline:    offline,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		_, dlErr := cl.DownloadRange(context.Background(), "retry-probe", 0, 3)
+		if !sleepCalled {
+			t.Fatal("expected retry sleep callback to run after 503")
+		}
+		if !errors.Is(dlErr, ErrOffline) {
+			t.Fatalf("attempt 2 err = %v, want ErrOffline", dlErr)
+		}
+		if serverHits.Load() != 1 {
+			t.Fatalf("serverHits = %d, want 1 (attempt 2 should fail fast without hitting server)", serverHits.Load())
+		}
+	})
+
+	t.Run("full_ok_partial_skip_transport_error_trips_offline", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", "20")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("abc"))
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				return
+			}
+			conn, _, hjErr := hj.Hijack()
+			if hjErr == nil {
+				_ = conn.Close()
+			}
+		}))
+		defer srv.Close()
+
+		offline := NewOfflineTracker(OfflineOptions{Base: 5 * time.Second, Max: 30 * time.Second})
+		cl, err := NewClient(context.Background(), ClientOptions{
+			HTTPClient: srv.Client(),
+			Endpoint:   srv.URL,
+			Pacer:      fastTestPacer(),
+			Offline:    offline,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		_, dlErr := cl.DownloadRange(context.Background(), "hijack-skip", 10, 15)
+		if errors.Is(dlErr, io.EOF) {
+			t.Fatalf("partial skip transport error misclassified as io.EOF: %v", dlErr)
+		}
+		if !errors.Is(dlErr, ErrOffline) {
+			t.Fatalf("partial skip transport error = %v, want ErrOffline", dlErr)
+		}
+		if allow, _ := offline.Allow(); allow {
+			t.Fatal("partial skip transport error did not trip OfflineTracker")
 		}
 	})
 
@@ -1120,6 +1529,9 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { retu
 
 func TestNewHTTPClient_RedirectPolicyAndTransportTimeouts(t *testing.T) {
 	tr := NewDriveTransport()
+	if tr.DialContext == nil {
+		t.Fatal("NewDriveTransport().DialContext must not be nil")
+	}
 	if tr.TLSHandshakeTimeout != 5*time.Second {
 		t.Fatalf("TLSHandshakeTimeout = %v, want 5s", tr.TLSHandshakeTimeout)
 	}
@@ -1165,6 +1577,74 @@ func TestNewHTTPClient_RedirectPolicyAndTransportTimeouts(t *testing.T) {
 		}
 		if untrustedCalled.Load() != 0 {
 			t.Fatalf("untrusted redirect target called %d times, want 0", untrustedCalled.Load())
+		}
+	})
+
+	t.Run("blocks_loopback_to_external_https_redirect_with_bearer", func(t *testing.T) {
+		var externalCalled atomic.Int32
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Hostname() {
+			case "127.0.0.1":
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header:     http.Header{"Location": []string{"https://evil.example.org/steal-from-loopback"}},
+					Body:       http.NoBody,
+					Request:    r,
+				}, nil
+			case "evil.example.org":
+				externalCalled.Add(1)
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
+			default:
+				return nil, fmt.Errorf("unexpected host %s", r.URL.Hostname())
+			}
+		})
+
+		hc := NewHTTPClient(ts, rt)
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://127.0.0.1/drive/v3/files/abc", nil)
+		resp, doErr := hc.Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if doErr == nil {
+			t.Fatal("expected error blocking loopback -> external redirect with Bearer token")
+		}
+		if externalCalled.Load() != 0 {
+			t.Fatalf("external target called %d times, want 0", externalCalled.Load())
+		}
+	})
+
+	t.Run("allows_loopback_to_loopback_redirect_with_bearer", func(t *testing.T) {
+		var gotAuth string
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Hostname() {
+			case "127.0.0.1":
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header:     http.Header{"Location": []string{"http://localhost:8443/drive/v3/files/abc"}},
+					Body:       http.NoBody,
+					Request:    r,
+				}, nil
+			case "localhost":
+				gotAuth = r.Header.Get("Authorization")
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader("loopback-ok")),
+					Request:    r,
+				}, nil
+			default:
+				return nil, fmt.Errorf("unexpected host %s", r.URL.Hostname())
+			}
+		})
+
+		hc := NewHTTPClient(ts, rt)
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://127.0.0.1:8443/drive/v3/files/abc", nil)
+		resp, doErr := hc.Do(req)
+		if doErr != nil {
+			t.Fatalf("loopback -> loopback redirect failed: %v", doErr)
+		}
+		_ = resp.Body.Close()
+		if gotAuth != "Bearer ya29.synthetic-redirect-check" {
+			t.Fatalf("loopback redirect Authorization header = %q", gotAuth)
 		}
 	})
 
@@ -1226,6 +1706,218 @@ func TestNewHTTPClient_RedirectPolicyAndTransportTimeouts(t *testing.T) {
 		_ = resp.Body.Close()
 		if mediaAuth != "Bearer ya29.synthetic-redirect-check" {
 			t.Fatalf("trusted Google host auth header mismatch: %q", mediaAuth)
+		}
+	})
+}
+
+func TestInitialCrawl_AbortedCrawlLeavesNoPartialStateAndRetryReconciles(t *testing.T) {
+	t.Run("aborted_crawl_writes_zero_nodes_or_tokens", func(t *testing.T) {
+		ctx := context.Background()
+		st := openTestStore(t)
+
+		const rootID = "root-abort-1"
+		var failPage2 atomic.Bool
+		failPage2.Store(true)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/drive/v3/changes/startPageToken":
+				_ = json.NewEncoder(w).Encode(map[string]any{"startPageToken": "tok-abort-1"})
+			case "/drive/v3/files/root":
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": rootID})
+			case "/drive/v3/files":
+				if r.URL.Query().Get("pageToken") == "page-2" {
+					if failPage2.Load() {
+						w.WriteHeader(http.StatusForbidden)
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"error": map[string]any{
+								"code":    403,
+								"message": "aborted page 2",
+								"errors":  []map[string]string{{"reason": "insufficientFilePermissions"}},
+							},
+						})
+						return
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"files": []map[string]any{
+							{
+								"id":       "page2-file",
+								"name":     "Page2.txt",
+								"mimeType": "text/plain",
+								"size":     "15",
+								"parents":  []string{rootID},
+							},
+						},
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"nextPageToken": "page-2",
+					"files": []map[string]any{
+						{
+							"id":       "page1-dir",
+							"name":     "Dir1",
+							"mimeType": MimeTypeFolder,
+							"parents":  []string{rootID},
+						},
+						{
+							"id":       "page1-file",
+							"name":     "Page1.txt",
+							"mimeType": "text/plain",
+							"size":     "10",
+							"parents":  []string{"page1-dir"},
+						},
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		cl, err := NewClient(ctx, ClientOptions{
+			HTTPClient: srv.Client(),
+			Endpoint:   srv.URL,
+			Pacer:      fastTestPacer(),
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		if _, err := InitialCrawl(ctx, cl, st); err == nil {
+			t.Fatal("expected aborted InitialCrawl error on page 2")
+		}
+
+		// Zero SQLite mutations must remain after aborted crawl.
+		rootNode, err := st.GetNode(ctx, store.RootNodeID)
+		if err != nil {
+			t.Fatalf("GetNode(1): %v", err)
+		}
+		if rootNode.DriveID != nil {
+			t.Fatalf("aborted crawl persisted root DriveID = %q, want nil", *rootNode.DriveID)
+		}
+		ss, err := st.GetSyncState(ctx)
+		if err != nil {
+			t.Fatalf("GetSyncState: %v", err)
+		}
+		if ss.RootDriveID != "" || ss.StartPageToken != "" {
+			t.Fatalf("aborted crawl mutated sync_state: %+v", ss)
+		}
+		children, err := st.ListChildren(ctx, store.RootNodeID)
+		if err != nil {
+			t.Fatalf("ListChildren(1): %v", err)
+		}
+		if len(children) != 0 {
+			t.Fatalf("aborted crawl left %d child rows under root", len(children))
+		}
+
+		// Retrying after transient abort succeeds on the same Store.
+		failPage2.Store(false)
+		res, err := InitialCrawl(ctx, cl, st)
+		if err != nil || res.Inserted != 3 {
+			t.Fatalf("retry InitialCrawl = (%+v, %v), want Inserted=3", res, err)
+		}
+	})
+
+	t.Run("retry_crawl_reconciles_stale_clean_rows_and_preserves_pinned_and_dirty", func(t *testing.T) {
+		ctx := context.Background()
+		st := openTestStore(t)
+
+		const rootID = "root-reconcile-1"
+		var phase atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/drive/v3/changes/startPageToken":
+				if phase.Load() == 0 {
+					_ = json.NewEncoder(w).Encode(map[string]any{"startPageToken": "tok-phase-1"})
+				} else {
+					_ = json.NewEncoder(w).Encode(map[string]any{"startPageToken": "tok-phase-2"})
+				}
+			case "/drive/v3/files/root":
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": rootID})
+			case "/drive/v3/files":
+				if phase.Load() == 0 {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"files": []map[string]any{
+							{"id": "old-nested", "name": "OldNested", "mimeType": MimeTypeFolder, "parents": []string{rootID}},
+							{"id": "old-nested-sub", "name": "Sub", "mimeType": MimeTypeFolder, "parents": []string{"old-nested"}},
+							{"id": "old-clean-leaf", "name": "stale.bin", "mimeType": "application/octet-stream", "size": "100", "parents": []string{"old-nested-sub"}},
+							{"id": "dirty-chain", "name": "DirtyChain", "mimeType": MimeTypeFolder, "parents": []string{rootID}},
+							{"id": "dirty-sub", "name": "DirtySub", "mimeType": MimeTypeFolder, "parents": []string{"dirty-chain"}},
+							{"id": "dirty-leaf", "name": "local_edit.txt", "mimeType": "text/plain", "size": "20", "parents": []string{"dirty-sub"}},
+							{"id": "pin-chain", "name": "PinChain", "mimeType": MimeTypeFolder, "parents": []string{rootID}},
+							{"id": "pin-sub", "name": "PinnedSub", "mimeType": MimeTypeFolder, "parents": []string{"pin-chain"}},
+							{"id": "clean-under-pin", "name": "stale_pin_child.txt", "mimeType": "text/plain", "size": "8", "parents": []string{"pin-sub"}},
+							{"id": "keep-dir", "name": "KeepMe", "mimeType": MimeTypeFolder, "parents": []string{rootID}},
+							{"id": "keep-file", "name": "keep.txt", "mimeType": "text/plain", "size": "5", "parents": []string{"keep-dir"}},
+						},
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"files": []map[string]any{
+						{"id": "keep-dir", "name": "KeepMe", "mimeType": MimeTypeFolder, "parents": []string{rootID}},
+						{"id": "keep-file", "name": "keep.txt", "mimeType": "text/plain", "size": "5", "parents": []string{"keep-dir"}},
+						{"id": "fresh-file", "name": "Fresh.txt", "mimeType": "text/plain", "size": "9", "parents": []string{rootID}},
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		cl, err := NewClient(ctx, ClientOptions{
+			HTTPClient: srv.Client(),
+			Endpoint:   srv.URL,
+			Pacer:      fastTestPacer(),
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		res1, err := InitialCrawl(ctx, cl, st)
+		if err != nil || res1.Inserted != 11 {
+			t.Fatalf("phase 1 InitialCrawl = (%+v, %v), want Inserted=11", res1, err)
+		}
+
+		dirtyLeaf, err := st.GetByDriveID(ctx, "dirty-leaf")
+		if err != nil {
+			t.Fatalf("GetByDriveID dirty-leaf: %v", err)
+		}
+		if err := st.SetDirty(ctx, dirtyLeaf.NodeID, true); err != nil {
+			t.Fatalf("SetDirty: %v", err)
+		}
+		pinSub, err := st.GetByDriveID(ctx, "pin-sub")
+		if err != nil {
+			t.Fatalf("GetByDriveID pin-sub: %v", err)
+		}
+		if err := st.SetDirectPin(ctx, pinSub.NodeID, true); err != nil {
+			t.Fatalf("SetDirectPin: %v", err)
+		}
+
+		phase.Store(1)
+		res2, err := InitialCrawl(ctx, cl, st)
+		if err != nil || res2.Inserted != 3 || res2.StartPageToken != "tok-phase-2" {
+			t.Fatalf("phase 2 InitialCrawl = (%+v, %v), want Inserted=3 tok-phase-2", res2, err)
+		}
+
+		for _, removedID := range []string{"old-nested", "old-nested-sub", "old-clean-leaf", "clean-under-pin"} {
+			if _, gErr := st.GetByDriveID(ctx, removedID); !errors.Is(gErr, store.ErrNotFound) {
+				t.Fatalf("stale clean node %q survived retry InitialCrawl: err=%v", removedID, gErr)
+			}
+		}
+		for _, keptID := range []string{"dirty-chain", "dirty-sub", "dirty-leaf", "pin-chain", "pin-sub", "keep-dir", "keep-file", "fresh-file"} {
+			if _, gErr := st.GetByDriveID(ctx, keptID); gErr != nil {
+				t.Fatalf("preserved node %q missing after retry InitialCrawl: %v", keptID, gErr)
+			}
+		}
+
+		ss2, err := st.GetSyncState(ctx)
+		if err != nil || ss2.StartPageToken != "tok-phase-2" {
+			t.Fatalf("sync_state after phase 2 = (%+v, %v), want tok-phase-2", ss2, err)
 		}
 	})
 }

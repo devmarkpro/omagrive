@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"strings"
-	"sync"
 	"time"
 
 	"golang.org/x/oauth2"
@@ -40,7 +39,7 @@ type PersistentTokenSource struct {
 	logger      *slog.Logger
 	onAuthError func(error)
 
-	mu sync.Mutex
+	gate chan struct{}
 }
 
 // NewPersistentTokenSource constructs a PersistentTokenSource with bounded
@@ -77,6 +76,7 @@ func NewPersistentTokenSource(opts TokenSourceOptions) (*PersistentTokenSource, 
 		httpClient:  httpClient,
 		logger:      logger,
 		onAuthError: opts.OnAuthError,
+		gate:        make(chan struct{}, 1),
 	}, nil
 }
 
@@ -91,14 +91,34 @@ func (p *PersistentTokenSource) Token() (*oauth2.Token, error) {
 // TokenWithContext returns a valid OAuth2 access token using ctx for refresh HTTP calls.
 func (p *PersistentTokenSource) TokenWithContext(ctx context.Context) (*oauth2.Token, error) {
 	if ctx == nil {
-		ctx = context.Background()
+		return nil, errors.New("token source: context must not be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
-	p.mu.Lock()
+	select {
+	case p.gate <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	locked := true
+	unlock := func() {
+		if locked {
+			<-p.gate
+			locked = false
+		}
+	}
+	defer unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	creds, err := p.cfgMgr.LoadCredentials()
 	if err != nil {
 		onErr := p.onAuthError
-		p.mu.Unlock()
+		unlock()
 		if errors.Is(err, os.ErrNotExist) {
 			authErr := fmt.Errorf("%w: missing OAuth credentials", ErrAuthRequired)
 			if onErr != nil {
@@ -110,7 +130,7 @@ func (p *PersistentTokenSource) TokenWithContext(ctx context.Context) (*oauth2.T
 	}
 	if strings.TrimSpace(creds.ClientID) == "" || strings.TrimSpace(creds.ClientSecret) == "" {
 		onErr := p.onAuthError
-		p.mu.Unlock()
+		unlock()
 		authErr := fmt.Errorf("%w: empty OAuth credentials", ErrAuthRequired)
 		if onErr != nil {
 			onErr(authErr)
@@ -121,7 +141,7 @@ func (p *PersistentTokenSource) TokenWithContext(ctx context.Context) (*oauth2.T
 	stored, err := p.cfgMgr.LoadToken()
 	if err != nil {
 		onErr := p.onAuthError
-		p.mu.Unlock()
+		unlock()
 		if errors.Is(err, os.ErrNotExist) {
 			authErr := fmt.Errorf("%w: missing stored OAuth token", ErrAuthRequired)
 			if onErr != nil {
@@ -140,7 +160,7 @@ func (p *PersistentTokenSource) TokenWithContext(ctx context.Context) (*oauth2.T
 	}
 	if !seed.Valid() && strings.TrimSpace(seed.RefreshToken) == "" {
 		onErr := p.onAuthError
-		p.mu.Unlock()
+		unlock()
 		authErr := fmt.Errorf("%w: token expired and refresh token missing", ErrAuthRequired)
 		p.logger.Warn("oauth token unusable", "error_code", "AUTH_REQUIRED")
 		if onErr != nil {
@@ -162,7 +182,7 @@ func (p *PersistentTokenSource) TokenWithContext(ctx context.Context) (*oauth2.T
 	if err != nil {
 		if IsInvalidGrant(err) {
 			onErr := p.onAuthError
-			p.mu.Unlock()
+			unlock()
 			authErr := fmt.Errorf("%w: refresh token rejected (invalid_grant)", ErrAuthRequired)
 			p.logger.Warn("oauth token refresh rejected", "error_code", "AUTH_REQUIRED", "reason", "invalid_grant")
 			if onErr != nil {
@@ -170,7 +190,7 @@ func (p *PersistentTokenSource) TokenWithContext(ctx context.Context) (*oauth2.T
 			}
 			return nil, authErr
 		}
-		p.mu.Unlock()
+		unlock()
 
 		msg := "refresh oauth token: " + scrubSecrets(err.Error(), creds.ClientSecret, stored.AccessToken, stored.RefreshToken)
 		var retrieveErr *oauth2.RetrieveError
@@ -202,7 +222,7 @@ func (p *PersistentTokenSource) TokenWithContext(ctx context.Context) (*oauth2.T
 			AccountEmail: stored.AccountEmail,
 		}
 		if saveErr := p.cfgMgr.SaveToken(updated); saveErr != nil {
-			p.mu.Unlock()
+			unlock()
 			return nil, fmt.Errorf(
 				"persist refreshed token: %s",
 				scrubSecrets(saveErr.Error(), creds.ClientSecret, newTok.AccessToken, newTok.RefreshToken, stored.AccessToken, stored.RefreshToken),
@@ -211,7 +231,10 @@ func (p *PersistentTokenSource) TokenWithContext(ctx context.Context) (*oauth2.T
 		p.logger.Debug("oauth access token refreshed and persisted")
 	}
 
-	p.mu.Unlock()
+	unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return newTok, nil
 }
 
@@ -234,22 +257,17 @@ func IsInvalidGrant(err error) bool {
 	}
 	var retrieveErr *oauth2.RetrieveError
 	if errors.As(err, &retrieveErr) {
-		if strings.EqualFold(strings.TrimSpace(retrieveErr.ErrorCode), "invalid_grant") {
-			return true
+		if code := strings.TrimSpace(retrieveErr.ErrorCode); code != "" {
+			return strings.EqualFold(code, "invalid_grant")
 		}
 		if len(retrieveErr.Body) > 0 {
 			var bodyErr struct {
 				Error string `json:"error"`
 			}
 			if jsonErr := json.Unmarshal(retrieveErr.Body, &bodyErr); jsonErr == nil {
-				if strings.EqualFold(strings.TrimSpace(bodyErr.Error), "invalid_grant") {
-					return true
+				if errCode := strings.TrimSpace(bodyErr.Error); errCode != "" {
+					return strings.EqualFold(errCode, "invalid_grant")
 				}
-			}
-			if retrieveErr.Response != nil &&
-				(retrieveErr.Response.StatusCode == http.StatusBadRequest || retrieveErr.Response.StatusCode == http.StatusUnauthorized) &&
-				strings.Contains(strings.ToLower(string(retrieveErr.Body)), "invalid_grant") {
-				return true
 			}
 		}
 	}

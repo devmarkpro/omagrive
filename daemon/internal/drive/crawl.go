@@ -27,9 +27,9 @@ type CrawlResult struct {
 }
 
 // InitialCrawl captures the starting change token and root folder ID first,
-// stages all paginated non-trashed Drive items, inserts only the subgraph
-// reachable from My Drive root in topological BFS order, and commits the
-// start_page_token without downloading any file bytes (INV-DATA-01).
+// stages all paginated non-trashed Drive items, builds the topological My Drive
+// subgraph in memory, and commits the crawl + start_page_token atomically in one
+// SQLite transaction without downloading any file bytes (INV-DATA-01).
 func InitialCrawl(ctx context.Context, cl CrawlClient, st *store.Store) (CrawlResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -51,13 +51,14 @@ func InitialCrawl(ctx context.Context, cl CrawlClient, st *store.Store) (CrawlRe
 		return CrawlResult{}, errors.New("initial crawl received empty start page token")
 	}
 
-	// Step 2: Fetch opaque My Drive root ID and bind node_id=1 + sync_state.
+	// Step 2: Fetch opaque My Drive root ID without mutating SQLite yet so an
+	// aborted crawl leaves no partial root binding or nodes behind.
 	rootID, err := cl.GetRootID(ctx)
 	if err != nil {
 		return CrawlResult{}, fmt.Errorf("initial crawl root id: %w", err)
 	}
-	if err := st.SetRootDriveID(ctx, rootID); err != nil {
-		return CrawlResult{}, fmt.Errorf("initial crawl bind root id: %w", err)
+	if strings.TrimSpace(rootID) == "" {
+		return CrawlResult{}, errors.New("initial crawl received empty root id")
 	}
 
 	// Step 3: Stage paginated files.list results in memory. Pages may return
@@ -101,20 +102,16 @@ func InitialCrawl(ctx context.Context, cl CrawlClient, st *store.Store) (CrawlRe
 		}
 	}
 
-	// Step 4: Topological BFS starting from My Drive root (store.RootNodeID = 1).
-	type queueItem struct {
-		driveID string
-		nodeID  int64
-	}
-	queue := []queueItem{{driveID: rootID, nodeID: store.RootNodeID}}
+	// Step 4: Topological BFS starting from My Drive root purely in memory.
+	queue := []string{rootID}
 	visited := make(map[string]struct{}, len(byID))
-	inserted := 0
+	entries := make([]store.CrawlEntry, 0, len(byID))
 
 	for len(queue) > 0 {
-		cur := queue[0]
+		parentDriveID := queue[0]
 		queue = queue[1:]
 
-		kids := children[cur.driveID]
+		kids := children[parentDriveID]
 		if len(kids) == 0 {
 			continue
 		}
@@ -131,31 +128,32 @@ func InitialCrawl(ctx context.Context, cl CrawlClient, st *store.Store) (CrawlRe
 			}
 			visited[f.ID] = struct{}{}
 
-			node, convErr := remoteFileToStoreNode(f, cur.nodeID)
+			node, convErr := remoteFileToStoreNode(f, store.RootNodeID)
 			if convErr != nil {
 				return CrawlResult{}, fmt.Errorf("initial crawl convert %q: %w", f.ID, convErr)
 			}
-			upserted, upErr := st.UpsertNode(ctx, node)
-			if upErr != nil {
-				return CrawlResult{}, fmt.Errorf("initial crawl upsert %q: %w", f.ID, upErr)
-			}
-			inserted++
+			entries = append(entries, store.CrawlEntry{
+				ParentDriveID: parentDriveID,
+				Node:          node,
+			})
 
 			// Only traverse true Drive folders; shortcuts (including folder
 			// shortcuts) become .glink stubs and never enter the directory BFS queue.
-			if upserted.IsDir {
-				queue = append(queue, queueItem{driveID: f.ID, nodeID: upserted.NodeID})
+			if node.IsDir {
+				queue = append(queue, f.ID)
 			}
 		}
 	}
 
-	// Step 5: Persist start_page_token once the initial My Drive tree is indexed.
-	if _, err := st.UpdateSyncState(ctx, func(ss *store.SyncState) error {
-		ss.RootDriveID = rootID
-		ss.StartPageToken = startToken
-		return nil
-	}); err != nil {
-		return CrawlResult{}, fmt.Errorf("initial crawl persist start page token: %w", err)
+	if err := ctx.Err(); err != nil {
+		return CrawlResult{}, err
+	}
+
+	// Step 5: Atomically commit root binding, stale-clean reconciliation,
+	// topological upserts, and start_page_token in one SQLite transaction.
+	inserted, err := st.ApplyInitialCrawl(ctx, rootID, startToken, entries)
+	if err != nil {
+		return CrawlResult{}, fmt.Errorf("initial crawl commit: %w", err)
 	}
 
 	return CrawlResult{

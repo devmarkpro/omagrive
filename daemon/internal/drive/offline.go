@@ -19,6 +19,11 @@ import (
 )
 
 const (
+	// DefaultConnectTimeout bounds TCP dial + TLS handshake waiting during Drive operations (INV-FUSE-03).
+	DefaultConnectTimeout        = 5 * time.Second
+	defaultTLSHandshakeTimeout   = 5 * time.Second
+	defaultResponseHeaderTimeout = 30 * time.Second
+
 	defaultOfflineBase = 5 * time.Second
 	defaultOfflineMax  = 30 * time.Second
 )
@@ -26,19 +31,46 @@ const (
 // NewDriveTransport returns an HTTP transport tuned with bounded 5s connect/TLS
 // timeouts and 30s response header timeout so offline reads never hang (INV-FUSE-03).
 func NewDriveTransport() *http.Transport {
-	dialer := &net.Dialer{
-		Timeout:   5 * time.Second,
-		KeepAlive: 30 * time.Second,
+	return newDriveTransport(DefaultConnectTimeout, defaultTLSHandshakeTimeout, defaultResponseHeaderTimeout)
+}
+
+func newDriveTransport(connectTimeout, tlsHandshakeTimeout, responseHeaderTimeout time.Duration) *http.Transport {
+	return newDriveTransportWithDial(connectTimeout, tlsHandshakeTimeout, responseHeaderTimeout, nil)
+}
+
+func newDriveTransportWithDial(
+	connectTimeout, tlsHandshakeTimeout, responseHeaderTimeout time.Duration,
+	dialFn func(context.Context, string, string) (net.Conn, error),
+) *http.Transport {
+	if connectTimeout <= 0 {
+		connectTimeout = DefaultConnectTimeout
+	}
+	if tlsHandshakeTimeout <= 0 {
+		tlsHandshakeTimeout = defaultTLSHandshakeTimeout
+	}
+	if responseHeaderTimeout <= 0 {
+		responseHeaderTimeout = defaultResponseHeaderTimeout
+	}
+	if dialFn == nil {
+		dialer := &net.Dialer{
+			Timeout:   connectTimeout,
+			KeepAlive: 30 * time.Second,
+		}
+		dialFn = dialer.DialContext
 	}
 	return &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           dialer.DialContext,
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialCtx, cancel := context.WithTimeout(ctx, connectTimeout)
+			defer cancel()
+			return dialFn(dialCtx, network, addr)
+		},
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          32,
 		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   5 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
+		TLSHandshakeTimeout:   tlsHandshakeTimeout,
+		ResponseHeaderTimeout: responseHeaderTimeout,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 }
@@ -76,7 +108,11 @@ func makeRedirectChecker(restrictBearerHosts bool) func(*http.Request, []*http.R
 		if restrictBearerHosts && len(via) > 0 {
 			origHost := via[0].URL.Hostname()
 			targetHost := req.URL.Hostname()
-			if !isLoopbackHost(origHost) && !isAllowedBearerRedirectHost(origHost, targetHost) {
+			if isLoopbackHost(origHost) {
+				if !isLoopbackHost(targetHost) {
+					return fmt.Errorf("refusing Bearer redirect from loopback to non-loopback host %q", targetHost)
+				}
+			} else if !isAllowedBearerRedirectHost(origHost, targetHost) {
 				return fmt.Errorf("refusing Bearer redirect to untrusted host %q", targetHost)
 			}
 		}
@@ -120,6 +156,7 @@ type OfflineTracker struct {
 	backoffUntil  time.Time
 	probeInFlight bool
 	probeGen      uint64
+	stateGen      uint64
 }
 
 // NewOfflineTracker constructs an OfflineTracker.
@@ -166,35 +203,52 @@ func (o *OfflineTracker) Allow() (bool, time.Duration) {
 }
 
 // AcquireProbe checks backoff state and, when a probe is needed after expiry,
-// atomically reserves the single in-flight probe slot and returns a release
-// callback that safely frees that specific probe slot if aborted/canceled.
-func (o *OfflineTracker) AcquireProbe() (allowed bool, retryIn time.Duration, release func()) {
+// atomically reserves the single in-flight probe slot and returns the current
+// attempt generation alongside a release callback that safely frees that slot.
+func (o *OfflineTracker) AcquireProbe() (allowed bool, retryIn time.Duration, attemptGen uint64, release func()) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
 	if o.failures == 0 {
-		return true, 0, func() {}
+		return true, 0, o.stateGen, func() {}
 	}
 	now := o.now()
 	if now.Before(o.backoffUntil) {
-		return false, o.backoffUntil.Sub(now), func() {}
+		return false, o.backoffUntil.Sub(now), o.stateGen, func() {}
 	}
 	if o.probeInFlight {
-		return false, o.base, func() {}
+		return false, o.base, o.stateGen, func() {}
 	}
 	o.probeInFlight = true
 	o.probeGen++
 	gen := o.probeGen
+	attemptGen = o.stateGen
 	var once sync.Once
-	return true, 0, func() {
+	return true, 0, attemptGen, func() {
 		once.Do(func() {
 			o.releaseProbeGen(gen)
 		})
 	}
 }
 
-// RecordSuccess clears any sticky offline backoff and releases any probe slot.
-func (o *OfflineTracker) RecordSuccess() {
+// RecordSuccess clears sticky offline backoff only if no newer network failure
+// invalidated attemptGen while this attempt was in flight.
+func (o *OfflineTracker) RecordSuccess(attemptGen uint64) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	if attemptGen != o.stateGen {
+		return
+	}
+	o.failures = 0
+	o.backoffUntil = time.Time{}
+	o.probeInFlight = false
+	o.probeGen++
+	o.stateGen++
+}
+
+// Reset unconditionally clears any sticky offline backoff and probe state.
+func (o *OfflineTracker) Reset() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
@@ -202,6 +256,7 @@ func (o *OfflineTracker) RecordSuccess() {
 	o.backoffUntil = time.Time{}
 	o.probeInFlight = false
 	o.probeGen++
+	o.stateGen++
 }
 
 // RecordNetworkFailure advances the sticky backoff window and returns its duration.
@@ -214,6 +269,7 @@ func (o *OfflineTracker) RecordNetworkFailure() time.Duration {
 	o.backoffUntil = o.now().Add(delay)
 	o.probeInFlight = false
 	o.probeGen++
+	o.stateGen++
 	return delay
 }
 

@@ -182,9 +182,8 @@ func (p *Pacer) nextDelay(attempt int, retryAfter time.Duration) time.Duration {
 		delay = p.maxBackoff
 	}
 	if retryAfter > 0 {
-		capLimit := max(p.maxBackoff, maxRetryAfterCap)
-		if retryAfter > capLimit {
-			retryAfter = capLimit
+		if retryAfter > maxRetryAfterCap {
+			retryAfter = maxRetryAfterCap
 		}
 		if retryAfter > delay {
 			delay = retryAfter

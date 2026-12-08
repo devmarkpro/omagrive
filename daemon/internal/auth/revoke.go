@@ -32,10 +32,10 @@ func RevokeToken(ctx context.Context, httpClient *http.Client, revokeURL, token 
 		return fmt.Errorf("revoke token: invalid endpoint URL: %w", err)
 	}
 
-	reqCtx := ctx
-	if reqCtx == nil {
-		reqCtx = context.Background()
+	if ctx == nil {
+		return errors.New("revoke token: context must not be nil")
 	}
+	reqCtx := ctx
 	var cancel context.CancelFunc
 	if deadline, ok := reqCtx.Deadline(); !ok || time.Until(deadline) > defaultRevokeTimeout {
 		reqCtx, cancel = context.WithTimeout(reqCtx, defaultRevokeTimeout)

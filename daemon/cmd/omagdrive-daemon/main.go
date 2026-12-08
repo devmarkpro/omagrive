@@ -115,20 +115,25 @@ func runLogin(
 	logger *slog.Logger,
 	hooks *daemonHooks,
 ) error {
-	var importedSecret string
+	unlockLogin, err := acquireLoginLock(cfgMgr.Paths().StateDir)
+	if err != nil {
+		return err
+	}
+	defer unlockLogin()
+
+	var (
+		importedSecret string
+		pendingCreds   *config.Credentials
+	)
 	if credsFile != "" {
-		creds, err := loadCredentialsFile(credsFile)
-		if err != nil {
-			return err
+		creds, loadErr := loadCredentialsFile(credsFile)
+		if loadErr != nil {
+			return loadErr
 		}
 		importedSecret = creds.ClientSecret
-		if err := cfgMgr.SaveCredentials(creds); err != nil {
-			return fmt.Errorf("save credentials to state directory: %s", scrubErr(err, importedSecret))
-		}
-		logger.Info("saved OAuth client credentials to state directory", "client_id", creds.ClientID)
-	}
-
-	if _, err := cfgMgr.LoadCredentials(); err != nil {
+		pendingCreds = &creds
+		logger.Info("validated OAuth client credentials from import file", "client_id", creds.ClientID)
+	} else if _, err := cfgMgr.LoadCredentials(); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return errors.New("no OAuth client credentials found in state directory; pass --login --credentials-file <path>")
 		}
@@ -160,6 +165,7 @@ func runLogin(
 
 	fm, err := auth.NewFlowManager(auth.FlowOptions{
 		ConfigManager: cfgMgr,
+		Credentials:   pendingCreds,
 		Endpoint:      endpoint,
 		HTTPClient:    httpClient,
 		Timeout:       timeout,
@@ -205,6 +211,74 @@ func runLogin(
 		_, _ = fmt.Fprintf(stdout, "Signed in to Google Drive (account_id: %s)\n", acct.AccountID)
 	}
 	return nil
+}
+
+func ensureSecureStateDir(stateDir string) (string, error) {
+	trimmed := strings.TrimSpace(stateDir)
+	if trimmed == "" {
+		return "", errors.New("state directory must not be empty")
+	}
+	cleanDir := filepath.Clean(trimmed)
+	if mkErr := os.MkdirAll(filepath.Dir(cleanDir), 0o700); mkErr != nil {
+		return "", fmt.Errorf("create state parent directory: %w", mkErr)
+	}
+	if mkErr := os.Mkdir(cleanDir, 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+		return "", fmt.Errorf("create state directory %q: %w", cleanDir, mkErr)
+	}
+	info, err := os.Lstat(cleanDir)
+	if err != nil {
+		return "", fmt.Errorf("stat state directory %q: %w", cleanDir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("state directory %q must not be a symlink", cleanDir)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("state directory %q is not a directory", cleanDir)
+	}
+	if perm := info.Mode().Perm(); perm != 0o700 {
+		// #nosec G302 -- cleanDir is a verified directory requiring owner rwx (0700) with zero group/other bits.
+		if err := os.Chmod(cleanDir, 0o700); err != nil {
+			return "", fmt.Errorf("chmod state directory %q: %w", cleanDir, err)
+		}
+	}
+	return cleanDir, nil
+}
+
+func acquireLoginLock(stateDir string) (func(), error) {
+	cleanDir, err := ensureSecureStateDir(stateDir)
+	if err != nil {
+		return nil, err
+	}
+	lockPath := filepath.Join(cleanDir, ".login.lock")
+	// #nosec G304 -- lockPath is fixed inside verified 0700 non-symlink StateDir with O_NOFOLLOW.
+	fd, err := unix.Open(lockPath, unix.O_CREAT|unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open login lock %q: %w", lockPath, err)
+	}
+	if fd < 0 {
+		return nil, fmt.Errorf("open login lock %q: invalid file descriptor", lockPath)
+	}
+	f := os.NewFile(uintptr(fd), lockPath)
+
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("stat login lock %q: %w", lockPath, err)
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("login lock %q must be a regular file", lockPath)
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = f.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
+			return nil, fmt.Errorf("%w: another login process holds %s", auth.ErrFlowInProgress, lockPath)
+		}
+		return nil, fmt.Errorf("lock login file %q: %w", lockPath, err)
+	}
+	return func() {
+		_ = f.Close()
+	}, nil
 }
 
 func loadCredentialsFile(path string) (config.Credentials, error) {

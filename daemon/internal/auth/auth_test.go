@@ -531,6 +531,13 @@ func TestINV_SEC_03_TimeoutAndCancel(t *testing.T) {
 	})
 
 	t.Run("open_browser_validation", func(t *testing.T) {
+		if err := OpenBrowser(context.Background(), ""); err == nil {
+			t.Fatal("OpenBrowser empty unexpectedly succeeded")
+		}
+		var nilCtx context.Context
+		if err := OpenBrowser(nilCtx, "https://accounts.google.com/o/oauth2/v2/auth"); err == nil {
+			t.Fatal("OpenBrowser(nil, ...) unexpectedly succeeded")
+		}
 		for _, bad := range []string{
 			"",
 			"http://accounts.google.com/auth",
@@ -548,16 +555,44 @@ func TestINV_SEC_03_TimeoutAndCancel(t *testing.T) {
 
 		binDir := t.TempDir()
 		outFile := filepath.Join(binDir, "opened-url.txt")
-		xdgScript := filepath.Join(binDir, "xdg-open")
+		nonExec := filepath.Join(binDir, "xdg-nonexec")
+		if err := os.WriteFile(nonExec, []byte("#!/bin/sh\nexit 1\n"), 0o644); err != nil {
+			t.Fatalf("write non-exec candidate: %v", err)
+		}
+		worldWritable := filepath.Join(binDir, "xdg-world")
+		if err := os.WriteFile(worldWritable, []byte("#!/bin/sh\nexit 1\n"), 0o777); err != nil {
+			t.Fatalf("write world-writable candidate: %v", err)
+		}
+		// Ensure explicit 0777 bit regardless of process umask.
+		if err := os.Chmod(worldWritable, 0o777); err != nil {
+			t.Fatalf("chmod world-writable candidate: %v", err)
+		}
+		validXdg := filepath.Join(binDir, "xdg-open")
 		scriptBody := "#!/bin/sh\nprintf '%s' \"$1\" > '" + outFile + "'\n"
-		if err := os.WriteFile(xdgScript, []byte(scriptBody), 0o755); err != nil {
+		if err := os.WriteFile(validXdg, []byte(scriptBody), 0o755); err != nil {
 			t.Fatalf("write fake xdg-open: %v", err)
 		}
-		t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+		if err := os.Chmod(validXdg, 0o755); err != nil {
+			t.Fatalf("chmod fake xdg-open: %v", err)
+		}
+
+		if err := openBrowserWithCandidates(context.Background(), "https://accounts.google.com/o/oauth2/v2/auth", []string{
+			"xdg-open",
+			binDir,
+			nonExec,
+			worldWritable,
+			filepath.Join(binDir, "missing"),
+		}); err == nil {
+			t.Fatal("openBrowserWithCandidates unexpectedly accepted relative/dir/non-exec/world-writable candidates")
+		}
 
 		wantURL := "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&state=xyz"
-		if err := OpenBrowser(context.Background(), wantURL); err != nil {
-			t.Fatalf("OpenBrowser valid URL: %v", err)
+		if err := openBrowserWithCandidates(context.Background(), wantURL, []string{
+			nonExec,
+			worldWritable,
+			validXdg,
+		}); err != nil {
+			t.Fatalf("openBrowserWithCandidates valid URL: %v", err)
 		}
 		got, err := os.ReadFile(outFile)
 		if err != nil {
@@ -566,6 +601,198 @@ func TestINV_SEC_03_TimeoutAndCancel(t *testing.T) {
 		if string(got) != wantURL {
 			t.Fatalf("xdg-open received %q, want %q", string(got), wantURL)
 		}
+	})
+}
+
+func TestFlowManager_PreflightConfigAndPersistenceRollback(t *testing.T) {
+	t.Run("malformed_config_fails_before_starting_loopback_listener", func(t *testing.T) {
+		mgr, paths := newTestConfigManager(t)
+		priorCreds := config.Credentials{ClientID: "prior-cid", ClientSecret: "prior-csec"}
+		priorTok := config.Token{
+			AccessToken:  "ya29.prior-access",
+			TokenType:    "Bearer",
+			RefreshToken: "1//prior-refresh",
+			Expiry:       time.Now().Add(time.Hour),
+			AccountID:    "acct-prior",
+			AccountEmail: "prior@example.com",
+		}
+		if err := mgr.SaveCredentials(priorCreds); err != nil {
+			t.Fatalf("SaveCredentials: %v", err)
+		}
+		if err := mgr.SaveToken(priorTok); err != nil {
+			t.Fatalf("SaveToken: %v", err)
+		}
+		if err := os.MkdirAll(paths.ConfigDir, 0o700); err != nil {
+			t.Fatalf("MkdirAll ConfigDir: %v", err)
+		}
+		if err := os.WriteFile(paths.ConfigFilePath(), []byte("{malformed-json"), 0o600); err != nil {
+			t.Fatalf("write malformed config.json: %v", err)
+		}
+
+		var browserCalled atomic.Bool
+		pendingCreds := config.Credentials{ClientID: "pending-cid", ClientSecret: "pending-csec"}
+		fm, err := NewFlowManager(FlowOptions{
+			ConfigManager: mgr,
+			Credentials:   &pendingCreds,
+			BrowserOpener: func(context.Context, string) error {
+				browserCalled.Store(true)
+				return nil
+			},
+			AccountResolver: func(context.Context, oauth2.TokenSource) (AccountInfo, error) {
+				t.Fatal("AccountResolver must not be called when config.json is malformed")
+				return AccountInfo{}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewFlowManager: %v", err)
+		}
+		if _, err := fm.Start(context.Background()); err == nil {
+			t.Fatal("Start unexpectedly succeeded with malformed config.json")
+		}
+		if browserCalled.Load() {
+			t.Fatal("BrowserOpener was called despite malformed config.json")
+		}
+		gotCreds, err := mgr.LoadCredentials()
+		if err != nil || gotCreds != priorCreds {
+			t.Fatalf("prior credentials altered: (%+v, %v)", gotCreds, err)
+		}
+		gotTok, err := mgr.LoadToken()
+		if err != nil || gotTok.RefreshToken != priorTok.RefreshToken {
+			t.Fatalf("prior token altered: (%+v, %v)", gotTok, err)
+		}
+	})
+
+	t.Run("save_config_failure_rolls_back_credentials_and_token", func(t *testing.T) {
+		runRollbackCase := func(t *testing.T, withPrior bool) {
+			t.Helper()
+			base := t.TempDir()
+			realConfigDir := filepath.Join(base, "real-config")
+			if err := os.MkdirAll(realConfigDir, 0o700); err != nil {
+				t.Fatalf("MkdirAll realConfigDir: %v", err)
+			}
+			paths := config.Paths{
+				ConfigDir:  filepath.Join(base, "config-link"),
+				StateDir:   filepath.Join(base, "state"),
+				DataDir:    filepath.Join(base, "data"),
+				RuntimeDir: filepath.Join(base, "runtime"),
+				MountDir:   filepath.Join(base, "mount"),
+			}
+			if err := os.Symlink(realConfigDir, paths.ConfigDir); err != nil {
+				t.Fatalf("Symlink ConfigDir: %v", err)
+			}
+			mgr := config.NewManager(paths)
+			if err := mgr.SaveConfig(config.DefaultConfig()); err != nil {
+				t.Fatalf("SaveConfig initial: %v", err)
+			}
+
+			priorCreds := config.Credentials{ClientID: "prior-cid", ClientSecret: "GOCSPX-prior-secret"}
+			priorTok := config.Token{
+				AccessToken:  "ya29.prior-access",
+				TokenType:    "Bearer",
+				RefreshToken: "1//prior-refresh",
+				Expiry:       time.Now().Add(time.Hour).Round(time.Second),
+				AccountID:    "acct-prior",
+				AccountEmail: "prior@example.com",
+			}
+			if withPrior {
+				if err := mgr.SaveCredentials(priorCreds); err != nil {
+					t.Fatalf("SaveCredentials prior: %v", err)
+				}
+				if err := mgr.SaveToken(priorTok); err != nil {
+					t.Fatalf("SaveToken prior: %v", err)
+				}
+			}
+
+			newCreds := config.Credentials{ClientID: "new-cid", ClientSecret: "GOCSPX-new-secret"}
+			const (
+				newAccess  = "ya29.new-rollback-access"
+				newRefresh = "1//new-rollback-refresh"
+			)
+
+			tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token":  newAccess,
+					"token_type":    "Bearer",
+					"refresh_token": newRefresh,
+					"expires_in":    3600,
+				})
+			}))
+			defer tokenSrv.Close()
+
+			defer func() { _ = os.Chmod(realConfigDir, 0o700) }()
+
+			fm, err := NewFlowManager(FlowOptions{
+				ConfigManager: mgr,
+				Credentials:   &newCreds,
+				Endpoint: oauth2.Endpoint{
+					AuthURL:  "https://accounts.google.com/o/oauth2/v2/auth",
+					TokenURL: tokenSrv.URL + "/token",
+				},
+				HTTPClient: tokenSrv.Client(),
+				BrowserOpener: func(ctx context.Context, rawAuthURL string) error {
+					parsed, _ := url.Parse(rawAuthURL)
+					q := parsed.Query()
+					redir, _ := url.Parse(q.Get("redirect_uri"))
+					cbq := redir.Query()
+					cbq.Set("state", q.Get("state"))
+					cbq.Set("code", "4/0A-rollback-code")
+					redir.RawQuery = cbq.Encode()
+					req, _ := http.NewRequestWithContext(ctx, http.MethodGet, redir.String(), nil)
+					resp, reqErr := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+					if reqErr != nil {
+						return reqErr
+					}
+					_ = resp.Body.Close()
+					return nil
+				},
+				AccountResolver: func(context.Context, oauth2.TokenSource) (AccountInfo, error) {
+					// Make realConfigDir read+exec only so LoadConfig succeeds via symlink while SaveConfig fails with EACCES.
+					if chErr := os.Chmod(realConfigDir, 0o500); chErr != nil {
+						return AccountInfo{}, chErr
+					}
+					return AccountInfo{AccountID: "acct-new", Email: "new@example.com"}, nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewFlowManager: %v", err)
+			}
+
+			_, startErr := fm.Start(context.Background())
+			if startErr == nil {
+				t.Fatal("Start succeeded despite realConfigDir 0500 SaveConfig failure")
+			}
+			for _, secret := range []string{newCreds.ClientSecret, newAccess, newRefresh, priorCreds.ClientSecret, priorTok.AccessToken, priorTok.RefreshToken} {
+				if strings.Contains(startErr.Error(), secret) {
+					t.Fatalf("rollback error leaked secret %q: %v", secret, startErr)
+				}
+			}
+
+			if withPrior {
+				gotCreds, cErr := mgr.LoadCredentials()
+				if cErr != nil || gotCreds != priorCreds {
+					t.Fatalf("rolled back credentials = (%+v, %v), want %+v", gotCreds, cErr, priorCreds)
+				}
+				gotTok, tErr := mgr.LoadToken()
+				if tErr != nil || gotTok.RefreshToken != priorTok.RefreshToken || gotTok.AccessToken != priorTok.AccessToken {
+					t.Fatalf("rolled back token = (%+v, %v), want %+v", gotTok, tErr, priorTok)
+				}
+			} else {
+				if _, cErr := mgr.LoadCredentials(); !errors.Is(cErr, os.ErrNotExist) {
+					t.Fatalf("fresh install rollback left credentials.json: err=%v", cErr)
+				}
+				if _, tErr := mgr.LoadToken(); !errors.Is(tErr, os.ErrNotExist) {
+					t.Fatalf("fresh install rollback left token.json: err=%v", tErr)
+				}
+			}
+		}
+
+		t.Run("with_prior_credentials_and_token", func(t *testing.T) {
+			runRollbackCase(t, true)
+		})
+		t.Run("fresh_install_without_prior_files", func(t *testing.T) {
+			runRollbackCase(t, false)
+		})
 	})
 }
 
@@ -702,27 +929,43 @@ func TestPersistentTokenSource_AutoRefreshAndInvalidGrant(t *testing.T) {
 func TestRevokeToken_BestEffort(t *testing.T) {
 	const secretToken = "1//synthetic-revoke-secret-token"
 
-	var gotContentType string
-	var gotToken string
+	var (
+		mu             sync.Mutex
+		gotContentType string
+		gotToken       string
+	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		gotContentType = r.Header.Get("Content-Type")
+		ct := r.Header.Get("Content-Type")
 		_ = r.ParseForm()
-		gotToken = r.Form.Get("token")
+		tok := r.Form.Get("token")
+		mu.Lock()
+		gotContentType = ct
+		gotToken = tok
+		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
 
+	var nilCtx context.Context
+	if err := RevokeToken(nilCtx, srv.Client(), srv.URL, secretToken); err == nil {
+		t.Fatal("RevokeToken(nil, ...) unexpectedly succeeded")
+	}
+
 	if err := RevokeToken(context.Background(), srv.Client(), srv.URL, secretToken); err != nil {
 		t.Fatalf("RevokeToken valid: %v", err)
 	}
-	if !strings.HasPrefix(gotContentType, "application/x-www-form-urlencoded") {
-		t.Fatalf("Content-Type = %q", gotContentType)
+	mu.Lock()
+	ct := gotContentType
+	tok := gotToken
+	mu.Unlock()
+	if !strings.HasPrefix(ct, "application/x-www-form-urlencoded") {
+		t.Fatalf("Content-Type = %q", ct)
 	}
-	if gotToken != secretToken {
+	if tok != secretToken {
 		t.Fatalf("revoked token form value mismatch")
 	}
 
@@ -788,11 +1031,16 @@ func TestRevokeToken_BestEffort(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewFlowManager for Revoke: %v", err)
 	}
+	mu.Lock()
 	gotToken = ""
+	mu.Unlock()
 	if err := fm.Revoke(context.Background(), secretToken); err != nil {
 		t.Fatalf("FlowManager.Revoke: %v", err)
 	}
-	if gotToken != secretToken {
+	mu.Lock()
+	tok = gotToken
+	mu.Unlock()
+	if tok != secretToken {
 		t.Fatalf("FlowManager.Revoke sent unexpected token")
 	}
 }
@@ -800,6 +1048,19 @@ func TestRevokeToken_BestEffort(t *testing.T) {
 func TestIsInvalidGrant_NegativeNonOAuthError(t *testing.T) {
 	if IsInvalidGrant(errors.New("proxy said invalid_grant")) {
 		t.Fatal("IsInvalidGrant must return false for plain non-OAuth error text")
+	}
+	if IsInvalidGrant(&oauth2.RetrieveError{
+		Response: &http.Response{StatusCode: http.StatusBadRequest},
+		Body:     []byte(`{"error":"invalid_client","error_description":"invalid_grant disabled by policy"}`),
+	}) {
+		t.Fatal("IsInvalidGrant must return false when structured JSON error is invalid_client despite description mentioning invalid_grant")
+	}
+	if IsInvalidGrant(&oauth2.RetrieveError{
+		Response:  &http.Response{StatusCode: http.StatusBadRequest},
+		ErrorCode: "invalid_client",
+		Body:      []byte(`{"error":"invalid_grant"}`),
+	}) {
+		t.Fatal("IsInvalidGrant must return false when RetrieveError.ErrorCode is non-invalid_grant")
 	}
 	if !IsInvalidGrant(ErrAuthRequired) {
 		t.Fatal("IsInvalidGrant must return true for ErrAuthRequired")
@@ -809,5 +1070,83 @@ func TestIsInvalidGrant_NegativeNonOAuthError(t *testing.T) {
 	}
 	if !IsInvalidGrant(&oauth2.RetrieveError{Body: []byte(`{"error":"invalid_grant"}`)}) {
 		t.Fatal("IsInvalidGrant must return true for RetrieveError with JSON invalid_grant body")
+	}
+}
+
+func TestPersistentTokenSource_ContextTimeoutWhileGateHeld(t *testing.T) {
+	mgr, _ := newTestConfigManager(t)
+	if err := mgr.SaveCredentials(config.Credentials{ClientID: "cid", ClientSecret: "csec"}); err != nil {
+		t.Fatalf("SaveCredentials: %v", err)
+	}
+	if err := mgr.SaveToken(config.Token{
+		AccessToken:  "ya29.expired",
+		TokenType:    "Bearer",
+		RefreshToken: "1//refresh-gate",
+		Expiry:       time.Now().Add(-time.Hour),
+		AccountID:    "acct-gate",
+		AccountEmail: "gate@example.com",
+	}); err != nil {
+		t.Fatalf("SaveToken: %v", err)
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "ya29.fresh-after-gate",
+			"token_type":   "Bearer",
+			"expires_in":   3600,
+		})
+	}))
+	defer tokenSrv.Close()
+
+	pts, err := NewPersistentTokenSource(TokenSourceOptions{
+		ConfigManager: mgr,
+		Endpoint: oauth2.Endpoint{
+			AuthURL:  "https://accounts.google.com/o/oauth2/v2/auth",
+			TokenURL: tokenSrv.URL + "/token",
+		},
+		HTTPClient: tokenSrv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewPersistentTokenSource: %v", err)
+	}
+
+	var nilCtx context.Context
+	if _, err := pts.TokenWithContext(nilCtx); err == nil {
+		t.Fatal("TokenWithContext(nil) unexpectedly succeeded")
+	}
+
+	firstDone := make(chan error, 1)
+	go func() {
+		_, firstErr := pts.TokenWithContext(context.Background())
+		firstDone <- firstErr
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first refresh to reach token endpoint")
+	}
+
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer waitCancel()
+	start := time.Now()
+	_, waitErr := pts.TokenWithContext(waitCtx)
+	if !errors.Is(waitErr, context.DeadlineExceeded) {
+		close(release)
+		t.Fatalf("second TokenWithContext err = %v, want context.DeadlineExceeded", waitErr)
+	}
+	if time.Since(start) > time.Second {
+		close(release)
+		t.Fatalf("second TokenWithContext blocked %v waiting on gate", time.Since(start))
+	}
+
+	close(release)
+	if firstErr := <-firstDone; firstErr != nil {
+		t.Fatalf("first TokenWithContext failed: %v", firstErr)
 	}
 }

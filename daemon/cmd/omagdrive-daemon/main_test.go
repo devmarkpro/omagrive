@@ -83,13 +83,25 @@ func TestLoadCredentialsFileGuards(t *testing.T) {
 		t.Fatal("expected error loading directory as credentials file")
 	}
 
-	// Reject oversized file (> 1 MiB).
+	// Unpadded control: valid credentials JSON under 1 MiB loads cleanly.
+	validJSON := []byte(`{"installed":{"client_id":"control-cid","client_secret":"control-csec"}}`)
+	okPath := filepath.Join(dir, "valid.json")
+	if err := os.WriteFile(okPath, validJSON, 0o600); err != nil {
+		t.Fatalf("WriteFile valid: %v", err)
+	}
+	got, err := loadCredentialsFile(okPath)
+	if err != nil || got.ClientID != "control-cid" || got.ClientSecret != "control-csec" {
+		t.Fatalf("unpadded loadCredentialsFile = (%+v, %v), want control-cid", got, err)
+	}
+
+	// Reject oversized file (> 1 MiB) even when payload is valid JSON padded past limit.
 	bigPath := filepath.Join(dir, "big.json")
-	if err := os.WriteFile(bigPath, bytes.Repeat([]byte(" "), int(maxCredentialsFileBytes)+16), 0o600); err != nil {
+	padded := append(bytes.Repeat([]byte(" "), int(maxCredentialsFileBytes)-len(validJSON)+16), validJSON...)
+	if err := os.WriteFile(bigPath, padded, 0o600); err != nil {
 		t.Fatalf("WriteFile big: %v", err)
 	}
 	if _, err := loadCredentialsFile(bigPath); err == nil {
-		t.Fatal("expected error loading >1 MiB credentials file")
+		t.Fatal("expected error loading >1 MiB padded JSON credentials file")
 	}
 }
 
@@ -271,5 +283,204 @@ func TestDaemonLoginEndToEndAndSecretRedaction(t *testing.T) {
 		if strings.Contains(errCombined, secret) {
 			t.Fatalf("error output leaked secret %q:\n%s", secret, errCombined)
 		}
+	}
+}
+
+func TestDaemonLogin_CanceledReplacementPreservesExistingClient(t *testing.T) {
+	paths := isolateDaemonEnv(t)
+	mgr := config.NewManager(paths)
+
+	priorCreds := config.Credentials{
+		ClientID:     "prior-client-id.apps.googleusercontent.com",
+		ClientSecret: "GOCSPX-prior-client-secret",
+	}
+	priorTok := config.Token{
+		AccessToken:  "ya29.prior-access-token",
+		TokenType:    "Bearer",
+		RefreshToken: "1//prior-refresh-token",
+		Expiry:       time.Now().Add(time.Hour).Round(time.Second),
+		AccountID:    "acct-prior-1",
+		AccountEmail: "prior@example.com",
+	}
+	if err := mgr.SaveCredentials(priorCreds); err != nil {
+		t.Fatalf("SaveCredentials prior: %v", err)
+	}
+	if err := mgr.SaveToken(priorTok); err != nil {
+		t.Fatalf("SaveToken prior: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.AccountID = priorTok.AccountID
+	cfg.AccountEmail = priorTok.AccountEmail
+	if err := mgr.SaveConfig(cfg); err != nil {
+		t.Fatalf("SaveConfig prior: %v", err)
+	}
+
+	// Write replacement credentials file for client B.
+	credsBPath := filepath.Join(t.TempDir(), "client_b.json")
+	if err := os.WriteFile(credsBPath, []byte(`{"installed":{"client_id":"new-client-b","client_secret":"GOCSPX-new-secret-b"}}`), 0o600); err != nil {
+		t.Fatalf("WriteFile credsB: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var stdout, stderr bytes.Buffer
+	hooks := &daemonHooks{
+		endpoint: oauth2.Endpoint{
+			AuthURL:  "https://accounts.google.com/o/oauth2/v2/auth",
+			TokenURL: "https://127.0.0.1:1/token",
+		},
+		timeout: 5 * time.Second,
+		browserOpener: func(flowCtx context.Context, _ string) error {
+			cancel()
+			<-flowCtx.Done()
+			return nil
+		},
+	}
+
+	code := run(ctx, []string{"--login", "--credentials-file", credsBPath}, &stdout, &stderr, hooks)
+	if code == 0 {
+		t.Fatal("expected non-zero exit code for canceled replacement login")
+	}
+
+	gotCreds, err := mgr.LoadCredentials()
+	if err != nil || gotCreds != priorCreds {
+		t.Fatalf("prior credentials altered on canceled login: (%+v, %v), want %+v", gotCreds, err, priorCreds)
+	}
+	gotTok, err := mgr.LoadToken()
+	if err != nil || gotTok.RefreshToken != priorTok.RefreshToken || gotTok.AccessToken != priorTok.AccessToken {
+		t.Fatalf("prior token altered on canceled login: (%+v, %v)", gotTok, err)
+	}
+	gotCfg, err := mgr.LoadConfig()
+	if err != nil || gotCfg.AccountID != priorTok.AccountID || gotCfg.AccountEmail != priorTok.AccountEmail {
+		t.Fatalf("prior config altered on canceled login: (%+v, %v)", gotCfg, err)
+	}
+}
+
+func TestDaemonLogin_CrossProcessFlockSerializesConcurrentLogins(t *testing.T) {
+	paths := isolateDaemonEnv(t)
+
+	credsPath := filepath.Join(t.TempDir(), "client.json")
+	if err := os.WriteFile(credsPath, []byte(`{"installed":{"client_id":"flock-cid","client_secret":"GOCSPX-flock-secret"}}`), 0o600); err != nil {
+		t.Fatalf("WriteFile creds: %v", err)
+	}
+
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/token":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "ya29.flock-access",
+				"token_type":    "Bearer",
+				"refresh_token": "1//flock-refresh",
+				"expires_in":    3600,
+			})
+		case "/drive/v3/about":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"user": map[string]any{
+					"permissionId": "acct-flock-1",
+					"emailAddress": "flock@example.com",
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockSrv.Close()
+
+	completeCallback := func(ctx context.Context, rawAuthURL string) error {
+		parsed, err := url.Parse(rawAuthURL)
+		if err != nil {
+			return err
+		}
+		q := parsed.Query()
+		cb, err := url.Parse(q.Get("redirect_uri"))
+		if err != nil {
+			return err
+		}
+		cbq := cb.Query()
+		cbq.Set("state", q.Get("state"))
+		cbq.Set("code", "4/0A-flock-code")
+		cb.RawQuery = cbq.Encode()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, cb.String(), nil)
+		if err != nil {
+			return err
+		}
+		resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		if err != nil {
+			return err
+		}
+		_ = resp.Body.Close()
+		return nil
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	firstDone := make(chan int, 1)
+	var firstStdout, firstStderr bytes.Buffer
+	hooks1 := &daemonHooks{
+		endpoint: oauth2.Endpoint{
+			AuthURL:  "https://accounts.google.com/o/oauth2/v2/auth",
+			TokenURL: mockSrv.URL + "/token",
+		},
+		driveEndpoint: mockSrv.URL,
+		httpClient:    mockSrv.Client(),
+		timeout:       5 * time.Second,
+		browserOpener: func(ctx context.Context, rawAuthURL string) error {
+			close(started)
+			<-release
+			return completeCallback(ctx, rawAuthURL)
+		},
+	}
+
+	go func() {
+		firstDone <- run(context.Background(), []string{"--login", "--credentials-file", credsPath}, &firstStdout, &firstStderr, hooks1)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first --login to acquire lock and start browser opener")
+	}
+
+	// Second concurrent --login uses separate hooks/FlowManager; only OS flock rejects it.
+	var secondStdout, secondStderr bytes.Buffer
+	hooks2 := &daemonHooks{
+		endpoint:      hooks1.endpoint,
+		driveEndpoint: mockSrv.URL,
+		httpClient:    mockSrv.Client(),
+		timeout:       5 * time.Second,
+		browserOpener: func(context.Context, string) error {
+			t.Fatal("second concurrent --login should fail on flock before invoking browserOpener")
+			return nil
+		},
+	}
+	secondCode := run(context.Background(), []string{"--login"}, &secondStdout, &secondStderr, hooks2)
+	if secondCode == 0 {
+		close(release)
+		t.Fatal("expected second concurrent --login to fail while .login.lock is held")
+	}
+	if !strings.Contains(secondStderr.String(), "in progress") {
+		close(release)
+		t.Fatalf("second stderr = %q, want in-progress lock error", secondStderr.String())
+	}
+
+	close(release)
+	if firstCode := <-firstDone; firstCode != 0 {
+		t.Fatalf("first --login failed (%d): %s", firstCode, firstStderr.String())
+	}
+
+	// Sequential third --login after lock release succeeds cleanly.
+	var thirdStdout, thirdStderr bytes.Buffer
+	hooks3 := &daemonHooks{
+		endpoint:      hooks1.endpoint,
+		driveEndpoint: mockSrv.URL,
+		httpClient:    mockSrv.Client(),
+		timeout:       5 * time.Second,
+		browserOpener: completeCallback,
+	}
+	if thirdCode := run(context.Background(), []string{"--login"}, &thirdStdout, &thirdStderr, hooks3); thirdCode != 0 {
+		t.Fatalf("sequential third --login failed (%d): %s", thirdCode, thirdStderr.String())
+	}
+	if _, err := os.Lstat(filepath.Join(paths.StateDir, ".login.lock")); err != nil {
+		t.Fatalf("expected .login.lock file in StateDir: %v", err)
 	}
 }
