@@ -24,6 +24,7 @@ type cacheStubDownloader struct {
 	files      map[string][]byte
 	calls      []string
 	onDownload func(ctx context.Context, driveID string, start, end int64) ([]byte, error)
+	onVerify   func(ctx context.Context, driveID, revID, md5Hex string, size int64) error
 }
 
 func newCacheStubDownloader() *cacheStubDownloader {
@@ -54,7 +55,13 @@ func (d *cacheStubDownloader) DownloadRange(ctx context.Context, driveID string,
 	return out, nil
 }
 
-func (d *cacheStubDownloader) VerifyFileVersion(ctx context.Context, _ string, _, _ string, _ int64) error {
+func (d *cacheStubDownloader) VerifyFileVersion(ctx context.Context, driveID, revID, md5Hex string, size int64) error {
+	d.mu.Lock()
+	hook := d.onVerify
+	d.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, driveID, revID, md5Hex, size)
+	}
 	return ctx.Err()
 }
 
@@ -472,14 +479,36 @@ func TestINV_DATA_02_SingleAndMultiOpenFileSlidingWindow(t *testing.T) {
 		assertHasChunks(t, ctx, fx.blobs, closedNode.NodeID, []bool{false})
 		assertHasChunks(t, ctx, fx.blobs, nodeB.NodeID, []bool{false, false, true})
 
-		// When every remaining clean unpinned chunk is explicitly protected, Evict punches 0 chunks and succeeds.
-		protectAllStats, err := ev.Evict(ctx,
-			ChunkRef{NodeID: nodeB.NodeID, ChunkIndex: 2},
-			ChunkRef{NodeID: nodeC.NodeID, ChunkIndex: 1},
-			ChunkRef{NodeID: nodeC.NodeID, ChunkIndex: 2},
-		)
-		if err != nil || protectAllStats.PunchedChunks != 0 || protectAllStats.EvictedBlobs != 0 {
-			t.Fatalf("Evict with all chunks protected = (%+v, %v), want 0 punched/evicted", protectAllStats, err)
+		// Lower the limit below remaining allocated bytes so protect-all eviction actively exercises punchOpenFileChunksLocked.
+		allocNow, err := ev.CleanUnpinnedAllocatedBytes(ctx)
+		if err != nil || allocNow <= 4096 {
+			t.Fatalf("CleanUnpinnedAllocatedBytes before tight-limit protect-all = (%d, %v), want > 4096", allocNow, err)
+		}
+		tightLimit := allocNow - 4096
+		ev.SetLimitBytes(tightLimit)
+
+		protectedRefs := []ChunkRef{
+			{NodeID: nodeB.NodeID, ChunkIndex: 2},
+			{NodeID: nodeC.NodeID, ChunkIndex: 1},
+			{NodeID: nodeC.NodeID, ChunkIndex: 2},
+		}
+		protectAllStats, err := ev.Evict(ctx, protectedRefs...)
+		if err != nil || protectAllStats.PunchedChunks != 0 || protectAllStats.EvictedBlobs != 0 ||
+			protectAllStats.SkippedProtected != len(protectedRefs) || protectAllStats.AfterBytes != allocNow {
+			t.Fatalf("Evict with all chunks protected under tight limit %d = (%+v, %v), want 0 punched/evicted, SkippedProtected=%d, AfterBytes=%d",
+				tightLimit, protectAllStats, err, len(protectedRefs), allocNow)
+		}
+		for _, ref := range protectedRefs {
+			ok, chunkErr := fx.blobs.HasChunk(ctx, ref.NodeID, ref.ChunkIndex)
+			if chunkErr != nil || !ok {
+				t.Fatalf("protected chunk %+v cached = (%v, %v), want true", ref, ok, chunkErr)
+			}
+		}
+
+		unprotectedStats, err := ev.Evict(ctx)
+		if err != nil || unprotectedStats.PunchedChunks < 1 || unprotectedStats.AfterBytes > tightLimit {
+			t.Fatalf("unprotected Evict under tight limit %d = (%+v, %v), want PunchedChunks >= 1 and AfterBytes <= %d",
+				tightLimit, unprotectedStats, err, tightLimit)
 		}
 	})
 }
@@ -720,9 +749,18 @@ func TestHydrator_PreemptedByInteractiveReadsAndPausedMode(t *testing.T) {
 	})
 	h := startTestHydrator(t, ctx, fx, fetcher, dg)
 
+	awaitSignal := func(ch <-chan struct{}, desc string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for %s: %v", desc, ctx.Err())
+		}
+	}
+
 	// Step 1: while background hydration occupies the background slot on chunk 0,
 	// interactive reads still execute and finish immediately using reserved headroom.
-	<-chunk0Entered
+	awaitSignal(chunk0Entered, "chunk0Entered")
 	buf := make([]byte, 4096)
 	if n, err := fetcher.ReadAt(ctx, interNode, buf, 0); err != nil || n != 4096 {
 		t.Fatalf("interactive ReadAt during saturated background = (%d, %v)", n, err)
@@ -730,7 +768,7 @@ func TestHydrator_PreemptedByInteractiveReadsAndPausedMode(t *testing.T) {
 	close(releaseChunk0)
 
 	// Step 2: pause mid-hydration on chunk 1; interactive reads must still succeed, then resume.
-	<-chunk1Entered
+	awaitSignal(chunk1Entered, "chunk1Entered")
 	h.SetPaused(true)
 	waitUntil(t, 5*time.Second, "HydrationPaused", func() bool {
 		return h.Status().State == HydrationPaused
@@ -830,15 +868,23 @@ func TestHydrator_SkipsDirtyAndLocalAndPreservesPausedOnError(t *testing.T) {
 		releaseAuth := make(chan struct{})
 
 		fx.dl.mu.Lock()
-		fx.dl.onDownload = func(_ context.Context, _ string, _, _ int64) ([]byte, error) {
+		fx.dl.onDownload = func(dCtx context.Context, _ string, _, _ int64) ([]byte, error) {
 			switch attempt.Add(1) {
 			case 1:
 				close(offlineEntered)
-				<-releaseOffline
+				select {
+				case <-releaseOffline:
+				case <-dCtx.Done():
+					return nil, dCtx.Err()
+				}
 				return nil, drive.ErrOffline
 			case 2:
 				close(authEntered)
-				<-releaseAuth
+				select {
+				case <-releaseAuth:
+				case <-dCtx.Done():
+					return nil, dCtx.Err()
+				}
 				return nil, auth.ErrAuthRequired
 			default:
 				return nil, nil
@@ -848,8 +894,17 @@ func TestHydrator_SkipsDirtyAndLocalAndPreservesPausedOnError(t *testing.T) {
 
 		h := startTestHydrator(t, ctx, fx, fetcher, allowDG)
 
+		awaitCh := func(ch <-chan struct{}, desc string) {
+			t.Helper()
+			select {
+			case <-ch:
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for %s: %v", desc, ctx.Err())
+			}
+		}
+
 		// Pause while attempt 1 is inside DownloadRange; returning ErrOffline must NOT clobber HydrationPaused.
-		<-offlineEntered
+		awaitCh(offlineEntered, "offlineEntered")
 		h.SetPaused(true)
 		close(releaseOffline)
 		waitUntil(t, 5*time.Second, "HydrationPaused retained despite concurrent ErrOffline", func() bool {
@@ -859,7 +914,7 @@ func TestHydrator_SkipsDirtyAndLocalAndPreservesPausedOnError(t *testing.T) {
 		// Resume -> attempt 2 returns ErrAuthRequired, while Notify() arrives concurrently before error parking:
 		// monotonic wakeSeq ensures attempt 3 still runs immediately with zero lost wakeup!
 		h.SetPaused(false)
-		<-authEntered
+		awaitCh(authEntered, "authEntered")
 		h.Notify()
 		close(releaseAuth)
 
@@ -869,4 +924,175 @@ func TestHydrator_SkipsDirtyAndLocalAndPreservesPausedOnError(t *testing.T) {
 		})
 		assertHasChunks(t, ctx, fx.blobs, node.NodeID, []bool{true})
 	})
+}
+
+func TestHydrator_FileLocalDeferralContinuesBatch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	fx, fetcher := newCacheFixture(t)
+	badPayload := deterministicPayload(4096, 71)
+	goodPayload := deterministicPayload(4096, 72)
+	badNode := fx.seedRemoteFile(t, ctx, store.RootNodeID, "bad.bin", badPayload, true, true)
+	goodNode := fx.seedRemoteFile(t, ctx, store.RootNodeID, "good.bin", goodPayload, true, true)
+
+	fx.dl.mu.Lock()
+	fx.dl.onVerify = func(_ context.Context, driveID, revID, _ string, _ int64) error {
+		if driveID == *badNode.DriveID && revID == "rev-bad.bin" {
+			return drive.ErrRevisionMismatch
+		}
+		return nil
+	}
+	fx.dl.mu.Unlock()
+
+	dg := NewDiskGuard(DiskGuardOptions{
+		StatfsFn: func(string) (int64, error) { return 4 * 1024 * 1024 * 1024, nil },
+	})
+	h, err := NewHydrator(HydratorOptions{
+		Store:                fx.st,
+		Blobs:                fx.blobs,
+		Fetcher:              fetcher,
+		BlobsDir:             fx.blobsDir,
+		DiskGuard:            dg,
+		OfflineRetryBase:     10 * time.Minute,
+		OfflineRetryMax:      10 * time.Minute,
+		LowDiskRetryInterval: 50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewHydrator: %v", err)
+	}
+	if err := h.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(h.Stop)
+
+	// bad.bin fails with ErrRevisionMismatch and is deferred while good.bin hydrates immediately.
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("Hydrator failure snapshot: status=%+v calls=%v", h.Status(), fx.dl.Calls())
+		}
+	})
+	waitUntil(t, 5*time.Second, "good.bin hydrated and bad.bin deferred", func() bool {
+		st := h.Status()
+		return st.State == HydrationIdle && st.HydratedFiles == 1 && st.PendingFiles == 1
+	})
+	assertHasChunks(t, ctx, fx.blobs, goodNode.NodeID, []bool{true})
+	assertHasChunks(t, ctx, fx.blobs, badNode.NodeID, []bool{false})
+
+	// Updating bad.bin's metadata revision + waking Hydrator clears the deferral immediately despite 10m backoff.
+	badNode.RemoteRevisionID = "rev-bad-v2"
+	if _, err := fx.st.UpsertNode(ctx, badNode); err != nil {
+		t.Fatalf("UpsertNode(bad rev-v2): %v", err)
+	}
+	h.worker.wake()
+
+	waitUntil(t, 5*time.Second, "bad.bin hydrated after metadata refresh", func() bool {
+		st := h.Status()
+		return st.State == HydrationIdle && st.HydratedFiles == 2 && st.PendingFiles == 0
+	})
+	assertHasChunks(t, ctx, fx.blobs, badNode.NodeID, []bool{true})
+}
+
+func TestEvictor_LeftoverBlobAfterCheckpointFailureAndProtectedResweep(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	t.Run("leftover zero-chunk blob after failed checkpoint is counted and reclaimed", func(t *testing.T) {
+		fx, _ := newCacheFixture(t)
+		baseTS := time.Now().Add(time.Minute).UnixNano()
+
+		failEvict := fx.seedRemoteFile(t, ctx, store.RootNodeID, "leftover.bin", deterministicPayload(4096, 81), false, true)
+		fx.writeChunksWithOrder(t, ctx, failEvict, deterministicPayload(4096, 81), baseTS, 1)
+		_ = fx.seedRemoteFile(t, ctx, store.RootNodeID, "no-blob.bin", deterministicPayload(4096, 82), false, true)
+		pinned := fx.seedRemoteFile(t, ctx, store.RootNodeID, "pinned.bin", deterministicPayload(4096, 83), true, true)
+		fx.writeChunksWithOrder(t, ctx, pinned, deterministicPayload(4096, 83), baseTS, 2)
+
+		failAlloc, err := fx.blobs.AllocatedBytes(failEvict.NodeID)
+		if err != nil || failAlloc <= 0 {
+			t.Fatalf("AllocatedBytes(failEvict) = (%d, %v)", failAlloc, err)
+		}
+
+		ev, err := NewEvictor(EvictorOptions{Store: fx.st, Blobs: fx.blobs, LimitBytes: 0})
+		if err != nil {
+			t.Fatalf("NewEvictor: %v", err)
+		}
+
+		simErr := errors.New("simulated checkpoint failure")
+		fx.blobs.SetEvictCheckpointHookForTest(func(nodeID int64) error {
+			if nodeID == failEvict.NodeID {
+				return simErr
+			}
+			return nil
+		})
+		if _, evErr := ev.Evict(ctx); !errors.Is(evErr, simErr) {
+			t.Fatalf("Evict(hook) err = %v, want simErr", evErr)
+		}
+		fx.blobs.SetEvictCheckpointHookForTest(nil)
+
+		// Zero chunks remain in SQLite, yet leftover blob on disk is still accounted and evicted on retry.
+		assertHasChunks(t, ctx, fx.blobs, failEvict.NodeID, []bool{false})
+		gotBytes, err := ev.CleanUnpinnedAllocatedBytes(ctx)
+		if err != nil || gotBytes != failAlloc {
+			t.Fatalf("CleanUnpinnedAllocatedBytes = (%d, %v), want %d", gotBytes, err, failAlloc)
+		}
+
+		stats, err := ev.Evict(ctx)
+		if err != nil || stats.EvictedBlobs != 1 || stats.AfterBytes != 0 {
+			t.Fatalf("retry Evict(leftover) = (%+v, %v), want EvictedBlobs=1 AfterBytes=0", stats, err)
+		}
+		assertHasChunks(t, ctx, fx.blobs, pinned.NodeID, []bool{true})
+	})
+
+	t.Run("background worker re-sweeps when protected triggers leave usage above limit", func(t *testing.T) {
+		fx, _ := newCacheFixture(t)
+		data := deterministicPayload(2*int(store.ChunkSize), 84)
+		node := fx.seedRemoteFile(t, ctx, store.RootNodeID, "resweep.bin", data, false, true)
+		baseTS := time.Now().Add(time.Minute).UnixNano()
+		fx.writeChunksWithOrder(t, ctx, node, data, baseTS, 1)
+
+		totalAlloc, err := fx.blobs.AllocatedBytes(node.NodeID)
+		if err != nil {
+			t.Fatalf("AllocatedBytes: %v", err)
+		}
+		limit := totalAlloc/2 + 4096
+		ev, err := NewEvictor(EvictorOptions{Store: fx.st, Blobs: fx.blobs, LimitBytes: limit})
+		if err != nil {
+			t.Fatalf("NewEvictor: %v", err)
+		}
+		ev.OnOpen(node.NodeID)
+		if err := ev.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer ev.Stop()
+
+		ev.Trigger(ChunkRef{NodeID: node.NodeID, ChunkIndex: 0})
+		ev.Trigger(ChunkRef{NodeID: node.NodeID, ChunkIndex: 1})
+
+		waitUntil(t, 5*time.Second, "background evictor settles <= limit after protected pass", func() bool {
+			cur, cErr := ev.CleanUnpinnedAllocatedBytes(ctx)
+			return cErr == nil && cur > 0 && cur <= limit
+		})
+		assertHasChunks(t, ctx, fx.blobs, node.NodeID, []bool{false, true})
+	})
+}
+
+func TestCacheWorker_ConcurrentStartStop(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	w := newCacheWorker()
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 15 {
+				_ = w.start(ctx, "race-worker", func(loopCtx context.Context) {
+					w.waitWakeOrDoneSince(loopCtx, w.seq())
+				})
+				w.wake()
+				w.stop(nil)
+			}
+		})
+	}
+	wg.Wait()
+	w.stop(nil)
 }

@@ -2592,20 +2592,38 @@ func TestStore_EvictionQueriesSubtreeAndMissingChunks(t *testing.T) {
 		t.Fatalf("update fOld chunk 0 ts: %v", err)
 	}
 
+	fUncached := seedEvictTestFile(t, st, nil, RootNodeID, "q-uncached", "uncached.bin", 4096, false)
+
 	cleanIDs, err := st.ListCleanUnpinnedCachedNodeIDs(ctx)
 	if err != nil {
 		t.Fatalf("ListCleanUnpinnedCachedNodeIDs: %v", err)
 	}
 	if len(cleanIDs) != 3 {
-		t.Fatalf("ListCleanUnpinnedCachedNodeIDs = %v, want 3 clean unpinned nodes", cleanIDs)
+		t.Fatalf("ListCleanUnpinnedCachedNodeIDs = %v, want 3 clean unpinned cached nodes", cleanIDs)
+	}
+
+	allClean, err := st.ListCleanUnpinnedNodes(ctx)
+	if err != nil {
+		t.Fatalf("ListCleanUnpinnedNodes: %v", err)
+	}
+	if len(allClean) != 4 {
+		t.Fatalf("ListCleanUnpinnedNodes len = %d, want 4 (including uncached %d)", len(allClean), fUncached.NodeID)
+	}
+
+	blobSizes, err := bs.AllocatedBlobSizes()
+	if err != nil {
+		t.Fatalf("AllocatedBlobSizes: %v", err)
+	}
+	if _, hasUncached := blobSizes[fUncached.NodeID]; hasUncached || blobSizes[fOld.NodeID] <= 0 {
+		t.Fatalf("AllocatedBlobSizes unexpected map: %v (fOld=%d fUncached=%d)", blobSizes, fOld.NodeID, fUncached.NodeID)
 	}
 
 	nodeCands, err := st.ListEvictableCleanUnpinnedNodes(ctx)
 	if err != nil {
 		t.Fatalf("ListEvictableCleanUnpinnedNodes: %v", err)
 	}
-	if len(nodeCands) != 2 || nodeCands[0].NodeID != fOld.NodeID || nodeCands[1].NodeID != fNew.NodeID {
-		t.Fatalf("ListEvictableCleanUnpinnedNodes = %+v, want [fOld(%d), fNew(%d)]", nodeCands, fOld.NodeID, fNew.NodeID)
+	if len(nodeCands) != 3 || nodeCands[0].NodeID != fUncached.NodeID || nodeCands[1].NodeID != fOld.NodeID || nodeCands[2].NodeID != fNew.NodeID {
+		t.Fatalf("ListEvictableCleanUnpinnedNodes = %+v, want [fUncached(%d), fOld(%d), fNew(%d)]", nodeCands, fUncached.NodeID, fOld.NodeID, fNew.NodeID)
 	}
 
 	chunkCands, err := st.ListEvictableCleanUnpinnedChunks(ctx)
@@ -2646,6 +2664,29 @@ func TestStore_EvictionQueriesSubtreeAndMissingChunks(t *testing.T) {
 	}
 	if len(subtree) != 3 || subtree[0].NodeID != pinDir.NodeID || subtree[1].NodeID != subDir.NodeID || subtree[2].NodeID != pinnedChild.NodeID {
 		t.Fatalf("ListSubtreeNodes = %+v, want [pinDir, subDir, pinnedChild]", subtree)
+	}
+
+	// Simulate WAL checkpoint failure after deleting fOld chunks: zero chunks remain,
+	// blob still exists on disk in AllocatedBlobSizes and remains evictable on retry.
+	simErr := errors.New("simulated checkpoint failure")
+	bs.SetEvictCheckpointHookForTest(func(id int64) error {
+		if id == fOld.NodeID {
+			return simErr
+		}
+		return nil
+	})
+	if _, evicted, evErr := bs.EvictCleanBlob(ctx, fOld.NodeID); !errors.Is(evErr, simErr) || evicted {
+		t.Fatalf("EvictCleanBlob(hook) = (evicted=%v, err=%v), want (false, simErr)", evicted, evErr)
+	}
+	bs.SetEvictCheckpointHookForTest(nil)
+	if has0, _ := bs.HasChunk(ctx, fOld.NodeID, 0); has0 {
+		t.Fatal("expected fOld chunks rows deleted after committed tx")
+	}
+	if sizesAfter, _ := bs.AllocatedBlobSizes(); sizesAfter[fOld.NodeID] <= 0 {
+		t.Fatalf("expected leftover fOld blob on disk in AllocatedBlobSizes, got %v", sizesAfter)
+	}
+	if freed, evicted, evErr := bs.EvictCleanBlob(ctx, fOld.NodeID); evErr != nil || !evicted || freed <= 0 {
+		t.Fatalf("retry EvictCleanBlob(leftover) = (%d, %v, %v), want (>0, true, nil)", freed, evicted, evErr)
 	}
 }
 

@@ -73,6 +73,7 @@ type BlobStore struct {
 	faultBeforeCleanOverwriteCheckpoint func(nodeID, chunkIndex int64) error
 	faultBeforeReconcileCheckpoint      func(ctx context.Context) error
 	faultBeforeWriteSync                func(nodeID, chunkIndex int64) error
+	faultBeforeEvictCheckpoint          func(nodeID int64) error
 	writeAtFn                           func(f *os.File, data []byte, offset int64) error
 	onSyncDir                           func(dir string)
 	onSyncDirErr                        func(dir string) error
@@ -83,6 +84,14 @@ type BlobStore struct {
 func (b *BlobStore) SetWriteFailureHookForTest(fn func(nodeID, chunkIndex int64) error) {
 	b.reconcileMu.Lock()
 	b.faultBeforeWriteSync = fn
+	b.reconcileMu.Unlock()
+}
+
+// SetEvictCheckpointHookForTest registers an optional hook invoked inside
+// EvictCleanBlobIf after committing chunks deletion and before WAL checkpoint.
+func (b *BlobStore) SetEvictCheckpointHookForTest(fn func(nodeID int64) error) {
+	b.reconcileMu.Lock()
+	b.faultBeforeEvictCheckpoint = fn
 	b.reconcileMu.Unlock()
 }
 
@@ -883,6 +892,14 @@ func (b *BlobStore) EvictCleanBlobIf(ctx context.Context, nodeID int64, allowEvi
 	if err := tx.Commit(); err != nil {
 		return 0, false, fmt.Errorf("commit evict blob for node %d: %w", nodeID, err)
 	}
+	b.reconcileMu.RLock()
+	evictHook := b.faultBeforeEvictCheckpoint
+	b.reconcileMu.RUnlock()
+	if evictHook != nil {
+		if err := evictHook(nodeID); err != nil {
+			return 0, false, err
+		}
+	}
 	if err := checkpointWALFull(ctx, b.store.Writer()); err != nil {
 		return 0, false, err
 	}
@@ -962,18 +979,15 @@ func (b *BlobStore) AllocatedBytes(nodeID int64) (int64, error) {
 	return bytesAlloc, err
 }
 
-// TotalAllocatedBytes sums st_blocks * 512 across all valid blob files in
-// blobsDir (INV-STORE-03).
-func (b *BlobStore) TotalAllocatedBytes() (int64, error) {
+func (b *BlobStore) forEachAllocatedBlob(fn func(nodeID, allocBytes int64)) error {
 	b.reconcileMu.RLock()
 	defer b.reconcileMu.RUnlock()
 
 	entries, err := os.ReadDir(b.dir)
 	if err != nil {
-		return 0, fmt.Errorf("read blobs dir: %w", err)
+		return fmt.Errorf("read blobs dir: %w", err)
 	}
 
-	var total int64
 	for _, de := range entries {
 		nodeID, ok := parseStrictBlobID(de.Name())
 		if !ok || nodeID <= RootNodeID {
@@ -984,11 +998,35 @@ func (b *BlobStore) TotalAllocatedBytes() (int64, error) {
 			if errors.Is(err, unix.ENOENT) {
 				continue
 			}
-			return 0, fmt.Errorf("lstat blob %s: %w", de.Name(), err)
+			return fmt.Errorf("lstat blob %s: %w", de.Name(), err)
 		}
 		if st.Mode&unix.S_IFMT == unix.S_IFREG {
-			total += st.Blocks * 512
+			fn(nodeID, st.Blocks*512)
 		}
+	}
+	return nil
+}
+
+// AllocatedBlobSizes returns allocated disk bytes (st_blocks * 512) for all
+// valid regular blob files currently present in blobsDir (INV-STORE-03).
+func (b *BlobStore) AllocatedBlobSizes() (map[int64]int64, error) {
+	sizes := make(map[int64]int64)
+	if err := b.forEachAllocatedBlob(func(nodeID, allocBytes int64) {
+		sizes[nodeID] = allocBytes
+	}); err != nil {
+		return nil, err
+	}
+	return sizes, nil
+}
+
+// TotalAllocatedBytes sums st_blocks * 512 across all valid blob files in
+// blobsDir (INV-STORE-03).
+func (b *BlobStore) TotalAllocatedBytes() (int64, error) {
+	var total int64
+	if err := b.forEachAllocatedBlob(func(_, allocBytes int64) {
+		total += allocBytes
+	}); err != nil {
+		return 0, err
 	}
 	return total, nil
 }

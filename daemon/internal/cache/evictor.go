@@ -19,11 +19,12 @@ type ChunkRef struct {
 
 // EvictionStats reports allocated clean unpinned usage and reclaimed items from an Evict pass.
 type EvictionStats struct {
-	BeforeBytes   int64
-	AfterBytes    int64
-	EvictedBlobs  int
-	PunchedChunks int
-	FreedBytes    int64
+	BeforeBytes      int64
+	AfterBytes       int64
+	EvictedBlobs     int
+	PunchedChunks    int
+	SkippedProtected int
+	FreedBytes       int64
 }
 
 // EvictorOptions configures the bounded LRU cache Evictor.
@@ -145,23 +146,27 @@ func (e *Evictor) isStillClosedAtEpoch(nodeID int64, epoch uint64) bool {
 	return e.openCounts[nodeID] == 0 && e.openEpoch[nodeID] == epoch
 }
 
-// CleanUnpinnedAllocatedBytes sums st_blocks * 512 strictly across clean,
-// unpinned, non-directory, non-stub cached files (INV-STORE-03).
+// CleanUnpinnedAllocatedBytes sums st_blocks * 512 strictly across active clean,
+// unpinned, non-directory, non-stub files that have allocated blobs on disk
+// (INV-STORE-03), including leftover zero-chunk blobs from interrupted eviction.
 func (e *Evictor) CleanUnpinnedAllocatedBytes(ctx context.Context) (int64, error) {
 	if ctx == nil {
 		return 0, errors.New("clean unpinned allocated bytes: context must not be nil")
 	}
-	nodeIDs, err := e.store.ListCleanUnpinnedCachedNodeIDs(ctx)
+	nodes, err := e.store.ListCleanUnpinnedNodes(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if len(nodes) == 0 {
+		return 0, nil
+	}
+	sizes, err := e.blobs.AllocatedBlobSizes()
 	if err != nil {
 		return 0, err
 	}
 	var total int64
-	for _, id := range nodeIDs {
-		alloc, allocErr := e.blobs.AllocatedBytes(id)
-		if allocErr != nil {
-			return 0, allocErr
-		}
-		total += alloc
+	for _, n := range nodes {
+		total += sizes[n.NodeID]
 	}
 	return total, nil
 }
@@ -233,6 +238,10 @@ func (e *Evictor) accountReclaimedAndCheckLimit(ctx context.Context, limit, free
 }
 
 func (e *Evictor) evictClosedBlobsLocked(ctx context.Context, limit, curBytes int64, stats *EvictionStats) (int64, error) {
+	sizes, err := e.blobs.AllocatedBlobSizes()
+	if err != nil {
+		return curBytes, err
+	}
 	cands, err := e.store.ListEvictableCleanUnpinnedNodes(ctx)
 	if err != nil {
 		return curBytes, err
@@ -241,6 +250,9 @@ func (e *Evictor) evictClosedBlobsLocked(ctx context.Context, limit, curBytes in
 	for _, cand := range cands {
 		if err := ctx.Err(); err != nil {
 			return curBytes, err
+		}
+		if alloc, onDisk := sizes[cand.NodeID]; !onDisk || alloc <= 0 {
+			continue
 		}
 		epoch, closed := e.closedEpochSnapshot(cand.NodeID)
 		if !closed {
@@ -282,6 +294,7 @@ func (e *Evictor) punchOpenFileChunksLocked(
 			return curBytes, err
 		}
 		if _, protected := protectSet[ChunkRef{NodeID: c.NodeID, ChunkIndex: c.ChunkIndex}]; protected {
+			stats.SkippedProtected++
 			continue
 		}
 		beforeAlloc, allocErr := e.blobs.AllocatedBytes(c.NodeID)
@@ -351,9 +364,14 @@ func (e *Evictor) drainProtect() []ChunkRef {
 func (e *Evictor) run(ctx context.Context) {
 	for {
 		seq := e.worker.seq()
-		refs := e.drainProtect()
-		if _, err := e.Evict(ctx, refs...); err != nil && ctx.Err() == nil {
+		protect := e.drainProtect()
+		stats, err := e.Evict(ctx, protect...)
+		if err != nil && ctx.Err() == nil {
 			e.logger.Warn("cache eviction failed", "error", err)
+		}
+		if err == nil && stats.SkippedProtected > 0 && stats.AfterBytes > e.LimitBytes() &&
+			(len(protect) > 0 || stats.EvictedBlobs > 0 || stats.PunchedChunks > 0 || e.worker.seq() != seq) {
+			continue
 		}
 		if !e.worker.waitWakeOrDoneSince(ctx, seq) {
 			return

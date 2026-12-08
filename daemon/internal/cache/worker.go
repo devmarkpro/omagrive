@@ -29,12 +29,15 @@ func validateCacheDeps(ctor string, st *store.Store, blobs *store.BlobStore, log
 }
 
 type cacheWorker struct {
-	mu      sync.Mutex
-	started bool
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
-	wakeCh  chan struct{}
-	wakeSeq uint64
+	mu       sync.Mutex
+	started  bool
+	stopping bool
+	cancel   context.CancelFunc
+	loopDone chan struct{}
+	stopDone chan struct{}
+	wg       sync.WaitGroup
+	wakeCh   chan struct{}
+	wakeSeq  uint64
 }
 
 func newCacheWorker() *cacheWorker {
@@ -47,13 +50,16 @@ func (w *cacheWorker) start(ctx context.Context, name string, loop func(context.
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.started {
-		return fmt.Errorf("%s already started", name)
+	if w.started || w.stopping {
+		return fmt.Errorf("%s already started or stopping", name)
 	}
 	workerCtx, cancel := context.WithCancel(ctx)
+	loopDone := make(chan struct{})
 	w.cancel = cancel
+	w.loopDone = loopDone
 	w.started = true
 	w.wg.Go(func() {
+		defer close(loopDone)
 		loop(workerCtx)
 	})
 	return nil
@@ -65,9 +71,19 @@ func (w *cacheWorker) stop(beforeCancel func()) {
 		w.mu.Unlock()
 		return
 	}
+	if w.stopping {
+		sd := w.stopDone
+		w.mu.Unlock()
+		if sd != nil {
+			<-sd
+		}
+		return
+	}
+	w.stopping = true
 	cancel := w.cancel
-	w.cancel = nil
-	w.started = false
+	ld := w.loopDone
+	sd := make(chan struct{})
+	w.stopDone = sd
 	w.mu.Unlock()
 
 	if beforeCancel != nil {
@@ -76,7 +92,19 @@ func (w *cacheWorker) stop(beforeCancel func()) {
 	if cancel != nil {
 		cancel()
 	}
+	if ld != nil {
+		<-ld
+	}
 	w.wg.Wait()
+
+	w.mu.Lock()
+	w.started = false
+	w.stopping = false
+	w.cancel = nil
+	w.loopDone = nil
+	w.stopDone = nil
+	w.mu.Unlock()
+	close(sd)
 }
 
 func (w *cacheWorker) wake() {

@@ -43,6 +43,7 @@ type daemonHooks struct {
 	initialCrawlRetryBase   time.Duration
 	initialCrawlRetryMax    time.Duration
 	cacheLimitBytes         int64
+	diskGuard               *cache.DiskGuard
 	onMounted               func(mountpoint string)
 	onCacheReady            func(ev *cache.Evictor, hy *cache.Hydrator)
 	onInitialCrawlDone      func(drive.CrawlResult, error)
@@ -228,6 +229,7 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 		retryBase               = 5 * time.Second
 		retryMax                = 60 * time.Second
 		cacheLimit              = cfg.CacheLimitBytes
+		diskGuard               *cache.DiskGuard
 		onMounted               func(string)
 		onCacheReady            func(*cache.Evictor, *cache.Hydrator)
 		onInitialCrawlDone      func(drive.CrawlResult, error)
@@ -240,6 +242,7 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 		httpClient = hooks.httpClient
 		accessFlushPeriod = hooks.accessFlushPeriod
 		offlineBase = hooks.offlineBase
+		diskGuard = hooks.diskGuard
 		if hooks.cacheLimitBytes > 0 {
 			cacheLimit = hooks.cacheLimitBytes
 		}
@@ -294,7 +297,9 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 		return fmt.Errorf("initialize drive client: %s", scrubErr(err, creds.ClientSecret, tok.AccessToken, tok.RefreshToken))
 	}
 
-	diskGuard := cache.NewDiskGuard(cache.DiskGuardOptions{})
+	if diskGuard == nil {
+		diskGuard = cache.NewDiskGuard(cache.DiskGuardOptions{})
+	}
 	evictor, err := cache.NewEvictor(cache.EvictorOptions{
 		Store:      st,
 		Blobs:      blobs,

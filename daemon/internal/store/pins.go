@@ -265,20 +265,31 @@ func queryEvictable[T any](
 	)
 }
 
-// ListEvictableCleanUnpinnedNodes returns clean, unpinned, non-trashed, non-dir,
-// non-stub files with cached chunks and no pending non-trash upload_queue ops,
-// ordered least-recently-accessed first.
-func (s *Store) ListEvictableCleanUnpinnedNodes(ctx context.Context) ([]EvictionNodeCandidate, error) {
+func (s *Store) listCleanNodesByFilter(ctx context.Context, op, whereClause string) ([]EvictionNodeCandidate, error) {
 	sqlQuery := `SELECT n.node_id, n.last_accessed
 		FROM nodes n
-		WHERE ` + evictableCleanUnpinnedFileFilter + `
-			AND EXISTS(SELECT 1 FROM chunks c WHERE c.node_id = n.node_id)
+		WHERE ` + whereClause + `
 		ORDER BY n.last_accessed ASC, n.node_id ASC`
-	return queryEvictable(ctx, s, "list evictable clean unpinned nodes", sqlQuery, func(r rowScanner) (EvictionNodeCandidate, error) {
+	return queryEvictable(ctx, s, op, sqlQuery, func(r rowScanner) (EvictionNodeCandidate, error) {
 		var c EvictionNodeCandidate
 		err := r.Scan(&c.NodeID, &c.LastAccessed)
 		return c, err
 	})
+}
+
+// ListCleanUnpinnedNodes returns active, clean, unpinned, non-directory,
+// non-stub files ordered least-recently-accessed first, regardless of whether
+// SQLite chunks rows still remain (to capture post-failure leftover blobs).
+func (s *Store) ListCleanUnpinnedNodes(ctx context.Context) ([]EvictionNodeCandidate, error) {
+	return s.listCleanNodesByFilter(ctx, "list clean unpinned nodes", cleanUnpinnedFileFilter)
+}
+
+// ListEvictableCleanUnpinnedNodes returns clean, unpinned, non-trashed, non-dir,
+// non-stub files with no pending non-trash upload_queue ops, ordered
+// least-recently-accessed first (including zero-chunk nodes whose blob file may
+// still exist on disk).
+func (s *Store) ListEvictableCleanUnpinnedNodes(ctx context.Context) ([]EvictionNodeCandidate, error) {
+	return s.listCleanNodesByFilter(ctx, "list evictable clean unpinned nodes", evictableCleanUnpinnedFileFilter)
 }
 
 // ListEvictableCleanUnpinnedChunks returns cached chunks belonging to clean,

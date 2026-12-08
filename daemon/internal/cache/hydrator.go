@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/devmarkpro/omagrive/daemon/internal/auth"
+	"github.com/devmarkpro/omagrive/daemon/internal/config"
 	"github.com/devmarkpro/omagrive/daemon/internal/drive"
 	"github.com/devmarkpro/omagrive/daemon/internal/fetch"
 	"github.com/devmarkpro/omagrive/daemon/internal/store"
@@ -56,6 +57,28 @@ type HydratorOptions struct {
 	LowDiskRetryInterval time.Duration
 }
 
+type hydrationStamp struct {
+	generation       int64
+	remoteRevisionID string
+	remoteMD5        string
+	size             int64
+}
+
+type deferredFileState struct {
+	stamp     hydrationStamp
+	failCount int
+	retryAt   time.Time
+}
+
+func stampForNode(n store.Node) hydrationStamp {
+	return hydrationStamp{
+		generation:       n.Generation,
+		remoteRevisionID: n.RemoteRevisionID,
+		remoteMD5:        n.RemoteMD5,
+		size:             n.Size,
+	}
+}
+
 // Hydrator downloads effectively pinned files in the background at
 // PriorityBackground while respecting pause, auth, offline backoff, and free-disk
 // low-water guards (INV-DATA-04).
@@ -70,11 +93,11 @@ type Hydrator struct {
 
 	worker *cacheWorker
 
-	mu            sync.Mutex
-	paused        bool
-	status        HydrationStatus
-	skippedAccess map[int64]int64
-	passCancel    context.CancelFunc
+	mu         sync.Mutex
+	paused     bool
+	status     HydrationStatus
+	deferred   map[int64]deferredFileState
+	passCancel context.CancelFunc
 }
 
 func positiveOrDefault(d, fallback time.Duration) time.Duration {
@@ -113,7 +136,7 @@ func NewHydrator(opts HydratorOptions) (*Hydrator, error) {
 		offlineRetryMax:      offlineMax,
 		lowDiskRetryInterval: positiveOrDefault(opts.LowDiskRetryInterval, defaultLowDiskRetryInterval),
 		worker:               newCacheWorker(),
-		skippedAccess:        make(map[int64]int64),
+		deferred:             make(map[int64]deferredFileState),
 		status:               HydrationStatus{State: HydrationIdle},
 	}, nil
 }
@@ -136,10 +159,10 @@ func (h *Hydrator) Stop() {
 	})
 }
 
-// Notify clears per-pass access skips and wakes the hydrator loop to re-scan effectively pinned files.
+// Notify clears per-file deferrals and wakes the hydrator loop to re-scan effectively pinned files.
 func (h *Hydrator) Notify() {
 	h.mu.Lock()
-	clear(h.skippedAccess)
+	clear(h.deferred)
 	h.mu.Unlock()
 	h.worker.wake()
 }
@@ -237,7 +260,7 @@ func (h *Hydrator) run(ctx context.Context) {
 			continue
 		}
 
-		todo, hydratedCount, scanErr := h.scanPinnedFiles(ctx, avail)
+		scan, scanErr := h.scanPinnedFiles(ctx, avail)
 		if scanErr != nil {
 			if ctx.Err() != nil {
 				return
@@ -249,15 +272,22 @@ func (h *Hydrator) run(ctx context.Context) {
 			offlineDelay = min(offlineDelay*2, h.offlineRetryMax)
 			continue
 		}
-		if len(todo) == 0 {
+		if len(scan.todo) == 0 {
 			offlineDelay = h.offlineRetryBase
 			h.setStatus(func(st *HydrationStatus) {
 				st.State = HydrationIdle
 				st.ErrorCode = ""
 				st.AvailableBytes = avail
-				st.HydratedFiles = hydratedCount
-				st.PendingFiles = 0
+				st.HydratedFiles = scan.hydratedCount
+				st.PendingFiles = scan.deferredCount
 			})
+			if scan.deferredCount > 0 {
+				waitDur := max(time.Until(scan.earliestRetryAt), time.Millisecond)
+				if !h.worker.waitIntervalOrWakeSince(ctx, waitDur, passSeq) {
+					return
+				}
+				continue
+			}
 			if !h.worker.waitWakeOrDoneSince(ctx, passSeq) {
 				return
 			}
@@ -268,62 +298,124 @@ func (h *Hydrator) run(ctx context.Context) {
 			st.State = HydrationHydrating
 			st.ErrorCode = ""
 			st.AvailableBytes = avail
-			st.HydratedFiles = hydratedCount
-			st.PendingFiles = len(todo)
+			st.HydratedFiles = scan.hydratedCount
+			st.PendingFiles = len(scan.todo) + scan.deferredCount
 		})
 
-		offlineDelay = h.hydrateBatch(ctx, passSeq, todo, hydratedCount, offlineDelay)
+		offlineDelay = h.hydrateBatch(ctx, passSeq, scan.todo, scan.hydratedCount, scan.deferredCount, offlineDelay)
 	}
 }
 
-func (h *Hydrator) isAccessSkipped(nodeID, gen int64) bool {
+func (h *Hydrator) clearDeferred(nodeID int64) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	skippedGen, ok := h.skippedAccess[nodeID]
-	return ok && skippedGen == gen
-}
-
-func (h *Hydrator) markAccessSkipped(nodeID, gen int64) {
-	h.mu.Lock()
-	h.skippedAccess[nodeID] = gen
+	delete(h.deferred, nodeID)
 	h.mu.Unlock()
 }
 
-func (h *Hydrator) scanPinnedFiles(ctx context.Context, avail int64) (todo []store.Node, hydratedCount int, err error) {
+func (h *Hydrator) deferFile(file store.Node) {
+	st := stampForNode(file)
+	now := time.Now()
+	h.mu.Lock()
+	prev := h.deferred[file.NodeID]
+	failCount := 1
+	if prev.stamp == st {
+		failCount = prev.failCount + 1
+	}
+	shift := min(failCount-1, 10)
+	delay := min(h.offlineRetryBase<<shift, h.offlineRetryMax)
+	h.deferred[file.NodeID] = deferredFileState{
+		stamp:     st,
+		failCount: failCount,
+		retryAt:   now.Add(delay),
+	}
+	h.mu.Unlock()
+}
+
+type pinnedScanResult struct {
+	todo            []store.Node
+	hydratedCount   int
+	deferredCount   int
+	earliestRetryAt time.Time
+}
+
+func (h *Hydrator) scanPinnedFiles(ctx context.Context, avail int64) (pinnedScanResult, error) {
 	pinnedFiles, err := h.store.ListEffectivelyPinnedFiles(ctx)
 	if err != nil {
-		return nil, 0, err
+		return pinnedScanResult{}, err
 	}
+
+	var res pinnedScanResult
+	seen := make(map[int64]struct{}, len(pinnedFiles))
+	var clearIDs []int64
+	var candidates []store.Node
+
 	for _, f := range pinnedFiles {
-		if f.Dirty || f.DriveID == nil || strings.TrimSpace(*f.DriveID) == "" {
-			continue
-		}
-		if !f.CanDownload || h.isAccessSkipped(f.NodeID, f.Generation) {
+		seen[f.NodeID] = struct{}{}
+		if f.Dirty || f.DriveID == nil || strings.TrimSpace(*f.DriveID) == "" || !f.CanDownload {
+			clearIDs = append(clearIDs, f.NodeID)
 			continue
 		}
 		if f.Size <= 0 {
-			hydratedCount++
+			clearIDs = append(clearIDs, f.NodeID)
+			res.hydratedCount++
 			continue
 		}
 		missing, mErr := h.blobs.ListMissingChunkIndices(ctx, f.NodeID, f.Size)
 		if mErr != nil {
-			return nil, 0, mErr
+			return pinnedScanResult{}, mErr
 		}
 		if len(missing) == 0 {
-			hydratedCount++
+			clearIDs = append(clearIDs, f.NodeID)
+			res.hydratedCount++
 			continue
 		}
-		todo = append(todo, f)
+		candidates = append(candidates, f)
 	}
+
+	now := time.Now()
+	h.mu.Lock()
+	for _, id := range clearIDs {
+		delete(h.deferred, id)
+	}
+	for id := range h.deferred {
+		if _, ok := seen[id]; !ok {
+			delete(h.deferred, id)
+		}
+	}
+	for _, f := range candidates {
+		d, ok := h.deferred[f.NodeID]
+		if ok && d.stamp == stampForNode(f) && now.Before(d.retryAt) {
+			res.deferredCount++
+			if res.earliestRetryAt.IsZero() || d.retryAt.Before(res.earliestRetryAt) {
+				res.earliestRetryAt = d.retryAt
+			}
+			continue
+		}
+		if ok && d.stamp != stampForNode(f) {
+			delete(h.deferred, f.NodeID)
+		}
+		res.todo = append(res.todo, f)
+	}
+	h.mu.Unlock()
+
 	h.setStatus(func(st *HydrationStatus) {
 		st.AvailableBytes = avail
-		st.HydratedFiles = hydratedCount
-		st.PendingFiles = len(todo)
+		st.HydratedFiles = res.hydratedCount
+		st.PendingFiles = len(res.todo) + res.deferredCount
 	})
-	return todo, hydratedCount, nil
+	return res, nil
 }
 
-func (h *Hydrator) hydrateBatch(ctx context.Context, passSeq uint64, todo []store.Node, hydratedCount int, offlineDelay time.Duration) time.Duration {
+func isGlobalHydrationError(err error) bool {
+	return errors.Is(err, ErrLowDiskSpace) ||
+		errors.Is(err, syscall.ENOSPC) ||
+		errors.Is(err, auth.ErrAuthRequired) ||
+		errors.Is(err, auth.ErrAccountMismatch) ||
+		errors.Is(err, drive.ErrOffline) ||
+		drive.IsNetworkError(err)
+}
+
+func (h *Hydrator) hydrateBatch(ctx context.Context, passSeq uint64, todo []store.Node, hydratedCount, deferredCount int, offlineDelay time.Duration) time.Duration {
 	passCtx, endPass := h.beginPassCtx(ctx)
 	defer endPass()
 
@@ -354,8 +446,9 @@ func (h *Hydrator) hydrateBatch(ctx context.Context, passSeq uint64, todo []stor
 
 		err := h.fetcher.HydrateFile(passCtx, file, preChunkCheck)
 		if err == nil {
+			h.clearDeferred(file.NodeID)
 			hydratedCount++
-			pending := len(todo) - (i + 1)
+			pending := len(todo) - (i + 1) + deferredCount
 			h.setStatus(func(st *HydrationStatus) {
 				st.HydratedFiles = hydratedCount
 				st.PendingFiles = pending
@@ -367,21 +460,21 @@ func (h *Hydrator) hydrateBatch(ctx context.Context, passSeq uint64, todo []stor
 		if h.isPaused() || errors.Is(err, errHydrationPaused) || ctx.Err() != nil {
 			return offlineDelay
 		}
-		if errors.Is(err, syscall.EACCES) {
-			h.logger.Warn("skipping non-downloadable pinned file", "node_id", file.NodeID, "error", err)
-			h.markAccessSkipped(file.NodeID, file.Generation)
-			continue
+		if isGlobalHydrationError(err) {
+			endPass()
+			return h.handleGlobalHydrationError(ctx, passSeq, err, offlineDelay)
 		}
-		if errors.Is(err, store.ErrDirtyNode) {
-			continue
-		}
-		endPass()
-		return h.handleHydrationError(ctx, passSeq, file.NodeID, err, offlineDelay)
+
+		// File-local failure: record per-file backoff deferral and continue remaining files.
+		h.logger.Warn("deferring pinned file after file-local hydration failure", "node_id", file.NodeID, "error", config.RedactString(err.Error()))
+		h.deferFile(file)
+		deferredCount++
+		offlineDelay = h.offlineRetryBase
 	}
 	return offlineDelay
 }
 
-func (h *Hydrator) handleHydrationError(ctx context.Context, passSeq uint64, nodeID int64, err error, offlineDelay time.Duration) time.Duration {
+func (h *Hydrator) handleGlobalHydrationError(ctx context.Context, passSeq uint64, err error, offlineDelay time.Duration) time.Duration {
 	if h.isPaused() || ctx.Err() != nil {
 		return offlineDelay
 	}
@@ -406,20 +499,11 @@ func (h *Hydrator) handleHydrationError(ctx context.Context, passSeq uint64, nod
 		h.worker.waitWakeOrDoneSince(ctx, passSeq)
 		return offlineDelay
 
-	case errors.Is(err, drive.ErrOffline) || drive.IsNetworkError(err):
+	default:
 		h.setStatus(func(st *HydrationStatus) {
 			st.State = HydrationOffline
 			st.ErrorCode = "OFFLINE"
 		})
-		h.worker.waitIntervalOrWakeSince(ctx, offlineDelay, passSeq)
-		return min(offlineDelay*2, h.offlineRetryMax)
-
-	case errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrStaleNodeVersion):
-		h.logger.Debug("hydration metadata changed; restarting pass", "node_id", nodeID, "error", err)
-		return offlineDelay
-
-	default:
-		h.logger.Warn("pin hydration failed", "node_id", nodeID, "error", err)
 		h.worker.waitIntervalOrWakeSince(ctx, offlineDelay, passSeq)
 		return min(offlineDelay*2, h.offlineRetryMax)
 	}

@@ -627,6 +627,9 @@ func TestFUSE_PinnedHydrationAndStreamingEviction(t *testing.T) {
 	seedAuthenticatedAccount(t, paths, acctID, "m2@example.com")
 
 	const streamLimit int64 = 6 * 1024 * 1024
+	mockDG := cache.NewDiskGuard(cache.DiskGuardOptions{
+		StatfsFn: func(string) (int64, error) { return 10 * 1024 * 1024 * 1024, nil },
+	})
 
 	// Phase 1: Initial crawl populates SQLite metadata for all files.
 	ctx1, cancel1 := context.WithCancel(context.Background())
@@ -635,6 +638,7 @@ func TestFUSE_PinnedHydrationAndStreamingEviction(t *testing.T) {
 		driveEndpoint:     srv.URL,
 		httpClient:        srv.Client(),
 		cacheLimitBytes:   streamLimit,
+		diskGuard:         mockDG,
 		accessFlushPeriod: 35 * time.Millisecond,
 	})
 	waitDaemonMounted(t, h1, mounted1)
@@ -671,6 +675,7 @@ func TestFUSE_PinnedHydrationAndStreamingEviction(t *testing.T) {
 		driveEndpoint:     srv.URL,
 		httpClient:        srv.Client(),
 		cacheLimitBytes:   streamLimit,
+		diskGuard:         mockDG,
 		accessFlushPeriod: 35 * time.Millisecond,
 		onCacheReady: func(ev *cache.Evictor, hy *cache.Hydrator) {
 			evCh <- ev
@@ -776,6 +781,7 @@ func TestFUSE_PinnedHydrationAndStreamingEviction(t *testing.T) {
 	h3, mounted3, _ := startTestDaemon(t, ctx3, cancel3, mountDir, &daemonHooks{
 		driveEndpoint:   srv.URL,
 		cacheLimitBytes: streamLimit,
+		diskGuard:       mockDG,
 	})
 	waitDaemonMounted(t, h3, mounted3)
 

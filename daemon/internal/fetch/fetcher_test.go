@@ -917,13 +917,17 @@ func TestFetcher_InteractivePromotesQueuedBackgroundFlight(t *testing.T) {
 	var mu sync.Mutex
 	var downloadOrder []string
 
-	dl := stubRangeDownloader(func(_ context.Context, driveID string, start, end int64) ([]byte, error) {
+	dl := stubRangeDownloader(func(dlCtx context.Context, driveID string, start, end int64) ([]byte, error) {
 		mu.Lock()
 		downloadOrder = append(downloadOrder, driveID)
 		mu.Unlock()
 		if driveID == "drv-p0" {
 			close(started0)
-			<-gate0
+			select {
+			case <-gate0:
+			case <-dlCtx.Done():
+				return nil, dlCtx.Err()
+			}
 		}
 		return deterministicBytes(3, start, end-start+1), nil
 	})
@@ -937,30 +941,37 @@ func TestFetcher_InteractivePromotesQueuedBackgroundFlight(t *testing.T) {
 	n1 := seedRemoteFile(t, st, "drv-p1", "p1.bin", 64, true, true)
 	n2 := seedRemoteFile(t, st, "drv-p2", "p2.bin", 64, true, true)
 
+	waitSemQ := func(desc string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			f.sem.mu.Lock()
+			ok := cond()
+			f.sem.mu.Unlock()
+			if ok {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+
 	errCh := make(chan error, 4)
 	go func() { errCh <- f.HydrateFile(context.Background(), n0, nil) }()
-	<-started0
-	go func() { errCh <- f.HydrateFile(context.Background(), n1, nil) }()
-	go func() { errCh <- f.HydrateFile(context.Background(), n2, nil) }()
+	select {
+	case <-started0:
+	case <-time.After(2 * time.Second):
+		t.Fatal("drv-p0 download did not start")
+	}
 
-	// Wait until both p1 and p2 background flights are parked behind p0.
+	// Enqueue p1 first and wait until it is visibly parked in backgroundQ before spawning p2.
+	go func() { errCh <- f.HydrateFile(context.Background(), n1, nil) }()
 	waitForFlightWaiters(t, f, chunkKey{nodeID: n1.NodeID, chunkIndex: 0}, 1)
+	waitSemQ("backgroundQ == 1 (p1 parked)", func() bool { return len(f.sem.backgroundQ) == 1 })
+
+	go func() { errCh <- f.HydrateFile(context.Background(), n2, nil) }()
 	waitForFlightWaiters(t, f, chunkKey{nodeID: n2.NodeID, chunkIndex: 0}, 1)
-	deadline := time.Now().Add(2 * time.Second)
-	parked := false
-	for time.Now().Before(deadline) {
-		f.sem.mu.Lock()
-		nBG := len(f.sem.backgroundQ)
-		f.sem.mu.Unlock()
-		if nBG == 2 {
-			parked = true
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
-	if !parked {
-		t.Fatal("timed out waiting for backgroundQ == 2")
-	}
+	waitSemQ("backgroundQ == 2 (p1 and p2 parked)", func() bool { return len(f.sem.backgroundQ) == 2 })
 
 	// Interactive ReadAt joins queued background flight for n2 -> promotes n2 ahead of n1!
 	go func() {
@@ -969,6 +980,7 @@ func TestFetcher_InteractivePromotesQueuedBackgroundFlight(t *testing.T) {
 		errCh <- rErr
 	}()
 	waitForFlightWaiters(t, f, chunkKey{nodeID: n2.NodeID, chunkIndex: 0}, 2)
+	waitSemQ("interactiveQ == 1 (p2 promoted)", func() bool { return len(f.sem.interactiveQ) == 1 })
 
 	close(gate0)
 	for i := range 4 {
