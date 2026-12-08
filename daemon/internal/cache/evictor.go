@@ -237,12 +237,20 @@ func (e *Evictor) accountReclaimedAndCheckLimit(ctx context.Context, limit, free
 	return actual <= limit, nil
 }
 
-func (e *Evictor) evictClosedBlobsLocked(ctx context.Context, limit, curBytes int64, stats *EvictionStats) (int64, error) {
+func (e *Evictor) evictableAllocatedNodes(ctx context.Context) ([]store.EvictionNodeCandidate, map[int64]int64, error) {
 	sizes, err := e.blobs.AllocatedBlobSizes()
 	if err != nil {
-		return curBytes, err
+		return nil, nil, err
 	}
 	cands, err := e.store.ListEvictableCleanUnpinnedNodes(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cands, sizes, nil
+}
+
+func (e *Evictor) evictClosedBlobsLocked(ctx context.Context, limit, curBytes int64, stats *EvictionStats) (int64, error) {
+	cands, sizes, err := e.evictableAllocatedNodes(ctx)
 	if err != nil {
 		return curBytes, err
 	}
@@ -278,6 +286,53 @@ func (e *Evictor) evictClosedBlobsLocked(ctx context.Context, limit, curBytes in
 	return curBytes, nil
 }
 
+func (e *Evictor) reclaimOpenZeroChunkBlobsLocked(
+	ctx context.Context,
+	limit, curBytes int64,
+	chunks []store.EvictionChunkCandidate,
+	stats *EvictionStats,
+) (int64, bool, error) {
+	cands, sizes, err := e.evictableAllocatedNodes(ctx)
+	if err != nil {
+		return curBytes, false, err
+	}
+	hasChunks := make(map[int64]struct{}, len(chunks))
+	for _, c := range chunks {
+		hasChunks[c.NodeID] = struct{}{}
+	}
+
+	estBytes := curBytes
+	reclaimedAny := false
+	for _, cand := range cands {
+		if err := ctx.Err(); err != nil {
+			return curBytes, false, err
+		}
+		if _, hasChunk := hasChunks[cand.NodeID]; hasChunk || sizes[cand.NodeID] <= 0 {
+			continue
+		}
+		freed, reclaimed, rErr := e.blobs.ReclaimCleanZeroChunkBlob(ctx, cand.NodeID)
+		if rErr != nil {
+			return curBytes, false, rErr
+		}
+		if !reclaimed || freed <= 0 {
+			continue
+		}
+		reclaimedAny = true
+		stats.EvictedBlobs++
+		if done, mErr := e.accountReclaimedAndCheckLimit(ctx, limit, freed, &curBytes, &estBytes, stats); mErr != nil || done {
+			return curBytes, done, mErr
+		}
+	}
+	if reclaimedAny {
+		curBytes, err = e.CleanUnpinnedAllocatedBytes(ctx)
+		if err != nil {
+			return curBytes, false, err
+		}
+		return curBytes, curBytes <= limit, nil
+	}
+	return curBytes, false, nil
+}
+
 func (e *Evictor) punchOpenFileChunksLocked(
 	ctx context.Context,
 	limit, curBytes int64,
@@ -288,6 +343,11 @@ func (e *Evictor) punchOpenFileChunksLocked(
 	if err != nil {
 		return curBytes, err
 	}
+	curBytes, done, err := e.reclaimOpenZeroChunkBlobsLocked(ctx, limit, curBytes, chunks, stats)
+	if err != nil || done {
+		return curBytes, err
+	}
+
 	estBytes := curBytes
 	for _, c := range chunks {
 		if err := ctx.Err(); err != nil {

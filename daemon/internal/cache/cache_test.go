@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"encoding/hex"
@@ -993,6 +994,27 @@ func TestHydrator_FileLocalDeferralContinuesBatch(t *testing.T) {
 	assertHasChunks(t, ctx, fx.blobs, badNode.NodeID, []bool{true})
 }
 
+func triggerLeftoverZeroChunkBlob(t *testing.T, ctx context.Context, fx *cacheFixture, ev *Evictor, node store.Node) int64 {
+	t.Helper()
+	alloc, err := fx.blobs.AllocatedBytes(node.NodeID)
+	if err != nil || alloc <= 0 {
+		t.Fatalf("AllocatedBytes(%d) = (%d, %v)", node.NodeID, alloc, err)
+	}
+	simErr := errors.New("simulated checkpoint failure")
+	fx.blobs.SetEvictCheckpointHookForTest(func(id int64) error {
+		if id == node.NodeID {
+			return simErr
+		}
+		return nil
+	})
+	if _, evErr := ev.Evict(ctx); !errors.Is(evErr, simErr) {
+		t.Fatalf("Evict(hook) err = %v, want simErr", evErr)
+	}
+	fx.blobs.SetEvictCheckpointHookForTest(nil)
+	assertHasChunks(t, ctx, fx.blobs, node.NodeID, []bool{false})
+	return alloc
+}
+
 func TestEvictor_LeftoverBlobAfterCheckpointFailureAndProtectedResweep(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -1007,30 +1029,13 @@ func TestEvictor_LeftoverBlobAfterCheckpointFailureAndProtectedResweep(t *testin
 		pinned := fx.seedRemoteFile(t, ctx, store.RootNodeID, "pinned.bin", deterministicPayload(4096, 83), true, true)
 		fx.writeChunksWithOrder(t, ctx, pinned, deterministicPayload(4096, 83), baseTS, 2)
 
-		failAlloc, err := fx.blobs.AllocatedBytes(failEvict.NodeID)
-		if err != nil || failAlloc <= 0 {
-			t.Fatalf("AllocatedBytes(failEvict) = (%d, %v)", failAlloc, err)
-		}
-
 		ev, err := NewEvictor(EvictorOptions{Store: fx.st, Blobs: fx.blobs, LimitBytes: 0})
 		if err != nil {
 			t.Fatalf("NewEvictor: %v", err)
 		}
-
-		simErr := errors.New("simulated checkpoint failure")
-		fx.blobs.SetEvictCheckpointHookForTest(func(nodeID int64) error {
-			if nodeID == failEvict.NodeID {
-				return simErr
-			}
-			return nil
-		})
-		if _, evErr := ev.Evict(ctx); !errors.Is(evErr, simErr) {
-			t.Fatalf("Evict(hook) err = %v, want simErr", evErr)
-		}
-		fx.blobs.SetEvictCheckpointHookForTest(nil)
+		failAlloc := triggerLeftoverZeroChunkBlob(t, ctx, fx, ev, failEvict)
 
 		// Zero chunks remain in SQLite, yet leftover blob on disk is still accounted and evicted on retry.
-		assertHasChunks(t, ctx, fx.blobs, failEvict.NodeID, []bool{false})
 		gotBytes, err := ev.CleanUnpinnedAllocatedBytes(ctx)
 		if err != nil || gotBytes != failAlloc {
 			t.Fatalf("CleanUnpinnedAllocatedBytes = (%d, %v), want %d", gotBytes, err, failAlloc)
@@ -1074,6 +1079,70 @@ func TestEvictor_LeftoverBlobAfterCheckpointFailureAndProtectedResweep(t *testin
 		})
 		assertHasChunks(t, ctx, fx.blobs, node.NodeID, []bool{false, true})
 	})
+}
+
+func TestEvictor_LeftoverZeroChunkBlobReclaimedWhileOpen(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	fx, _ := newCacheFixture(t)
+	baseTS := time.Now().Add(time.Minute).UnixNano()
+
+	leftover := fx.seedRemoteFile(t, ctx, store.RootNodeID, "open-leftover.bin", deterministicPayload(4096, 85), false, true)
+	fx.writeChunksWithOrder(t, ctx, leftover, deterministicPayload(4096, 85), baseTS, 1)
+
+	ev, err := NewEvictor(EvictorOptions{Store: fx.st, Blobs: fx.blobs, LimitBytes: 0})
+	if err != nil {
+		t.Fatalf("NewEvictor: %v", err)
+	}
+	failAlloc := triggerLeftoverZeroChunkBlob(t, ctx, fx, ev, leftover)
+
+	// Open leftover node before retry, alongside open pinned and dirty files (INV-DATA-02).
+	pinnedPayload := deterministicPayload(4096, 86)
+	pinned := fx.seedRemoteFile(t, ctx, store.RootNodeID, "open-pinned.bin", pinnedPayload, true, true)
+	fx.writeChunksWithOrder(t, ctx, pinned, pinnedPayload, baseTS, 2)
+	dirtyPayload := deterministicPayload(4096, 87)
+	dirty := fx.seedRemoteFile(t, ctx, store.RootNodeID, "open-dirty.bin", dirtyPayload, false, true)
+	fx.writeChunksWithOrder(t, ctx, dirty, dirtyPayload, baseTS, 3)
+	if err := fx.st.SetDirty(ctx, dirty.NodeID, true); err != nil {
+		t.Fatalf("SetDirty: %v", err)
+	}
+
+	pinnedAllocBefore, _ := fx.blobs.AllocatedBytes(pinned.NodeID)
+	dirtyAllocBefore, _ := fx.blobs.AllocatedBytes(dirty.NodeID)
+
+	ev.OnOpen(leftover.NodeID)
+	ev.OnOpen(pinned.NodeID)
+	ev.OnOpen(dirty.NodeID)
+
+	// Reclaim succeeds without closing any open handle while leaving pinned and dirty data intact.
+	stats, err := ev.Evict(ctx)
+	if err != nil || stats.BeforeBytes != failAlloc || stats.FreedBytes != failAlloc || stats.EvictedBlobs != 1 || stats.AfterBytes != 0 {
+		t.Fatalf("open Evict(leftover) = (%+v, %v), want Before/Freed=%d EvictedBlobs=1 AfterBytes=0", stats, err, failAlloc)
+	}
+	if leftAfter, aErr := fx.blobs.AllocatedBytes(leftover.NodeID); aErr != nil || leftAfter != 0 {
+		t.Fatalf("AllocatedBytes(open leftover after Evict) = (%d, %v), want 0", leftAfter, aErr)
+	}
+	if cleanAfter, cErr := ev.CleanUnpinnedAllocatedBytes(ctx); cErr != nil || cleanAfter != 0 {
+		t.Fatalf("CleanUnpinnedAllocatedBytes(after open Evict) = (%d, %v), want 0", cleanAfter, cErr)
+	}
+	for _, tc := range []struct {
+		name      string
+		node      store.Node
+		wantAlloc int64
+		wantData  []byte
+	}{
+		{name: "pinned", node: pinned, wantAlloc: pinnedAllocBefore, wantData: pinnedPayload},
+		{name: "dirty", node: dirty, wantAlloc: dirtyAllocBefore, wantData: dirtyPayload},
+	} {
+		if gotAlloc, aErr := fx.blobs.AllocatedBytes(tc.node.NodeID); aErr != nil || gotAlloc != tc.wantAlloc {
+			t.Fatalf("open %s AllocatedBytes = (%d, %v), want %d", tc.name, gotAlloc, aErr, tc.wantAlloc)
+		}
+		gotData, rErr := fx.blobs.ReadChunk(ctx, tc.node.NodeID, 0, int64(len(tc.wantData)))
+		if rErr != nil || !bytes.Equal(gotData, tc.wantData) {
+			t.Fatalf("open %s ReadChunk = (len=%d, err=%v), data intact=%v", tc.name, len(gotData), rErr, bytes.Equal(gotData, tc.wantData))
+		}
+	}
 }
 
 func TestCacheWorker_ConcurrentStartStop(t *testing.T) {

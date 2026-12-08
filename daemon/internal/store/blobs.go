@@ -839,12 +839,15 @@ func (b *BlobStore) EvictCleanBlob(ctx context.Context, nodeID int64) (freedByte
 	return b.EvictCleanBlobIf(ctx, nodeID, nil)
 }
 
-// EvictCleanBlobIf performs EvictCleanBlob while verifying allowEvict (if
-// non-nil) inside the writer transaction before deleting chunks or removing
-// the blob file.
-func (b *BlobStore) EvictCleanBlobIf(ctx context.Context, nodeID int64, allowEvict func() bool) (freedBytes int64, evicted bool, err error) {
+func (b *BlobStore) withCleanUnpinnedEvictTx(
+	ctx context.Context,
+	opName string,
+	nodeID int64,
+	requireAllocated bool,
+	fn func(tx *sql.Tx, path string, beforeBytes int64) (int64, bool, error),
+) (freedBytes int64, done bool, err error) {
 	if ctx == nil {
-		return 0, false, errors.New("evict clean blob: context must not be nil")
+		return 0, false, fmt.Errorf("%s: context must not be nil", opName)
 	}
 	if nodeID <= RootNodeID {
 		return 0, false, nil
@@ -862,14 +865,17 @@ func (b *BlobStore) EvictCleanBlobIf(ctx context.Context, nodeID int64, allowEvi
 	}
 	defer b.store.pinGate.releaseShared()
 
-	beforeBytes, _, statErr := lstatBlobAllocatedBytes(path)
+	beforeBytes, fileExists, statErr := lstatBlobAllocatedBytes(path)
 	if statErr != nil {
 		return 0, false, statErr
+	}
+	if requireAllocated && (!fileExists || beforeBytes <= 0) {
+		return 0, false, nil
 	}
 
 	tx, err := b.store.Writer().BeginTx(ctx, nil)
 	if err != nil {
-		return 0, false, fmt.Errorf("begin evict blob tx for node %d: %w", nodeID, err)
+		return 0, false, fmt.Errorf("begin %s tx for node %d: %w", opName, nodeID, err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -881,30 +887,76 @@ func (b *BlobStore) EvictCleanBlobIf(ctx context.Context, nodeID int64, allowEvi
 		_ = tx.Rollback()
 		return 0, false, nil
 	}
-	if allowEvict != nil && !allowEvict() {
-		_ = tx.Rollback()
-		return 0, false, nil
-	}
+	return fn(tx, path, beforeBytes)
+}
 
-	if _, err := tx.ExecContext(ctx, `DELETE FROM chunks WHERE node_id = ?`, nodeID); err != nil {
-		return 0, false, fmt.Errorf("delete chunks for evicted node %d: %w", nodeID, err)
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, false, fmt.Errorf("commit evict blob for node %d: %w", nodeID, err)
-	}
-	if evictHook := b.faultBeforeEvictCheckpoint; evictHook != nil {
-		if err := evictHook(nodeID); err != nil {
+// EvictCleanBlobIf performs EvictCleanBlob while verifying allowEvict (if
+// non-nil) inside the writer transaction before deleting chunks or removing
+// the blob file.
+func (b *BlobStore) EvictCleanBlobIf(ctx context.Context, nodeID int64, allowEvict func() bool) (freedBytes int64, evicted bool, err error) {
+	return b.withCleanUnpinnedEvictTx(ctx, "evict clean blob", nodeID, false, func(tx *sql.Tx, path string, beforeBytes int64) (int64, bool, error) {
+		if allowEvict != nil && !allowEvict() {
+			_ = tx.Rollback()
+			return 0, false, nil
+		}
+
+		if _, err := tx.ExecContext(ctx, `DELETE FROM chunks WHERE node_id = ?`, nodeID); err != nil {
+			return 0, false, fmt.Errorf("delete chunks for evicted node %d: %w", nodeID, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return 0, false, fmt.Errorf("commit evict blob for node %d: %w", nodeID, err)
+		}
+		if evictHook := b.faultBeforeEvictCheckpoint; evictHook != nil {
+			if err := evictHook(nodeID); err != nil {
+				return 0, false, err
+			}
+		}
+		if err := checkpointWALFull(ctx, b.store.Writer()); err != nil {
 			return 0, false, err
 		}
-	}
-	if err := checkpointWALFull(ctx, b.store.Writer()); err != nil {
-		return 0, false, err
-	}
-	if rmErr := os.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-		return 0, false, fmt.Errorf("remove evicted blob %d: %w", nodeID, rmErr)
-	}
-	b.clearBlobDurable(nodeID)
-	return beforeBytes, true, nil
+		if rmErr := os.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return 0, false, fmt.Errorf("remove evicted blob %d: %w", nodeID, rmErr)
+		}
+		b.clearBlobDurable(nodeID)
+		return beforeBytes, true, nil
+	})
+}
+
+// ReclaimCleanZeroChunkBlob truncates allocated disk blocks of a clean,
+// unpinned leftover blob that has zero SQLite chunks rows while holding locks
+// and the writer transaction across check and truncate so open handles stay
+// valid and protected nodes remain immune (INV-DATA-02, INV-STORE-03).
+func (b *BlobStore) ReclaimCleanZeroChunkBlob(ctx context.Context, nodeID int64) (freedBytes int64, reclaimed bool, err error) {
+	return b.withCleanUnpinnedEvictTx(ctx, "reclaim zero-chunk blob", nodeID, true, func(tx *sql.Tx, path string, beforeBytes int64) (int64, bool, error) {
+		var chunkCount int64
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM chunks WHERE node_id = ?`, nodeID).Scan(&chunkCount); err != nil {
+			return 0, false, fmt.Errorf("count chunks for leftover blob %d: %w", nodeID, err)
+		}
+		if chunkCount > 0 {
+			return 0, false, nil
+		}
+
+		f, _, err := openBlobFile(path, unix.O_RDWR, 0o600)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return 0, false, nil
+			}
+			return 0, false, fmt.Errorf("open leftover blob %d for truncate: %w", nodeID, err)
+		}
+		truncErr := f.Truncate(0)
+		syncErr := f.Sync()
+		closeErr := f.Close()
+		if err := errors.Join(truncErr, syncErr, closeErr); err != nil {
+			return 0, false, fmt.Errorf("truncate leftover blob %d: %w", nodeID, err)
+		}
+		b.clearBlobDurable(nodeID)
+
+		afterBytes, _, statErr := lstatBlobAllocatedBytes(path)
+		if statErr != nil {
+			return 0, false, statErr
+		}
+		return max(int64(0), beforeBytes-afterBytes), true, nil
+	})
 }
 
 // ListMissingChunkIndices returns the sorted chunk indices in [0, expectedChunks)

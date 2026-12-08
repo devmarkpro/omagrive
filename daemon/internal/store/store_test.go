@@ -2734,3 +2734,94 @@ func TestINV_DATA_04_WriteChunkNewBlobCleanupOnFailure(t *testing.T) {
 		t.Fatalf("existing chunk 0 lost after chunk 1 ENOSPC: (%v, %v)", has0, hErr)
 	}
 }
+
+func TestBlobStore_ReclaimCleanZeroChunkBlob(t *testing.T) {
+	ctx := context.Background()
+	st, bs, blobsDir := openTestBlobStore(t)
+
+	var nilCtx context.Context
+	if _, _, err := bs.ReclaimCleanZeroChunkBlob(nilCtx, 2); err == nil {
+		t.Fatal("ReclaimCleanZeroChunkBlob(nil ctx) expected error")
+	}
+	for _, invalidID := range []int64{0, RootNodeID, 99999} {
+		freed, ok, err := bs.ReclaimCleanZeroChunkBlob(ctx, invalidID)
+		if err != nil || ok || freed != 0 {
+			t.Fatalf("ReclaimCleanZeroChunkBlob(%d) = (%d, %v, %v), want (0, false, nil)", invalidID, freed, ok, err)
+		}
+	}
+
+	// Clean unpinned blob with cached chunk row must NOT be truncated.
+	withChunk := seedEvictTestFile(t, st, bs, RootNodeID, "rec-with-chunk", "with-chunk.bin", 4096, false)
+	withChunkBefore, err := bs.AllocatedBytes(withChunk.NodeID)
+	if err != nil || withChunkBefore <= 0 {
+		t.Fatalf("AllocatedBytes(withChunk) = (%d, %v)", withChunkBefore, err)
+	}
+	if freed, ok, rErr := bs.ReclaimCleanZeroChunkBlob(ctx, withChunk.NodeID); rErr != nil || ok || freed != 0 {
+		t.Fatalf("ReclaimCleanZeroChunkBlob(withChunk) = (%d, %v, %v), want (0, false, nil)", freed, ok, rErr)
+	}
+	if has0, hErr := bs.HasChunk(ctx, withChunk.NodeID, 0); hErr != nil || !has0 {
+		t.Fatalf("withChunk chunk 0 missing: (%v, %v)", has0, hErr)
+	}
+
+	// Pinned, dirty, and pending non-trash upload zero-chunk blobs remain immune (INV-DATA-02).
+	protectedCases := []struct {
+		name      string
+		driveID   string
+		pinned    bool
+		markDirty bool
+		enqueueOp string
+	}{
+		{name: "pinned", driveID: "rec-pinned", pinned: true},
+		{name: "dirty", driveID: "rec-dirty", markDirty: true},
+		{name: "pending_upload", driveID: "rec-queued", enqueueOp: "update"},
+	}
+	for _, tc := range protectedCases {
+		n := seedEvictTestFile(t, st, bs, RootNodeID, tc.driveID, tc.name+".bin", 4096, tc.pinned)
+		if _, dErr := st.Writer().ExecContext(ctx, `DELETE FROM chunks WHERE node_id = ?`, n.NodeID); dErr != nil {
+			t.Fatalf("%s delete chunks: %v", tc.name, dErr)
+		}
+		if tc.markDirty {
+			if err := st.SetDirty(ctx, n.NodeID, true); err != nil {
+				t.Fatalf("%s SetDirty: %v", tc.name, err)
+			}
+		}
+		if tc.enqueueOp != "" {
+			if _, err := st.Writer().ExecContext(ctx, `INSERT INTO upload_queue (op_type, node_id, created_at) VALUES (?, ?, 1)`, tc.enqueueOp, n.NodeID); err != nil {
+				t.Fatalf("%s enqueue: %v", tc.name, err)
+			}
+		}
+		beforeAlloc, aErr := bs.AllocatedBytes(n.NodeID)
+		if aErr != nil || beforeAlloc <= 0 {
+			t.Fatalf("%s AllocatedBytes = (%d, %v)", tc.name, beforeAlloc, aErr)
+		}
+		if freed, ok, rErr := bs.ReclaimCleanZeroChunkBlob(ctx, n.NodeID); rErr != nil || ok || freed != 0 {
+			t.Fatalf("%s ReclaimCleanZeroChunkBlob = (%d, %v, %v), want (0, false, nil)", tc.name, freed, ok, rErr)
+		}
+		if afterAlloc, _ := bs.AllocatedBytes(n.NodeID); afterAlloc != beforeAlloc {
+			t.Fatalf("%s AllocatedBytes changed from %d to %d", tc.name, beforeAlloc, afterAlloc)
+		}
+	}
+
+	// Clean unpinned zero-chunk leftover blob is truncated in-place without unlinking the path.
+	leftover := seedEvictTestFile(t, st, bs, RootNodeID, "rec-leftover", "leftover.bin", 4096, false)
+	if _, err := st.Writer().ExecContext(ctx, `DELETE FROM chunks WHERE node_id = ?`, leftover.NodeID); err != nil {
+		t.Fatalf("leftover delete chunks: %v", err)
+	}
+	leftoverBefore, err := bs.AllocatedBytes(leftover.NodeID)
+	if err != nil || leftoverBefore <= 0 {
+		t.Fatalf("AllocatedBytes(leftover) = (%d, %v)", leftoverBefore, err)
+	}
+	freed, ok, err := bs.ReclaimCleanZeroChunkBlob(ctx, leftover.NodeID)
+	if err != nil || !ok || freed != leftoverBefore {
+		t.Fatalf("ReclaimCleanZeroChunkBlob(leftover) = (%d, %v, %v), want (%d, true, nil)", freed, ok, err, leftoverBefore)
+	}
+	if after, aErr := bs.AllocatedBytes(leftover.NodeID); aErr != nil || after != 0 {
+		t.Fatalf("AllocatedBytes(leftover after reclaim) = (%d, %v), want 0", after, aErr)
+	}
+	if fi, stErr := os.Lstat(filepath.Join(blobsDir, fmt.Sprintf("%d", leftover.NodeID))); stErr != nil || fi.Size() != 0 {
+		t.Fatalf("leftover blob post-truncate lstat = (%v, err=%v), want regular 0-byte file", fi, stErr)
+	}
+	if freed2, ok2, rErr2 := bs.ReclaimCleanZeroChunkBlob(ctx, leftover.NodeID); rErr2 != nil || ok2 || freed2 != 0 {
+		t.Fatalf("second ReclaimCleanZeroChunkBlob(leftover) = (%d, %v, %v), want (0, false, nil)", freed2, ok2, rErr2)
+	}
+}
