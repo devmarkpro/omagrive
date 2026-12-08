@@ -30,6 +30,8 @@ const (
 	MaxDownloadRangeBytes int64 = 64 * 1024 * 1024
 	// DefaultRangeAttemptTimeout bounds a single Drive HTTP attempt including body read.
 	DefaultRangeAttemptTimeout = 60 * time.Second
+	// DefaultUploadChunkAttemptTimeout bounds a single resumable upload chunk PUT attempt.
+	DefaultUploadChunkAttemptTimeout = 5 * time.Minute
 
 	listPageSize     int64 = 1000
 	maxErrorBodyRead int64 = 64 * 1024
@@ -155,25 +157,27 @@ type FileListPage struct {
 
 // ClientOptions configures a Drive API v3 Client.
 type ClientOptions struct {
-	HTTPClient          *http.Client
-	Endpoint            string
-	DownloadBaseURL     string
-	Pacer               *Pacer
-	Offline             *OfflineTracker
-	Logger              *slog.Logger
-	RangeAttemptTimeout time.Duration
+	HTTPClient                *http.Client
+	Endpoint                  string
+	DownloadBaseURL           string
+	Pacer                     *Pacer
+	Offline                   *OfflineTracker
+	Logger                    *slog.Logger
+	RangeAttemptTimeout       time.Duration
+	UploadChunkAttemptTimeout time.Duration
 }
 
 // Client wraps Google Drive API v3 metadata calls and bounded HTTP Range downloads
 // with token-bucket pacing and sticky offline backoff (INV-DATA-01, INV-FUSE-03).
 type Client struct {
-	svc                 *drive.Service
-	httpClient          *http.Client
-	downloadBaseURL     string
-	pacer               *Pacer
-	offline             *OfflineTracker
-	logger              *slog.Logger
-	rangeAttemptTimeout time.Duration
+	svc                       *drive.Service
+	httpClient                *http.Client
+	downloadBaseURL           string
+	pacer                     *Pacer
+	offline                   *OfflineTracker
+	logger                    *slog.Logger
+	rangeAttemptTimeout       time.Duration
+	uploadChunkAttemptTimeout time.Duration
 }
 
 // NewClient initializes a Drive v3 Client using option.WithHTTPClient (and optional
@@ -209,6 +213,10 @@ func NewClient(ctx context.Context, opts ClientOptions) (*Client, error) {
 	if rangeAttemptTimeout <= 0 {
 		rangeAttemptTimeout = DefaultRangeAttemptTimeout
 	}
+	uploadChunkAttemptTimeout := opts.UploadChunkAttemptTimeout
+	if uploadChunkAttemptTimeout <= 0 {
+		uploadChunkAttemptTimeout = DefaultUploadChunkAttemptTimeout
+	}
 
 	svcOpts := []option.ClientOption{option.WithHTTPClient(hc)}
 	downloadBase := strings.TrimSpace(opts.DownloadBaseURL)
@@ -239,13 +247,14 @@ func NewClient(ctx context.Context, opts ClientOptions) (*Client, error) {
 	}
 
 	return &Client{
-		svc:                 svc,
-		httpClient:          hc,
-		downloadBaseURL:     downloadBase,
-		pacer:               pacer,
-		offline:             offline,
-		logger:              logger,
-		rangeAttemptTimeout: rangeAttemptTimeout,
+		svc:                       svc,
+		httpClient:                hc,
+		downloadBaseURL:           downloadBase,
+		pacer:                     pacer,
+		offline:                   offline,
+		logger:                    logger,
+		rangeAttemptTimeout:       rangeAttemptTimeout,
+		uploadChunkAttemptTimeout: uploadChunkAttemptTimeout,
 	}, nil
 }
 
@@ -466,6 +475,13 @@ func (c *Client) DownloadRange(ctx context.Context, driveID string, start, end i
 }
 
 func (c *Client) prepareAttempt(ctx context.Context) (attemptCtx context.Context, cancel context.CancelFunc, attemptGen uint64, releaseProbe func(), err error) {
+	return c.prepareAttemptWithTimeout(ctx, c.rangeAttemptTimeout)
+}
+
+func (c *Client) prepareAttemptWithTimeout(ctx context.Context, timeout time.Duration) (attemptCtx context.Context, cancel context.CancelFunc, attemptGen uint64, releaseProbe func(), err error) {
+	if timeout <= 0 {
+		timeout = c.rangeAttemptTimeout
+	}
 	if allowed, retryIn := c.offline.Allow(); !allowed {
 		return nil, nil, 0, nil, fmt.Errorf("%w (retry in %s)", ErrOffline, retryIn.Round(time.Millisecond))
 	}
@@ -476,7 +492,7 @@ func (c *Client) prepareAttempt(ctx context.Context) (attemptCtx context.Context
 	if !allowed {
 		return nil, nil, 0, nil, fmt.Errorf("%w (retry in %s)", ErrOffline, retryIn.Round(time.Millisecond))
 	}
-	attemptCtx, cancel = context.WithTimeout(ctx, c.rangeAttemptTimeout)
+	attemptCtx, cancel = context.WithTimeout(ctx, timeout)
 	return attemptCtx, cancel, attemptGen, releaseProbe, nil
 }
 
@@ -584,11 +600,15 @@ func (c *Client) downloadRangeAttempt(
 }
 
 func (c *Client) doAPI(ctx context.Context, fn func(context.Context) error) error {
+	return c.doAPIWithTimeout(ctx, c.rangeAttemptTimeout, fn)
+}
+
+func (c *Client) doAPIWithTimeout(ctx context.Context, timeout time.Duration, fn func(context.Context) error) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	return c.retryLoop(ctx, func() (bool, time.Duration, error) {
-		return c.doAPIAttempt(ctx, fn)
+		return c.doAPIAttemptWithTimeout(ctx, timeout, fn)
 	})
 }
 
@@ -608,8 +628,8 @@ func (c *Client) retryLoop(ctx context.Context, attemptFn func() (bool, time.Dur
 	}
 }
 
-func (c *Client) doAPIAttempt(ctx context.Context, fn func(context.Context) error) (retryable bool, retryAfter time.Duration, err error) {
-	attemptCtx, cancelAttempt, attemptGen, releaseProbe, prepErr := c.prepareAttempt(ctx)
+func (c *Client) doAPIAttemptWithTimeout(ctx context.Context, timeout time.Duration, fn func(context.Context) error) (retryable bool, retryAfter time.Duration, err error) {
+	attemptCtx, cancelAttempt, attemptGen, releaseProbe, prepErr := c.prepareAttemptWithTimeout(ctx, timeout)
 	if prepErr != nil {
 		return false, 0, prepErr
 	}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -17,6 +18,7 @@ import (
 	"google.golang.org/api/googleapi"
 
 	"github.com/devmarkpro/omagrive/daemon/internal/auth"
+	"github.com/devmarkpro/omagrive/daemon/internal/config"
 )
 
 // FileMeta is an alias for RemoteFile returned by Drive write/metadata endpoints.
@@ -33,8 +35,6 @@ var (
 	ErrUploadSessionExpired = errors.New("google drive: resumable upload session expired")
 	// ErrUploadHostMismatch indicates a resumable upload URI violates origin lock (INV-SEC-02).
 	ErrUploadHostMismatch = errors.New("google drive: resumable upload URI host or scheme mismatch")
-	// ErrStorageQuotaExceeded indicates Drive rejected an upload because storage quota is full.
-	ErrStorageQuotaExceeded = errors.New("google drive: storage quota exceeded")
 )
 
 // ResumableUploadRequest describes either a new resumable file upload or a
@@ -190,7 +190,7 @@ func wrapWriteDriveError(op string, err error) error {
 		_, reasons, ok := extractDriveHTTPStatusAndReasons(err.Error())
 		if ok {
 			for _, r := range reasons {
-				if r == "storageQuotaExceeded" {
+				if strings.EqualFold(r, "storageQuotaExceeded") {
 					return fmt.Errorf("%s: %w: %w", op, ErrStorageQuotaExceeded, err)
 				}
 			}
@@ -200,8 +200,14 @@ func wrapWriteDriveError(op string, err error) error {
 }
 
 func isTransient403ReasonString(reason string) bool {
-	switch strings.TrimSpace(reason) {
-	case "rateLimitExceeded", "userRateLimitExceeded", "sharingRateLimitExceeded", "quotaExceeded":
+	trimmed := strings.TrimSpace(reason)
+	switch {
+	case strings.EqualFold(trimmed, "rateLimitExceeded"),
+		strings.EqualFold(trimmed, "userRateLimitExceeded"),
+		strings.EqualFold(trimmed, "sharingRateLimitExceeded"),
+		strings.EqualFold(trimmed, "quotaExceeded"),
+		strings.EqualFold(trimmed, "backendError"),
+		strings.EqualFold(trimmed, "internalError"):
 		return true
 	default:
 		return false
@@ -442,14 +448,26 @@ func (c *Client) validateResumableURI(rawURI string) (string, error) {
 	}
 	parsed, err := url.ParseRequestURI(trimmed)
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" || parsed.User != nil {
-		return "", fmt.Errorf("%w: invalid URI %q", ErrUploadHostMismatch, trimmed)
+		var scheme, host string
+		if parsed != nil {
+			scheme = config.RedactString(parsed.Scheme)
+			host = config.RedactString(parsed.Host)
+		}
+		return "", fmt.Errorf("%w: invalid URI (scheme=%q host=%q)", ErrUploadHostMismatch, scheme, host)
 	}
 	base, err := url.Parse(c.uploadBaseURL())
 	if err != nil || base.Scheme == "" || base.Host == "" {
 		return "", fmt.Errorf("%w: invalid client base URL", ErrUploadHostMismatch)
 	}
 	if !strings.EqualFold(parsed.Scheme, base.Scheme) || !strings.EqualFold(parsed.Host, base.Host) {
-		return "", fmt.Errorf("%w: got %s://%s want %s://%s", ErrUploadHostMismatch, parsed.Scheme, parsed.Host, base.Scheme, base.Host)
+		return "", fmt.Errorf(
+			"%w: got %s://%s want %s://%s",
+			ErrUploadHostMismatch,
+			config.RedactString(parsed.Scheme),
+			config.RedactString(parsed.Host),
+			config.RedactString(base.Scheme),
+			config.RedactString(base.Host),
+		)
 	}
 	return parsed.String(), nil
 }
@@ -558,7 +576,7 @@ func (c *Client) startResumableSession(
 	if _, err := c.validateResumableURI(startURL); err != nil {
 		return "", err
 	}
-	res, err := c.doUploadHTTP(ctx, false, func(callCtx context.Context) (*http.Request, error) {
+	res, err := c.doUploadHTTP(ctx, false, c.rangeAttemptTimeout, func(callCtx context.Context) (*http.Request, error) {
 		httpReq, err := http.NewRequestWithContext(callCtx, method, startURL, bytes.NewReader(metaPayload))
 		if err != nil {
 			return nil, err
@@ -578,7 +596,7 @@ func (c *Client) startResumableSession(
 }
 
 func (c *Client) probeResumableSession(ctx context.Context, sessionURI string, totalSize int64) (int64, *FileMeta, bool, error) {
-	res, err := c.doUploadHTTP(ctx, true, func(callCtx context.Context) (*http.Request, error) {
+	res, err := c.doUploadHTTP(ctx, true, c.rangeAttemptTimeout, func(callCtx context.Context) (*http.Request, error) {
 		httpReq, err := http.NewRequestWithContext(callCtx, http.MethodPut, sessionURI, nil)
 		if err != nil {
 			return nil, err
@@ -612,7 +630,7 @@ func (c *Client) probeResumableSession(ctx context.Context, sessionURI string, t
 }
 
 func (c *Client) uploadEmptyResumable(ctx context.Context, sessionURI string) (FileMeta, bool, error) {
-	res, err := c.doUploadHTTP(ctx, true, func(callCtx context.Context) (*http.Request, error) {
+	res, err := c.doUploadHTTP(ctx, true, c.rangeAttemptTimeout, func(callCtx context.Context) (*http.Request, error) {
 		httpReq, err := http.NewRequestWithContext(callCtx, http.MethodPut, sessionURI, nil)
 		if err != nil {
 			return nil, err
@@ -653,6 +671,11 @@ func (c *Client) uploadChunksResumable(
 		offset = 0
 	}
 
+	chunkTimeout := c.uploadChunkAttemptTimeout
+	if chunkTimeout <= 0 {
+		chunkTimeout = DefaultUploadChunkAttemptTimeout
+	}
+
 	buf := make([]byte, chunkSize)
 	for offset < totalSize {
 		if err := ctx.Err(); err != nil {
@@ -668,7 +691,7 @@ func (c *Client) uploadChunksResumable(
 		chunkBytes := buf[:partLen]
 		endByte := offset + partLen - 1
 
-		res, err := c.doUploadHTTP(ctx, true, func(callCtx context.Context) (*http.Request, error) {
+		res, err := c.doUploadHTTP(ctx, true, chunkTimeout, func(callCtx context.Context) (*http.Request, error) {
 			httpReq, err := http.NewRequestWithContext(callCtx, http.MethodPut, sessionURI, bytes.NewReader(chunkBytes))
 			if err != nil {
 				return nil, err
@@ -699,7 +722,7 @@ func (c *Client) uploadChunksResumable(
 			return nil, false, parseErr
 		}
 		if acked <= offset {
-			return nil, false, fmt.Errorf("resumable upload stalled at offset %d (server Range=%q)", offset, res.header.Get("Range"))
+			return nil, false, fmt.Errorf("resumable upload stalled at offset %d (server Range=%q)", offset, config.RedactString(res.header.Get("Range")))
 		}
 		offset = acked
 	}
@@ -709,26 +732,36 @@ func (c *Client) uploadChunksResumable(
 func (c *Client) doUploadHTTP(
 	ctx context.Context,
 	allowSessionGone bool,
+	attemptTimeout time.Duration,
 	buildReq func(callCtx context.Context) (*http.Request, error),
 ) (uploadHTTPResult, error) {
-	httpClient := c.httpClient
-	if httpClient == nil {
-		httpClient = http.DefaultClient
+	if c.httpClient == nil {
+		return uploadHTTPResult{}, errors.New("drive upload: httpClient must not be nil")
+	}
+	uploadClient := *c.httpClient
+	uploadClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
 
 	var out uploadHTTPResult
-	if err := c.doAPI(ctx, func(callCtx context.Context) error {
+	if err := c.doAPIWithTimeout(ctx, attemptTimeout, func(callCtx context.Context) error {
 		httpReq, err := buildReq(callCtx)
 		if err != nil {
 			return err
 		}
-		resp, err := httpClient.Do(httpReq)
+		resp, err := uploadClient.Do(httpReq)
 		if err != nil {
 			return err
 		}
 		defer func() { _ = resp.Body.Close() }()
 
 		if allowSessionGone && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone) {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyRead))
+			out = uploadHTTPResult{statusCode: resp.StatusCode, header: resp.Header.Clone()}
+			return nil
+		}
+
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 && resp.StatusCode != http.StatusPermanentRedirect {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyRead))
 			out = uploadHTTPResult{statusCode: resp.StatusCode, header: resp.Header.Clone()}
 			return nil
@@ -753,7 +786,10 @@ func (c *Client) doUploadHTTP(
 		}
 		return nil
 	}); err != nil {
-		return uploadHTTPResult{}, err
+		return uploadHTTPResult{}, wrapWriteDriveError("drive resumable upload", err)
+	}
+	if out.statusCode >= 300 && out.statusCode < 400 && out.statusCode != http.StatusPermanentRedirect {
+		return uploadHTTPResult{}, fmt.Errorf("%w: unexpected HTTP %d redirect", ErrUploadHostMismatch, out.statusCode)
 	}
 	return out, nil
 }
@@ -776,7 +812,7 @@ func buildUploadGoogleAPIError(statusCode int, hdr http.Header, body []byte) err
 	}
 	if statusCode == http.StatusForbidden {
 		for _, r := range reasons {
-			if r == "storageQuotaExceeded" {
+			if strings.EqualFold(r, "storageQuotaExceeded") {
 				return fmt.Errorf("%w: %w", ErrStorageQuotaExceeded, gerr)
 			}
 		}
@@ -801,12 +837,12 @@ func parseUploadRangeHeader(hdr string) (int64, error) {
 		return 0, nil
 	}
 	if !strings.HasPrefix(strings.ToLower(trimmed), "bytes=0-") {
-		return 0, fmt.Errorf("invalid resumable Range header %q", hdr)
+		return 0, fmt.Errorf("invalid resumable Range header %q", config.RedactString(hdr))
 	}
 	endStr := strings.TrimSpace(trimmed[len("bytes=0-"):])
 	endByte, err := strconv.ParseInt(endStr, 10, 64)
-	if err != nil || endByte < 0 {
-		return 0, fmt.Errorf("invalid resumable Range end %q", hdr)
+	if err != nil || endByte < 0 || endByte == math.MaxInt64 {
+		return 0, fmt.Errorf("invalid resumable Range end %q", config.RedactString(hdr))
 	}
 	return endByte + 1, nil
 }

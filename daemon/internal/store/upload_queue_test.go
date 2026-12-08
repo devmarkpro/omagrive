@@ -187,7 +187,7 @@ func TestUploadQueueCoalesceAndParentOrdering(t *testing.T) {
 	}
 
 	// Complete parent folder creation -> child becomes ready with cleared resumable URI.
-	superseded, err := st.ApplyUploadCreateResult(ctx, parentDir.NodeID, ready[0].OpID, parentDir.Generation, "drv-parent", "", "", "https://drive.google.com/parent", 0, 1000, true)
+	superseded, err := st.ApplyUploadCreateResult(ctx, parentDir.NodeID, ready[0].OpID, parentDir.Generation, "drv-parent", "", "", "https://drive.google.com/parent", 0, 1000, 0, 1000, true)
 	if err != nil || superseded {
 		t.Fatalf("ApplyUploadCreateResult parent: superseded=%v err=%v", superseded, err)
 	}
@@ -210,7 +210,7 @@ func TestApplyUploadResultsAndSupersede(t *testing.T) {
 	if err != nil {
 		t.Fatalf("enqueue f1: %v", err)
 	}
-	superseded, err := st.ApplyUploadCreateResult(ctx, f1.NodeID, op1, f1.Generation, "drv-f1", "rev1", "md5f1", "https://drive.google.com/f1", 5*1024*1024, 2222, false)
+	superseded, err := st.ApplyUploadCreateResult(ctx, f1.NodeID, op1, f1.Generation, "drv-f1", "rev1", "md5f1", "https://drive.google.com/f1", 5*1024*1024, 2222, 5*1024*1024, f1.MTime, false)
 	if err != nil || superseded {
 		t.Fatalf("ApplyUploadCreateResult f1: superseded=%v err=%v", superseded, err)
 	}
@@ -242,7 +242,7 @@ func TestApplyUploadResultsAndSupersede(t *testing.T) {
 	if _, err := st.writer.ExecContext(ctx, `UPDATE nodes SET generation = generation + 1 WHERE node_id = ?`, f1.NodeID); err != nil {
 		t.Fatalf("concurrent gen bump: %v", err)
 	}
-	stale, err := st.ApplyUploadUpdateResult(ctx, f1.NodeID, upOp, 2, "rev2", "md5rev2", 4096, 3333)
+	stale, err := st.ApplyUploadUpdateResult(ctx, f1.NodeID, upOp, 2, "rev2", "md5rev2", 4096, 3333, 4096, 2222)
 	if err != nil || !stale {
 		t.Fatalf("ApplyUploadUpdateResult stale=%v err=%v, want stale=true", stale, err)
 	}
@@ -255,7 +255,7 @@ func TestApplyUploadResultsAndSupersede(t *testing.T) {
 		t.Fatalf("pending after stale update = %+v, want refreshed gen=3 op with cleared URI", pending)
 	}
 	// Complete matching generation update.
-	stale, err = st.ApplyUploadUpdateResult(ctx, f1.NodeID, pending[0].OpID, 3, "rev3", "md5rev3", 1024, 4444)
+	stale, err = st.ApplyUploadUpdateResult(ctx, f1.NodeID, pending[0].OpID, 3, "rev3", "md5rev3", 1024, 4444, 1024, gotF1.MTime)
 	if err != nil || stale {
 		t.Fatalf("ApplyUploadUpdateResult matching: stale=%v err=%v", stale, err)
 	}
@@ -273,7 +273,7 @@ func TestApplyUploadResultsAndSupersede(t *testing.T) {
 	if _, err := st.writer.ExecContext(ctx, `UPDATE nodes SET drive_id = 'existing-drv' WHERE node_id = ?`, f2.NodeID); err != nil {
 		t.Fatalf("assign drive_id: %v", err)
 	}
-	superseded, err = st.ApplyUploadCreateResult(ctx, f2.NodeID, op2, f2.Generation, "orphan-created-id", "r", "m", "", 10, 5555, false)
+	superseded, err = st.ApplyUploadCreateResult(ctx, f2.NodeID, op2, f2.Generation, "orphan-created-id", "r", "m", "", 10, 5555, 10, f2.MTime, false)
 	if err != nil || !superseded {
 		t.Fatalf("ApplyUploadCreateResult superseded=%v err=%v", superseded, err)
 	}
@@ -311,5 +311,78 @@ func TestApplyUploadResultsAndSupersede(t *testing.T) {
 	cancelledAll, err := st.CancelPendingUploadOpsForNode(ctx, f1.NodeID)
 	if err != nil || cancelledAll != 1 {
 		t.Fatalf("CancelPendingUploadOpsForNode all = (%d, %v), want 1", cancelledAll, err)
+	}
+}
+
+func TestUploadQueueReviewEdgeCases(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	// 1. Create generation mismatch when drive_id is still NULL preserves/resets 'create' AND trashes stray createdDriveID.
+	genFile := seedQueueTestFolderAndFile(t, st, ctx, "gen-create.txt", 16)
+	cOp, err := st.EnqueueOrCoalesceContentUpload(ctx, genFile.NodeID, 0)
+	if err != nil {
+		t.Fatalf("enqueue genFile: %v", err)
+	}
+	if _, err := st.writer.ExecContext(ctx, `UPDATE nodes SET generation = generation + 1 WHERE node_id = ?`, genFile.NodeID); err != nil {
+		t.Fatalf("bump gen: %v", err)
+	}
+	superseded, err := st.ApplyUploadCreateResult(ctx, genFile.NodeID, cOp, 1, "stray-id", "r", "m", "", 16, 2000, 16, genFile.MTime, false)
+	if err != nil || !superseded {
+		t.Fatalf("gen-mismatch ApplyUploadCreateResult = (%v, %v)", superseded, err)
+	}
+	ops, _ := st.ListPendingUploadOps(ctx)
+	if len(ops) != 2 || ops[0].OpType != UploadOpCreate || ops[0].OpGeneration != 2 || ops[1].OpType != UploadOpTrash || *ops[1].TargetDriveID != "stray-id" {
+		t.Fatalf("expected preserved create@gen2 + detached trash, got %+v", ops)
+	}
+	_ = st.CompleteUploadOp(ctx, ops[0].OpID)
+	_ = st.CompleteUploadOp(ctx, ops[1].OpID)
+
+	// 2. Concurrent utimens during in-flight create preserves local mtime, queues 'utimens', and mismatched meta.Size clears chunks.
+	mFile := seedQueueTestFolderAndFile(t, st, ctx, "utime-create.txt", 32)
+	mOp, err := st.EnqueueOrCoalesceContentUpload(ctx, mFile.NodeID, 0)
+	if err != nil {
+		t.Fatalf("enqueue mFile: %v", err)
+	}
+	if _, err := st.UpdateNodeMTime(ctx, mFile.NodeID, 7777, true); err != nil {
+		t.Fatalf("UpdateNodeMTime in flight: %v", err)
+	}
+	superseded, err = st.ApplyUploadCreateResult(ctx, mFile.NodeID, mOp, mFile.Generation, "drv-ut", "rev", "md5", "", 64, 9999, 32, mFile.MTime, false)
+	if err != nil || superseded {
+		t.Fatalf("in-flight utimens create = (%v, %v)", superseded, err)
+	}
+	gotM := mustGetNode(t, st, ctx, mFile.NodeID)
+	if gotM.MTime != 7777 {
+		t.Fatalf("in-flight utimens overwritten: MTime=%d, want 7777", gotM.MTime)
+	}
+	var mChunks int
+	if err := st.writer.QueryRowContext(ctx, `SELECT COUNT(*) FROM chunks WHERE node_id = ?`, mFile.NodeID).Scan(&mChunks); err != nil || mChunks != 0 {
+		t.Fatalf("expected 0 chunks on meta.Size mismatch, got %d (%v)", mChunks, err)
+	}
+	pendingUt, _ := st.ListPendingUploadOps(ctx)
+	if len(pendingUt) != 1 || pendingUt[0].OpType != UploadOpUtimens || pendingUt[0].PayloadJSON != `{"mtime":7777}` {
+		t.Fatalf("expected queued utimens op with local mtime, got %+v", pendingUt)
+	}
+	_ = st.CompleteUploadOp(ctx, pendingUt[0].OpID)
+
+	// 3. ListReadyUploadOps and NextUploadRetryAt yield child 'create' when local parent folder is trashed.
+	trashedDir, err := st.CreateLocalNode(ctx, RootNodeID, "dead-dir", true, 100, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode dead-dir: %v", err)
+	}
+	orphanChild, err := st.CreateLocalNode(ctx, trashedDir.NodeID, "orphan.txt", false, 110, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode orphan: %v", err)
+	}
+	orphanOp, _ := st.EnqueueOrCoalesceContentUpload(ctx, orphanChild.NodeID, 0)
+	if _, err := st.writer.ExecContext(ctx, `UPDATE nodes SET trashed = 1 WHERE node_id = ?`, trashedDir.NodeID); err != nil {
+		t.Fatalf("trash parent: %v", err)
+	}
+	ready, err := st.ListReadyUploadOps(ctx, time.Now().Add(time.Minute).UnixNano(), 10)
+	if err != nil || len(ready) != 1 || ready[0].OpID != orphanOp {
+		t.Fatalf("ListReadyUploadOps with trashed parent = (%+v, %v), want op %d", ready, err, orphanOp)
+	}
+	if _, hasNext, err := st.NextUploadRetryAt(ctx); err != nil || !hasNext {
+		t.Fatalf("NextUploadRetryAt with trashed parent = (%v, %v)", hasNext, err)
 	}
 }

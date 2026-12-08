@@ -972,3 +972,85 @@ func TestFUSE_INV_STORE_03_DirtyAndOpenWriteLiveGetAttr(t *testing.T) {
 		t.Fatalf("live open-write stat = (size=%d blocks=%d), want (1500, 3)", liveStat.Size, liveStat.Blocks)
 	}
 }
+
+func TestFUSE_AppendPartialCleanProbeAndDirUtimens(t *testing.T) {
+	ctx := context.Background()
+	const tailPayload = "0123456789ABCDEF"
+	totalSize := int64(store.ChunkSize) + int64(len(tailPayload))
+	chunk0 := bytes.Repeat([]byte("A"), int(store.ChunkSize))
+	dl := fakeRangeFunc(func(_ context.Context, driveID string, start, end int64) ([]byte, error) {
+		if driveID == "drv-append-partial" && start >= store.ChunkSize {
+			return append([]byte(nil), tailPayload[start-store.ChunkSize:end-store.ChunkSize+1]...), nil
+		}
+		return nil, errors.New("unexpected download for " + driveID)
+	})
+	mnt, st, blobs := mountWritableTestFS(t, dl, nil)
+
+	rootID := store.RootNodeID
+	drvID := "drv-append-partial"
+	node, err := st.UpsertNode(ctx, store.Node{
+		ParentID:    &rootID,
+		DriveID:     &drvID,
+		DriveName:   "append.bin",
+		Size:        totalSize,
+		MTime:       5_000_000_000,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode append.bin: %v", err)
+	}
+	if err := blobs.WriteChunk(ctx, node.NodeID, 0, chunk0); err != nil {
+		t.Fatalf("WriteChunk partial local blob: %v", err)
+	}
+
+	target := filepath.Join(mnt, "append.bin")
+	probeF, err := os.OpenFile(target, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("Open(O_WRONLY) probe: %v", err)
+	}
+	var stProbe unix.Stat_t
+	if err := unix.Stat(target, &stProbe); err != nil {
+		_ = probeF.Close()
+		t.Fatalf("unix.Stat under probe: %v", err)
+	}
+	_ = probeF.Close()
+	if stProbe.Size != totalSize || stProbe.Mtim.Sec != 5 {
+		t.Fatalf("open O_WRONLY probe leaked partial blob attr: size=%d mtime=%d (want %d, 5)", stProbe.Size, stProbe.Mtim.Sec, totalSize)
+	}
+
+	appendF, err := os.OpenFile(target, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatalf("Open(O_WRONLY|O_APPEND): %v", err)
+	}
+	if _, err := appendF.WriteString("TAIL"); err != nil {
+		_ = appendF.Close()
+		t.Fatalf("WriteString append: %v", err)
+	}
+	if err := appendF.Close(); err != nil {
+		t.Fatalf("Close append: %v", err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || int64(len(got)) != totalSize+4 || string(got[store.ChunkSize:]) != tailPayload+"TAIL" {
+		t.Fatalf("ReadFile after append: len=%d err=%v tail=%q", len(got), err, string(got[min(len(got), int(store.ChunkSize)):]))
+	}
+
+	customTime := time.Date(2024, 5, 6, 7, 8, 9, 0, time.UTC)
+	dirPath := filepath.Join(mnt, "utimens-dir")
+	if err := os.Mkdir(dirPath, 0o755); err != nil {
+		t.Fatalf("Mkdir utimens-dir: %v", err)
+	}
+	if err := os.Chtimes(dirPath, customTime, customTime); err != nil {
+		t.Fatalf("os.Chtimes(subdir): %v", err)
+	}
+	if info, err := os.Stat(dirPath); err != nil || !info.ModTime().Equal(customTime) {
+		t.Fatalf("Stat(subdir) after Chtimes = (%v, %v), want %v", info, err, customTime)
+	}
+	if err := os.Chtimes(mnt, customTime, customTime); err != nil {
+		t.Fatalf("os.Chtimes(mount root): %v", err)
+	}
+	if rootNode, err := st.GetNode(ctx, store.RootNodeID); err != nil || rootNode.MTime != customTime.UnixNano() {
+		t.Fatalf("root GetNode mtime after Chtimes = (%d, %v), want %d", rootNode.MTime, err, customTime.UnixNano())
+	}
+}

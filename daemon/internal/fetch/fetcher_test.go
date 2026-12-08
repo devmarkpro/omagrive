@@ -1175,3 +1175,48 @@ func TestReadAtDirtyAndLocalOnlyOfflineAndHydrateForWrite(t *testing.T) {
 		t.Fatalf("ReadAt dirty triggered network download (%d -> %d)", beforeCalls, dlCalls.Load())
 	}
 }
+
+func TestReadAtRetriesAcrossDirtyCleanTransitions(t *testing.T) {
+	ctx := context.Background()
+	dl := stubRangeDownloader(func(_ context.Context, _ string, start, end int64) ([]byte, error) {
+		data := []byte("clean-drive-bytes")
+		return append([]byte(nil), data[start:end+1]...), nil
+	})
+	st, blobs, f := setupFetcherEnv(t, dl, 2)
+
+	// Case 1: Caller holds dirty=true snapshot, Uploader commits dirty: 1 -> 0 before ReadAt reads local blob.
+	n, err := st.CreateLocalNode(ctx, store.RootNodeID, "flip.txt", false, 100, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode: %v", err)
+	}
+	_, dirtySnap, err := blobs.WriteLocalAt(ctx, n.NodeID, []byte("clean-drive-bytes"), 0, 200)
+	if err != nil {
+		t.Fatalf("WriteLocalAt: %v", err)
+	}
+	opID, err := st.EnqueueOrCoalesceContentUpload(ctx, n.NodeID, 0)
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	if _, err := st.ApplyUploadCreateResult(ctx, n.NodeID, opID, dirtySnap.Generation, "drv-flip", "r1", "", "", int64(len("clean-drive-bytes")), 300, int64(len("clean-drive-bytes")), dirtySnap.MTime, false); err != nil {
+		t.Fatalf("ApplyUploadCreateResult: %v", err)
+	}
+	got := make([]byte, len("clean-drive-bytes"))
+	nr, err := f.ReadAt(ctx, dirtySnap, got, 0)
+	if err != nil || nr != len(got) || string(got) != "clean-drive-bytes" {
+		t.Fatalf("ReadAt across dirty->clean transition = (%d, %q, %v)", nr, got, err)
+	}
+
+	// Case 2: Caller holds clean snapshot, local writer flips dirty: 0 -> 1 before ReadChunkRangeExpected runs.
+	cleanNode := seedNodeFull(t, st, "drv-flip2", "flip2.txt", 12, true, true, "rev1", "")
+	if err := blobs.WriteChunk(ctx, cleanNode.NodeID, 0, []byte("0123456789ab")); err != nil {
+		t.Fatalf("WriteChunk: %v", err)
+	}
+	if _, _, err := blobs.WriteLocalAt(ctx, cleanNode.NodeID, []byte("LOCAL-NEW-12"), 0, 400); err != nil {
+		t.Fatalf("WriteLocalAt: %v", err)
+	}
+	got2 := make([]byte, 12)
+	nr2, err := f.ReadAt(ctx, cleanNode, got2, 0)
+	if err != nil || nr2 != 12 || string(got2) != "LOCAL-NEW-12" {
+		t.Fatalf("ReadAt across clean->dirty transition = (%d, %q, %v)", nr2, got2, err)
+	}
+}

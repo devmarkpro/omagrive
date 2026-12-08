@@ -539,6 +539,9 @@ func (b *BlobStore) CreateEmptyDirtyBlob(ctx context.Context, nodeID int64) erro
 	if err := validateEditableFileNode(node); err != nil {
 		return err
 	}
+	if node.Size != 0 {
+		return fmt.Errorf("create empty dirty blob for node %d: non-zero node size %d: %w", nodeID, node.Size, syscall.EINVAL)
+	}
 
 	path, f, newlyCreated, err := b.openLocalBlobLocked(nodeID, true)
 	if err != nil {
@@ -616,6 +619,9 @@ func (b *BlobStore) WriteLocalAt(ctx context.Context, nodeID int64, data []byte,
 	if offset < 0 {
 		return 0, Node{}, fmt.Errorf("write local node %d: invalid negative offset %d: %w", nodeID, offset, syscall.EINVAL)
 	}
+	if len(data) > 0 && offset > math.MaxInt64-int64(len(data)) {
+		return 0, Node{}, fmt.Errorf("write local node %d: offset+len exceeds int64: %w", nodeID, syscall.EFBIG)
+	}
 
 	unlock := b.lockNode(nodeID)
 	defer unlock()
@@ -640,6 +646,13 @@ func (b *BlobStore) WriteLocalAt(ctx context.Context, nodeID int64, data []byte,
 	newSize := node.Size
 	if len(data) > 0 && offset+int64(len(data)) > newSize {
 		newSize = offset + int64(len(data))
+	}
+	if info, statErr := f.Stat(); statErr != nil {
+		return 0, Node{}, fmt.Errorf("stat local blob for node %d: %w", nodeID, statErr)
+	} else if info.Size() > newSize {
+		if truncErr := f.Truncate(newSize); truncErr != nil {
+			return 0, Node{}, fmt.Errorf("trim oversized blob for node %d to %d: %w", nodeID, newSize, truncErr)
+		}
 	}
 	if mtimeNano <= 0 {
 		mtimeNano = time.Now().UnixNano()
@@ -686,7 +699,7 @@ func (b *BlobStore) ReadLocalDirtyAt(ctx context.Context, nodeID int64, dst []by
 		return 0, fmt.Errorf("%w: workspace stub node %d", ErrPermission, nodeID)
 	}
 	if !node.Dirty && node.DriveID != nil && *node.DriveID != "" {
-		return 0, fmt.Errorf("read local dirty node %d: clean Drive-backed node: %w", nodeID, syscall.EINVAL)
+		return 0, fmt.Errorf("%w: node %d is clean Drive-backed", ErrStaleNodeVersion, nodeID)
 	}
 	if offset >= node.Size {
 		return 0, io.EOF

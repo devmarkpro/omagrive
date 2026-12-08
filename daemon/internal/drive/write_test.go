@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -398,5 +399,69 @@ func TestFolderPatchMetaChildrenAndErrorClassification(t *testing.T) {
 	}
 	if IsTerminalDriveError(auth.ErrAuthRequired) || IsRetryableDriveError(auth.ErrAuthRequired) {
 		t.Fatal("expected ErrAuthRequired to be neither terminal nor generic-retryable")
+	}
+}
+
+func TestWriteSecurityRedactionRedirectLockAndQuota(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. ErrUploadHostMismatch must omit raw userinfo & query tokens.
+	srv, st := newMockUploadServer(t, 4)
+	cl := newTestDriveClient(t, ClientOptions{HTTPClient: srv.Client(), Endpoint: srv.URL})
+	secretURI := "https://alice:topsecret@evil.example/upload?access_token=ya29.supersecret"
+	_, hostErr := cl.UpdateFileResumable(ctx, ResumableUploadRequest{
+		DriveID:     "drv-sec",
+		Content:     bytes.NewReader([]byte("abcd")),
+		Size:        4,
+		ExistingURI: secretURI,
+	})
+	if !errors.Is(hostErr, ErrUploadHostMismatch) {
+		t.Fatalf("expected ErrUploadHostMismatch, got %v", hostErr)
+	}
+	for _, leak := range []string{"topsecret", "ya29.supersecret", "access_token", "alice"} {
+		if strings.Contains(hostErr.Error(), leak) {
+			t.Fatalf("ErrUploadHostMismatch leaked %q: %v", leak, hostErr)
+		}
+	}
+
+	// 2. parseUploadRangeHeader redacts Bearer/ya29 and rejects MaxInt64 overflow.
+	if _, rErr := parseUploadRangeHeader("bytes=0-99999999999999999999"); rErr == nil {
+		t.Fatal("expected parse error for oversized range")
+	}
+	if _, rErr := parseUploadRangeHeader(fmt.Sprintf("bytes=0-%d", math.MaxInt64)); rErr == nil {
+		t.Fatal("expected MaxInt64 overflow rejection")
+	}
+	if _, rErr := parseUploadRangeHeader("Bearer ya29.range-secret"); rErr == nil || strings.Contains(rErr.Error(), "ya29.range-secret") {
+		t.Fatalf("expected redacted Range error, got %v", rErr)
+	}
+
+	// 3. 3xx redirect from initiation/PUT fails closed without following redirect target.
+	var redirectTargetHit atomic.Bool
+	evilTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirectTargetHit.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer evilTarget.Close()
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", evilTarget.URL+"/steal")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer redirSrv.Close()
+	rClient := newTestDriveClient(t, ClientOptions{HTTPClient: redirSrv.Client(), Endpoint: redirSrv.URL})
+	if _, rErr := rClient.CreateFileResumable(ctx, ResumableUploadRequest{Name: "x.txt", Size: 0}); !errors.Is(rErr, ErrUploadHostMismatch) {
+		t.Fatalf("expected ErrUploadHostMismatch on 302 redirect, got %v", rErr)
+	}
+	if redirectTargetHit.Load() {
+		t.Fatal("3xx redirect target was unexpectedly contacted")
+	}
+
+	// 4. CreateFileResumable and UpdateFileResumable propagate ErrStorageQuotaExceeded.
+	st.force403 = "storageQuotaExceeded"
+	if _, err := cl.CreateFileResumable(ctx, ResumableUploadRequest{Name: "q.bin", Size: 0}); !errors.Is(err, ErrStorageQuotaExceeded) {
+		t.Fatalf("CreateFileResumable quota err = %v, want ErrStorageQuotaExceeded", err)
+	}
+	if _, err := cl.UpdateFileResumable(ctx, ResumableUploadRequest{DriveID: "drv-q", Size: 0}); !errors.Is(err, ErrStorageQuotaExceeded) {
+		t.Fatalf("UpdateFileResumable quota err = %v, want ErrStorageQuotaExceeded", err)
 	}
 }

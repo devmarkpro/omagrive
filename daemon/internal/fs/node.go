@@ -295,8 +295,7 @@ func (h *driveFileHandle) Release(ctx context.Context) syscall.Errno {
 	}
 	st := h.node.state
 	if h.writeMode {
-		st.decOpenWrite(h.node.nodeID)
-		if h.wrote.Load() {
+		if st.releaseOpenWrite(h.node.nodeID, h.wrote.Load()) {
 			rCtx, cancel := releaseContext(ctx)
 			st.scheduleNodeUpload(rCtx, h.node.nodeID)
 			cancel()

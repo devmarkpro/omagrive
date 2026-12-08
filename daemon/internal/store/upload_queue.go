@@ -292,6 +292,7 @@ func (s *Store) ListReadyUploadOps(ctx context.Context, nowNano int64, limit int
 					JOIN nodes p ON p.node_id = n.parent_id
 					WHERE n.node_id = q.node_id
 						AND p.node_id > 1
+						AND p.trashed = 0
 						AND (p.drive_id IS NULL OR p.drive_id = '')
 				)
 			)
@@ -342,7 +343,7 @@ func (s *Store) NextUploadRetryAt(ctx context.Context) (int64, bool, error) {
 		FROM upload_queue q
 		LEFT JOIN nodes n ON n.node_id = q.node_id
 		LEFT JOIN nodes p ON p.node_id = n.parent_id
-		WHERE q.op_type != 'create' OR p.node_id IS NULL OR p.node_id <= 1 OR COALESCE(p.drive_id, '') != ''`,
+		WHERE q.op_type != 'create' OR p.node_id IS NULL OR p.node_id <= 1 OR p.trashed != 0 OR COALESCE(p.drive_id, '') != ''`,
 	).Scan(&nextAt); err != nil {
 		return 0, false, fmt.Errorf("query next upload retry_after: %w", err)
 	}
@@ -493,15 +494,127 @@ func syncNodeChunksTx(ctx context.Context, tx *sql.Tx, nodeID, size, nowNano int
 	return nil
 }
 
+func resetOrDeleteSupersededUploadOpTx(ctx context.Context, tx *sql.Tx, nodeID, opID int64, opType string, newGen, nowNano int64) error {
+	var hasNewer int
+	if err := tx.QueryRowContext(
+		ctx,
+		`SELECT CASE WHEN EXISTS(
+			SELECT 1 FROM upload_queue
+			WHERE node_id = ? AND op_id != ? AND op_type IN ('create', 'update')
+		) THEN 1 ELSE 0 END`,
+		nodeID, opID,
+	).Scan(&hasNewer); err != nil {
+		return fmt.Errorf("check newer upload op for node %d: %w", nodeID, err)
+	}
+	if hasNewer != 0 {
+		if _, delErr := tx.ExecContext(ctx, `DELETE FROM upload_queue WHERE op_id = ?`, opID); delErr != nil {
+			return fmt.Errorf("delete superseded %s op %d: %w", opType, opID, delErr)
+		}
+		return nil
+	}
+	res, updErr := tx.ExecContext(
+		ctx,
+		`UPDATE upload_queue
+		SET resumable_uri = '', op_generation = ?, attempts = 0, last_error = '', retry_after = ?
+		WHERE op_id = ?`,
+		newGen, nowNano, opID,
+	)
+	if updErr != nil {
+		return fmt.Errorf("reset stale %s op %d: %w", opType, opID, updErr)
+	}
+	if rows, raErr := res.RowsAffected(); raErr == nil && rows == 0 {
+		nid := nodeID
+		if _, insErr := insertUploadOpTx(ctx, tx, UploadOp{
+			OpType:       opType,
+			NodeID:       &nid,
+			OpGeneration: newGen,
+			PayloadJSON:  "{}",
+			CreatedAt:    nowNano,
+			RetryAfter:   nowNano,
+		}); insErr != nil {
+			return insErr
+		}
+	}
+	return nil
+}
+
+func resolveUploadCommitMTime(currentNodeMTime, metaMTimeNano, opMTime int64) (effectiveMTime int64, needUtimens bool) {
+	if opMTime > 0 && currentNodeMTime != opMTime {
+		return currentNodeMTime, currentNodeMTime > 0
+	}
+	if metaMTimeNano > 0 {
+		return metaMTimeNano, false
+	}
+	return currentNodeMTime, false
+}
+
+func finalizeUploadOutcomeTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	nodeID, opID, effectiveSize, uploadedSize int64,
+	isDir, needUtimens bool,
+	effectiveMTime, nowNano int64,
+) error {
+	if isDir || effectiveSize != uploadedSize {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM chunks WHERE node_id = ?`, nodeID); err != nil {
+			return fmt.Errorf("clear chunks for node %d: %w", nodeID, err)
+		}
+	} else {
+		if err := syncNodeChunksTx(ctx, tx, nodeID, effectiveSize, nowNano); err != nil {
+			return err
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM upload_queue WHERE op_id = ?`, opID); err != nil {
+		return fmt.Errorf("delete completed upload op %d: %w", opID, err)
+	}
+
+	if needUtimens {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM upload_queue WHERE node_id = ? AND op_type = 'utimens'`, nodeID); err != nil {
+			return fmt.Errorf("clear stale utimens ops for node %d: %w", nodeID, err)
+		}
+		nid := nodeID
+		payload := fmt.Sprintf(`{"mtime":%d}`, effectiveMTime)
+		if _, err := insertUploadOpTx(ctx, tx, UploadOp{
+			OpType:      UploadOpUtimens,
+			NodeID:      &nid,
+			PayloadJSON: payload,
+			CreatedAt:   nowNano,
+			RetryAfter:  nowNano,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func enqueueDetachedTrashTx(ctx context.Context, tx *sql.Tx, driveID string, nowNano int64) error {
+	if driveID == "" {
+		return nil
+	}
+	td := driveID
+	_, err := insertUploadOpTx(ctx, tx, UploadOp{
+		OpType:        UploadOpTrash,
+		NodeID:        nil,
+		TargetDriveID: &td,
+		PayloadJSON:   "{}",
+		CreatedAt:     nowNano,
+		RetryAfter:    nowNano,
+	})
+	return err
+}
+
 // ApplyUploadCreateResult atomically commits a completed "create" upload under
-// pinGate.acquireExclusive. If nodeID is missing, trashed, has a mismatched
-// generation, or already owns a different Drive ID, it deletes opID, queues a
-// detached "trash" op for createdDriveID (INV-DATA-01), and returns superseded=true.
+// pinGate.acquireExclusive. If nodeID is missing, trashed, or already owns a
+// different Drive ID, it deletes opID, queues a detached "trash" op for
+// createdDriveID (INV-DATA-01), and returns superseded=true. If node.Generation
+// changed in flight without a drive_id assigned, it queues detached "trash" for
+// createdDriveID and resets/preserves the "create" op at node.Generation.
 func (s *Store) ApplyUploadCreateResult(
 	ctx context.Context,
 	nodeID, opID, opGeneration int64,
 	createdDriveID, revID, md5Hex, webViewLink string,
-	size, mtimeNano int64,
+	size, mtimeNano, uploadedSize, opMTime int64,
 	isDir bool,
 ) (superseded bool, err error) {
 	if ctx == nil {
@@ -530,25 +643,28 @@ func (s *Store) ApplyUploadCreateResult(
 
 	nowNano := time.Now().UnixNano()
 	alreadyAssigned := !missing && node.DriveID != nil && *node.DriveID != ""
-	if missing || node.Trashed || node.Generation != opGeneration || alreadyAssigned {
+	if missing || node.Trashed || alreadyAssigned {
 		if _, delErr := tx.ExecContext(ctx, `DELETE FROM upload_queue WHERE op_id = ?`, opID); delErr != nil {
 			return false, fmt.Errorf("delete superseded create op %d: %w", opID, delErr)
 		}
-		if createdDriveID != "" {
-			td := createdDriveID
-			if _, insErr := insertUploadOpTx(ctx, tx, UploadOp{
-				OpType:        UploadOpTrash,
-				NodeID:        nil,
-				TargetDriveID: &td,
-				PayloadJSON:   "{}",
-				CreatedAt:     nowNano,
-				RetryAfter:    nowNano,
-			}); insErr != nil {
-				return false, insErr
-			}
+		if trashErr := enqueueDetachedTrashTx(ctx, tx, createdDriveID, nowNano); trashErr != nil {
+			return false, trashErr
 		}
 		if commitErr := tx.Commit(); commitErr != nil {
 			return false, fmt.Errorf("commit superseded create op %d: %w", opID, commitErr)
+		}
+		return true, nil
+	}
+
+	if node.Generation != opGeneration {
+		if trashErr := enqueueDetachedTrashTx(ctx, tx, createdDriveID, nowNano); trashErr != nil {
+			return false, trashErr
+		}
+		if resetErr := resetOrDeleteSupersededUploadOpTx(ctx, tx, nodeID, opID, UploadOpCreate, node.Generation, nowNano); resetErr != nil {
+			return false, resetErr
+		}
+		if commitErr := tx.Commit(); commitErr != nil {
+			return false, fmt.Errorf("commit generation-superseded create op %d: %w", opID, commitErr)
 		}
 		return true, nil
 	}
@@ -557,10 +673,7 @@ func (s *Store) ApplyUploadCreateResult(
 		return false, errors.New("ApplyUploadCreateResult requires non-empty createdDriveID")
 	}
 
-	effectiveMTime := node.MTime
-	if mtimeNano > 0 {
-		effectiveMTime = mtimeNano
-	}
+	effectiveMTime, needUtimens := resolveUploadCommitMTime(node.MTime, mtimeNano, opMTime)
 	effectiveSize := size
 	if isDir {
 		effectiveSize = 0
@@ -593,18 +706,8 @@ func (s *Store) ApplyUploadCreateResult(
 		return false, fmt.Errorf("apply create result to node %d: %w", nodeID, err)
 	}
 
-	if isDir {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM chunks WHERE node_id = ?`, nodeID); err != nil {
-			return false, fmt.Errorf("clear chunks for dir node %d: %w", nodeID, err)
-		}
-	} else {
-		if err := syncNodeChunksTx(ctx, tx, nodeID, effectiveSize, nowNano); err != nil {
-			return false, err
-		}
-	}
-
-	if _, err := tx.ExecContext(ctx, `DELETE FROM upload_queue WHERE op_id = ?`, opID); err != nil {
-		return false, fmt.Errorf("delete completed create op %d: %w", opID, err)
+	if err := finalizeUploadOutcomeTx(ctx, tx, nodeID, opID, effectiveSize, uploadedSize, isDir, needUtimens, effectiveMTime, nowNano); err != nil {
+		return false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("commit ApplyUploadCreateResult for node %d: %w", nodeID, err)
@@ -620,7 +723,7 @@ func (s *Store) ApplyUploadUpdateResult(
 	ctx context.Context,
 	nodeID, opID, opGeneration int64,
 	revID, md5Hex string,
-	size, mtimeNano int64,
+	size, mtimeNano, uploadedSize, opMTime int64,
 ) (stale bool, err error) {
 	if ctx == nil {
 		return false, errors.New("ApplyUploadUpdateResult: context must not be nil")
@@ -658,45 +761,8 @@ func (s *Store) ApplyUploadUpdateResult(
 
 	nowNano := time.Now().UnixNano()
 	if node.Generation != opGeneration {
-		var hasNewer int
-		if err := tx.QueryRowContext(
-			ctx,
-			`SELECT CASE WHEN EXISTS(
-				SELECT 1 FROM upload_queue
-				WHERE node_id = ? AND op_id != ? AND op_type IN ('create', 'update')
-			) THEN 1 ELSE 0 END`,
-			nodeID, opID,
-		).Scan(&hasNewer); err != nil {
-			return false, fmt.Errorf("check newer upload op for node %d: %w", nodeID, err)
-		}
-		if hasNewer != 0 {
-			if _, delErr := tx.ExecContext(ctx, `DELETE FROM upload_queue WHERE op_id = ?`, opID); delErr != nil {
-				return false, fmt.Errorf("delete superseded update op %d: %w", opID, delErr)
-			}
-		} else {
-			res, updErr := tx.ExecContext(
-				ctx,
-				`UPDATE upload_queue
-				SET resumable_uri = '', op_generation = ?, attempts = 0, last_error = '', retry_after = ?
-				WHERE op_id = ?`,
-				node.Generation, nowNano, opID,
-			)
-			if updErr != nil {
-				return false, fmt.Errorf("reset stale update op %d: %w", opID, updErr)
-			}
-			if rows, raErr := res.RowsAffected(); raErr == nil && rows == 0 {
-				nid := nodeID
-				if _, insErr := insertUploadOpTx(ctx, tx, UploadOp{
-					OpType:       UploadOpUpdate,
-					NodeID:       &nid,
-					OpGeneration: node.Generation,
-					PayloadJSON:  "{}",
-					CreatedAt:    nowNano,
-					RetryAfter:   nowNano,
-				}); insErr != nil {
-					return false, insErr
-				}
-			}
+		if resetErr := resetOrDeleteSupersededUploadOpTx(ctx, tx, nodeID, opID, UploadOpUpdate, node.Generation, nowNano); resetErr != nil {
+			return false, resetErr
 		}
 		if commitErr := tx.Commit(); commitErr != nil {
 			return false, fmt.Errorf("commit stale generation check for op %d: %w", opID, commitErr)
@@ -704,10 +770,7 @@ func (s *Store) ApplyUploadUpdateResult(
 		return true, nil
 	}
 
-	effectiveMTime := node.MTime
-	if mtimeNano > 0 {
-		effectiveMTime = mtimeNano
-	}
+	effectiveMTime, needUtimens := resolveUploadCommitMTime(node.MTime, mtimeNano, opMTime)
 
 	if _, err := tx.ExecContext(
 		ctx,
@@ -726,11 +789,8 @@ func (s *Store) ApplyUploadUpdateResult(
 		return false, fmt.Errorf("apply update result to node %d: %w", nodeID, err)
 	}
 
-	if err := syncNodeChunksTx(ctx, tx, nodeID, size, nowNano); err != nil {
+	if err := finalizeUploadOutcomeTx(ctx, tx, nodeID, opID, size, uploadedSize, false, needUtimens, effectiveMTime, nowNano); err != nil {
 		return false, err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM upload_queue WHERE op_id = ?`, opID); err != nil {
-		return false, fmt.Errorf("delete completed update op %d: %w", opID, err)
 	}
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("commit ApplyUploadUpdateResult for node %d: %w", nodeID, err)

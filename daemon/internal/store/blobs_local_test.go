@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -202,5 +204,39 @@ func TestLocalBlobSymlinkAndPermissionRejection(t *testing.T) {
 	dirNode, _ := st.CreateLocalNode(ctx, RootNodeID, "adir", true, 100, false)
 	if err := bs.CreateEmptyDirtyBlob(ctx, dirNode.NodeID); !errors.Is(err, ErrIsDir) {
 		t.Fatalf("CreateEmptyDirtyBlob dir err = %v, want ErrIsDir", err)
+	}
+}
+
+func TestLocalBlobOverflowOversizedTrimAndStaleRead(t *testing.T) {
+	ctx := context.Background()
+	st, bs, _ := openTestBlobStore(t)
+
+	nonZero := seedQueueTestFolderAndFile(t, st, ctx, "nz.bin", 10)
+	if err := bs.CreateEmptyDirtyBlob(ctx, nonZero.NodeID); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("CreateEmptyDirtyBlob(Size=10) err = %v, want EINVAL", err)
+	}
+
+	if _, _, err := bs.WriteLocalAt(ctx, nonZero.NodeID, []byte("ab"), math.MaxInt64-1, 100); !errors.Is(err, syscall.EFBIG) {
+		t.Fatalf("WriteLocalAt overflow err = %v, want EFBIG", err)
+	}
+
+	// Oversized stale blob on disk trims to newSize during WriteLocalAt.
+	blobPath, err := bs.blobPath(nonZero.NodeID)
+	if err != nil {
+		t.Fatalf("blobPath: %v", err)
+	}
+	if err := os.WriteFile(blobPath, bytes.Repeat([]byte("Z"), 64), 0o600); err != nil {
+		t.Fatalf("seed oversized blob: %v", err)
+	}
+	if _, updated, err := bs.WriteLocalAt(ctx, nonZero.NodeID, []byte("OK"), 0, 200); err != nil || updated.Size != 10 {
+		t.Fatalf("WriteLocalAt oversized trim = (%+v, %v)", updated, err)
+	}
+	if sz, _, exists, err := bs.StatLocalBlob(nonZero.NodeID); err != nil || !exists || sz != 10 {
+		t.Fatalf("expected oversized blob trimmed to 10, got (%d, %v, %v)", sz, exists, err)
+	}
+
+	cleanNode := seedCleanDriveFileNode(t, st, ctx, "clean-stale.bin", 8)
+	if _, err := bs.ReadLocalDirtyAt(ctx, cleanNode.NodeID, make([]byte, 4), 0); !errors.Is(err, ErrStaleNodeVersion) {
+		t.Fatalf("ReadLocalDirtyAt clean node err = %v, want ErrStaleNodeVersion", err)
 	}
 }

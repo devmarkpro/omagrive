@@ -156,6 +156,8 @@ func (f *Fetcher) isClosed() bool {
 	return closed
 }
 
+const maxReadStateRetries = 3
+
 // ReadAt reads up to len(dst) bytes from node starting at offset, serving
 // Google Workspace stubs from metadata and streaming uncached binary ranges
 // via single-flight 4 MiB chunk fetches.
@@ -176,6 +178,34 @@ func (f *Fetcher) ReadAt(ctx context.Context, node store.Node, dst []byte, offse
 		return 0, nil
 	}
 
+	for attempt := 0; attempt <= maxReadStateRetries; attempt++ {
+		n, err := f.readAtOnce(ctx, node, dst, offset)
+		if err == nil || errors.Is(err, io.EOF) {
+			return n, err
+		}
+		if f.store != nil && attempt < maxReadStateRetries && (errors.Is(err, store.ErrStaleNodeVersion) || errors.Is(err, store.ErrDirtyNode)) {
+			fresh, getErr := f.store.GetNode(ctx, node.NodeID)
+			if getErr != nil {
+				return n, mapReadError(ctx, getErr, f.isClosed())
+			}
+			if fresh.Trashed {
+				return n, mapReadError(ctx, store.ErrNotFound, f.isClosed())
+			}
+			if fresh.IsDir {
+				return n, fmt.Errorf("fetch read: node %d is a directory: %w", fresh.NodeID, syscall.EISDIR)
+			}
+			cleanToDirtyTransition := fresh.Dirty != node.Dirty || (fresh.DriveID == nil) != (node.DriveID == nil)
+			if cleanToDirtyTransition {
+				node = fresh
+				continue
+			}
+		}
+		return n, mapReadError(ctx, err, f.isClosed())
+	}
+	return 0, mapReadError(ctx, store.ErrStaleNodeVersion, f.isClosed())
+}
+
+func (f *Fetcher) readAtOnce(ctx context.Context, node store.Node, dst []byte, offset int64) (int, error) {
 	if node.IsWorkspaceStub {
 		return f.readStub(node, dst, offset)
 	}
@@ -224,7 +254,7 @@ func (f *Fetcher) ReadAt(ctx context.Context, node store.Node, dst []byte, offse
 			f.store.TouchChunkAccess(node.NodeID, chunkIdx, time.Now().UnixNano())
 		} else {
 			if !errors.Is(err, store.ErrChunkNotCached) {
-				return written, mapReadError(ctx, err, f.isClosed())
+				return written, err
 			}
 			sliceData, err = f.fetchChunkSlice(ctx, node, chunkIdx, expectedChunkLen, inChunkStart, needInChunk, PriorityInteractive)
 			if err != nil {
@@ -543,10 +573,17 @@ func mapReadError(callerCtx context.Context, err error, fetcherClosed bool) erro
 		return nil
 	}
 	if errors.Is(err, syscall.EACCES) ||
+		errors.Is(err, store.ErrPermission) ||
 		errors.Is(err, drive.ErrInsufficientPermissions) ||
 		errors.Is(err, drive.ErrAbusiveFile) ||
 		errors.Is(err, drive.ErrDownloadQuotaExceeded) {
 		return fmt.Errorf("%s: %w", config.RedactString(err.Error()), syscall.EACCES)
+	}
+	if errors.Is(err, syscall.EINVAL) {
+		return fmt.Errorf("%s: %w", config.RedactString(err.Error()), syscall.EINVAL)
+	}
+	if errors.Is(err, syscall.EISDIR) || errors.Is(err, store.ErrIsDir) {
+		return fmt.Errorf("%s: %w", config.RedactString(err.Error()), syscall.EISDIR)
 	}
 	if errors.Is(err, store.ErrNotFound) {
 		return fmt.Errorf("%w: %s: %w", store.ErrNotFound, config.RedactString(err.Error()), syscall.ENOENT)

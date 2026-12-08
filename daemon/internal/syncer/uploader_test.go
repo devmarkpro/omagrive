@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -344,3 +345,144 @@ func TestUploaderAuthPauseTerminal403UtimensTrashAndRenameMove(t *testing.T) {
 }
 
 func strPtr(s string) *string { return &s }
+
+func TestUploaderReviewSecurityOrphanMoveAndCanceledCommit(t *testing.T) {
+	ctx := context.Background()
+	dw := &mockDriveWriter{}
+	st, blobs, u, _ := setupUploaderHarness(t, dw)
+	rootID := store.RootNodeID
+
+	// (a) INV-SEC-02: Bearer / query tokens are redacted from upload_queue.last_error and UploadStatus.LastError.
+	secFile, err := st.CreateLocalNode(ctx, rootID, "sec.txt", false, 100, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode secFile: %v", err)
+	}
+	if err := blobs.CreateEmptyDirtyBlob(ctx, secFile.NodeID); err != nil {
+		t.Fatalf("CreateEmptyDirtyBlob secFile: %v", err)
+	}
+	secOpID, err := st.EnqueueOrCoalesceContentUpload(ctx, secFile.NodeID, 0)
+	if err != nil {
+		t.Fatalf("enqueue secFile: %v", err)
+	}
+	dw.createFn = func(context.Context, drive.ResumableUploadRequest) (drive.FileMeta, error) {
+		return drive.FileMeta{}, errors.New("POST failed Bearer ya29.supersecret?access_token=tok123")
+	}
+	u.step(ctx)
+	pendingSec, _ := st.ListPendingUploadOps(ctx)
+	statusErr := u.Status(ctx).LastError
+	if len(pendingSec) != 1 || pendingSec[0].LastError == "" || statusErr == "" {
+		t.Fatalf("expected recorded sanitized error, ops=%+v statusErr=%q", pendingSec, statusErr)
+	}
+	for _, msg := range []string{pendingSec[0].LastError, statusErr} {
+		if strings.Contains(msg, "ya29.supersecret") || strings.Contains(msg, "tok123") {
+			t.Fatalf("INV-SEC-02 secret leaked in error: %q", msg)
+		}
+	}
+	_ = st.CompleteUploadOp(ctx, secOpID)
+	dw.createFn = nil
+
+	// (b) Orphaned child 'create' under trashed local folder is yielded by ListReadyUploadOps and retired cleanly.
+	deadDir, err := st.CreateLocalNode(ctx, rootID, "dead-dir", true, 100, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode deadDir: %v", err)
+	}
+	orphanFile, err := st.CreateLocalNode(ctx, deadDir.NodeID, "orphan.txt", false, 110, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode orphanFile: %v", err)
+	}
+	orphanOpID, _ := st.EnqueueOrCoalesceContentUpload(ctx, orphanFile.NodeID, 0)
+	if _, err := st.Writer().ExecContext(ctx, `UPDATE nodes SET trashed = 1 WHERE node_id = ?`, deadDir.NodeID); err != nil {
+		t.Fatalf("trash deadDir: %v", err)
+	}
+	readyOrphan, err := st.ListReadyUploadOps(ctx, time.Now().Add(time.Minute).UnixNano(), 10)
+	if err != nil || len(readyOrphan) != 1 || readyOrphan[0].OpID != orphanOpID {
+		t.Fatalf("ListReadyUploadOps orphan = (%+v, %v), want op %d", readyOrphan, err, orphanOpID)
+	}
+	u.step(ctx)
+	if n, err := st.CountPendingUploads(ctx); err != nil || n != 0 {
+		t.Fatalf("orphan create not retired cleanly: count=%d err=%v", n, err)
+	}
+
+	// (c) UploadOpMove targeting local folder without drive_id retries and succeeds after CreateFolder completes.
+	dstLocal, err := st.CreateLocalNode(ctx, rootID, "pending-dst", true, 200, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode dstLocal: %v", err)
+	}
+	mvFile, err := st.UpsertNode(ctx, store.Node{
+		ParentID: &rootID, DriveID: strPtr("drv-mv"), DriveName: "mv.txt", CanEdit: true, CanDownload: true, CanTrash: true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode mvFile: %v", err)
+	}
+	mvPayload, _ := json.Marshal(metadataOpPayload{NewParentNodeID: &dstLocal.NodeID, OldParentNodeID: &rootID})
+	mvOpID, err := st.EnqueueUploadOp(ctx, store.UploadOp{OpType: store.UploadOpMove, NodeID: &mvFile.NodeID, PayloadJSON: string(mvPayload)})
+	if err != nil {
+		t.Fatalf("EnqueueUploadOp move: %v", err)
+	}
+	var moved atomic.Bool
+	dw.patchFn = func(_ context.Context, id string, patch drive.MetadataPatch) (drive.FileMeta, error) {
+		if id == "drv-mv" && len(patch.AddParents) == 1 && patch.AddParents[0] == "drv-dir-pending-dst" &&
+			len(patch.RemoveParents) == 1 && patch.RemoveParents[0] == "root" {
+			moved.Store(true)
+		}
+		return drive.FileMeta{ID: id}, nil
+	}
+	u.step(ctx)
+	pendingMv, _ := st.ListPendingUploadOps(ctx)
+	if len(pendingMv) != 1 || pendingMv[0].OpID != mvOpID || pendingMv[0].Attempts != 1 || moved.Load() {
+		t.Fatalf("expected move to retry (not drop) while target parent lacks drive_id: %+v moved=%v", pendingMv, moved.Load())
+	}
+	if _, err := st.EnqueueUploadOp(ctx, store.UploadOp{OpType: store.UploadOpCreate, NodeID: &dstLocal.NodeID}); err != nil {
+		t.Fatalf("enqueue dstLocal create: %v", err)
+	}
+	if _, err := st.Writer().ExecContext(ctx, `UPDATE upload_queue SET retry_after = 0 WHERE op_id = ?`, mvOpID); err != nil {
+		t.Fatalf("reset move retry_after: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		delay, _ := u.step(ctx)
+		if count, cErr := st.CountPendingUploads(ctx); cErr == nil && count == 0 && moved.Load() {
+			break
+		}
+		if delay > 0 {
+			time.Sleep(delay + time.Millisecond)
+		}
+	}
+	if n, err := st.CountPendingUploads(ctx); err != nil || n != 0 || !moved.Load() {
+		t.Fatalf("expected parent create + move to succeed: pending=%d err=%v moved=%v", n, err, moved.Load())
+	}
+	dw.patchFn = nil
+
+	// (d) processCreateOp persists ApplyUploadCreateResult even when ctx cancels during upload before SQLite commit.
+	cFile, err := st.CreateLocalNode(ctx, rootID, "cancel-commit.txt", false, 300, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode cFile: %v", err)
+	}
+	if _, _, err := blobs.WriteLocalAt(ctx, cFile.NodeID, []byte("hello"), 0, 300); err != nil {
+		t.Fatalf("WriteLocalAt cFile: %v", err)
+	}
+	if _, err := st.EnqueueOrCoalesceContentUpload(ctx, cFile.NodeID, 0); err != nil {
+		t.Fatalf("enqueue cFile: %v", err)
+	}
+	opsCancel, _ := st.ListPendingUploadOps(ctx)
+	if len(opsCancel) != 1 {
+		t.Fatalf("expected 1 pending op for cFile, got %+v", opsCancel)
+	}
+	uploadCtx, cancelUpload := context.WithCancel(ctx)
+	dw.createFn = func(_ context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error) {
+		cancelUpload()
+		return drive.FileMeta{
+			ID: "drv-canceled-ok", Name: req.Name, Size: 5, HeadRevisionID: "rev-c", MD5Checksum: "md5-c", ModifiedTimeUnixNano: 300,
+		}, nil
+	}
+	if err := u.processOp(uploadCtx, opsCancel[0]); err != nil {
+		t.Fatalf("processOp with canceled ctx post-upload: %v", err)
+	}
+	gotC, err := st.GetNode(ctx, cFile.NodeID)
+	if err != nil || gotC.DriveID == nil || *gotC.DriveID != "drv-canceled-ok" || gotC.Dirty {
+		t.Fatalf("expected ApplyUploadCreateResult committed despite ctx cancel: node=%+v err=%v", gotC, err)
+	}
+	if n, err := st.CountPendingUploads(ctx); err != nil || n != 0 {
+		t.Fatalf("expected empty queue after canceled-ctx commit: count=%d err=%v", n, err)
+	}
+}

@@ -41,8 +41,9 @@ type mountState struct {
 	uploadDebounce time.Duration
 	logger         *slog.Logger
 
-	openWriteMu     sync.Mutex
-	openWriteCounts map[int64]int
+	openWriteMu        sync.Mutex
+	openWriteCounts    map[int64]int
+	pendingDirtyUpload map[int64]bool
 }
 
 func newMountState(opts MountOptions, logger *slog.Logger) *mountState {
@@ -62,15 +63,16 @@ func newMountState(opts MountOptions, logger *slog.Logger) *mountState {
 		debounce = 0
 	}
 	return &mountState{
-		store:           opts.Store,
-		reader:          opts.Reader,
-		blobs:           opts.Blobs,
-		hydrator:        hydrator,
-		handles:         opts.HandleTracker,
-		notifier:        opts.UploadNotifier,
-		uploadDebounce:  debounce,
-		logger:          logger,
-		openWriteCounts: make(map[int64]int),
+		store:              opts.Store,
+		reader:             opts.Reader,
+		blobs:              opts.Blobs,
+		hydrator:           hydrator,
+		handles:            opts.HandleTracker,
+		notifier:           opts.UploadNotifier,
+		uploadDebounce:     debounce,
+		logger:             logger,
+		openWriteCounts:    make(map[int64]int),
+		pendingDirtyUpload: make(map[int64]bool),
 	}
 }
 
@@ -80,25 +82,34 @@ func (s *mountState) incOpenWrite(nodeID int64) {
 	s.openWriteMu.Unlock()
 }
 
-func (s *mountState) decOpenWrite(nodeID int64) {
+func (s *mountState) releaseOpenWrite(nodeID int64, handleWrote bool) bool {
 	s.openWriteMu.Lock()
-	if cur := s.openWriteCounts[nodeID]; cur <= 1 {
-		delete(s.openWriteCounts, nodeID)
-	} else {
-		s.openWriteCounts[nodeID] = cur - 1
+	defer s.openWriteMu.Unlock()
+	if handleWrote {
+		s.pendingDirtyUpload[nodeID] = true
 	}
-	s.openWriteMu.Unlock()
+	cur := s.openWriteCounts[nodeID]
+	if cur <= 1 {
+		delete(s.openWriteCounts, nodeID)
+		if s.pendingDirtyUpload[nodeID] {
+			delete(s.pendingDirtyUpload, nodeID)
+			return true
+		}
+		return false
+	}
+	s.openWriteCounts[nodeID] = cur - 1
+	return false
 }
 
-func (s *mountState) openWriteCount(nodeID int64) int {
+func (s *mountState) markSetattrDirtyAndShouldSchedule(nodeID int64) bool {
 	s.openWriteMu.Lock()
-	cnt := s.openWriteCounts[nodeID]
-	s.openWriteMu.Unlock()
-	return cnt
-}
-
-func (s *mountState) hasOpenWrite(nodeID int64) bool {
-	return s.openWriteCount(nodeID) > 0
+	defer s.openWriteMu.Unlock()
+	if s.openWriteCounts[nodeID] > 0 {
+		s.pendingDirtyUpload[nodeID] = true
+		return false
+	}
+	delete(s.pendingDirtyUpload, nodeID)
+	return true
 }
 
 func (s *mountState) notifyUpload() {
@@ -136,14 +147,11 @@ func (d *DriveNode) fillNodeAttr(n store.Node, out *fuse.Attr) syscall.Errno {
 	if n.IsDir || d.state == nil || d.state.blobs == nil {
 		return 0
 	}
-	if !n.Dirty && n.DriveID != nil && !d.state.hasOpenWrite(n.NodeID) {
+	if !n.Dirty && n.DriveID != nil {
 		return 0
 	}
 	sz, blobMTime, exists, err := d.state.blobs.StatLocalBlob(n.NodeID)
 	if err != nil {
-		if errors.Is(err, store.ErrBlobSymlink) {
-			return syscall.EIO
-		}
 		return syscall.EIO
 	}
 	if !exists {
@@ -156,7 +164,7 @@ func (d *DriveNode) fillNodeAttr(n store.Node, out *fuse.Attr) syscall.Errno {
 		out.Size = 0
 		out.Blocks = 0
 	}
-	if blobMTime > 0 {
+	if blobMTime != 0 {
 		sec, nsec := splitUnixNano(blobMTime)
 		out.Mtime = sec
 		out.Mtimensec = nsec
@@ -197,7 +205,9 @@ func (d *DriveNode) Create(ctx context.Context, name string, _ uint32, _ uint32,
 		return nil, nil, 0, mapWriteErrno(ctx, err)
 	}
 	if err := d.state.blobs.CreateEmptyDirtyBlob(ctx, node.NodeID); err != nil {
-		_ = d.state.store.DeleteLocalNodeIfUnuploaded(ctx, node.NodeID)
+		rCtx, cancel := releaseContext(ctx)
+		_ = d.state.store.DeleteLocalNodeIfUnuploaded(rCtx, node.NodeID)
+		cancel()
 		return nil, nil, 0, mapWriteErrno(ctx, err)
 	}
 	if node.NodeID <= store.RootNodeID {
@@ -252,8 +262,66 @@ func (d *DriveNode) Mkdir(ctx context.Context, name string, _ uint32, out *fuse.
 	return inode, 0
 }
 
+const maxWriteHydrationRetries = 4
+
+func isRetryableWriteErr(err error) bool {
+	return errors.Is(err, store.ErrIncompleteHydration) ||
+		errors.Is(err, store.ErrDirtyNode) ||
+		errors.Is(err, store.ErrStaleNodeVersion)
+}
+
+func (d *DriveNode) mutateWithHydrationRetry(
+	ctx context.Context,
+	allowHydrate bool,
+	mutateFn func(node store.Node, nowNano int64) (store.Node, error),
+) (store.Node, error) {
+	if d.state.handles != nil {
+		d.state.handles.OnOpen(d.nodeID)
+		defer d.state.handles.OnRelease(d.nodeID)
+	}
+	for attempt := 0; attempt <= maxWriteHydrationRetries; attempt++ {
+		node, errno := d.loadActiveNode(ctx)
+		if errno != 0 {
+			return store.Node{}, errno
+		}
+		if node.IsDir {
+			return store.Node{}, syscall.EISDIR
+		}
+		if d.state.blobs == nil || !node.CanEdit || node.IsWorkspaceStub {
+			return store.Node{}, writeErrno(node)
+		}
+
+		updated, err := mutateFn(node, time.Now().UnixNano())
+		if err == nil {
+			return updated, nil
+		}
+		if attempt == maxWriteHydrationRetries || !isRetryableWriteErr(err) {
+			return store.Node{}, err
+		}
+
+		fresh, fErrno := d.loadActiveNode(ctx)
+		if fErrno != 0 {
+			return store.Node{}, fErrno
+		}
+		if fresh.IsDir {
+			return store.Node{}, syscall.EISDIR
+		}
+		if !fresh.CanEdit || fresh.IsWorkspaceStub {
+			return store.Node{}, syscall.EACCES
+		}
+		if allowHydrate && !fresh.Dirty && fresh.DriveID != nil {
+			if hErr := d.state.hydrateForWrite(ctx, fresh); hErr != nil {
+				if !isRetryableWriteErr(hErr) || attempt == maxWriteHydrationRetries-1 {
+					return store.Node{}, hErr
+				}
+			}
+		}
+	}
+	return store.Node{}, store.ErrIncompleteHydration
+}
+
 // Write modifies local file content, hydrating uncached clean Drive-backed files
-// first before applying partial local edits.
+// first under HandleTracker eviction protection before applying partial local edits.
 func (d *DriveNode) Write(ctx context.Context, fh gofusefs.FileHandle, data []byte, off int64) (uint32, syscall.Errno) {
 	if ctx == nil {
 		return 0, syscall.EINVAL
@@ -261,35 +329,25 @@ func (d *DriveNode) Write(ctx context.Context, fh gofusefs.FileHandle, data []by
 	if h, ok := fh.(*driveFileHandle); ok && !h.writeMode {
 		return 0, syscall.EBADF
 	}
-	node, errno := d.loadActiveNode(ctx)
-	if errno != 0 {
-		return 0, errno
-	}
-	if node.IsDir {
-		return 0, syscall.EISDIR
-	}
-	if d.state.blobs == nil || !node.CanEdit || node.IsWorkspaceStub {
-		return 0, writeErrno(node)
-	}
 
-	nowNano := time.Now().UnixNano()
-	written, _, err := d.state.blobs.WriteLocalAt(ctx, node.NodeID, data, off, nowNano)
-	if errors.Is(err, store.ErrIncompleteHydration) {
-		if hErr := d.state.hydrateForWrite(ctx, node); hErr != nil {
-			return 0, mapWriteErrno(ctx, hErr)
+	var written int
+	if _, err := d.mutateWithHydrationRetry(ctx, true, func(node store.Node, nowNano int64) (store.Node, error) {
+		n, updated, wErr := d.state.blobs.WriteLocalAt(ctx, node.NodeID, data, off, nowNano)
+		if wErr == nil {
+			written = n
 		}
-		written, _, err = d.state.blobs.WriteLocalAt(ctx, node.NodeID, data, off, nowNano)
-	}
-	if err != nil {
+		return updated, wErr
+	}); err != nil {
 		return 0, mapWriteErrno(ctx, err)
 	}
+
 	if written < 0 || int64(written) > math.MaxUint32 {
 		return 0, syscall.EIO
 	}
 	if h, ok := fh.(*driveFileHandle); ok && h != nil {
 		h.wrote.Store(true)
 	} else {
-		d.state.scheduleNodeUpload(ctx, node.NodeID)
+		d.state.scheduleNodeUpload(ctx, d.nodeID)
 	}
 	return uint32(written), 0
 }
@@ -324,6 +382,7 @@ func (d *DriveNode) Setattr(ctx context.Context, fh gofusefs.FileHandle, in *fus
 	}
 
 	newSize, hasSize := in.GetSize()
+	shouldScheduleUpload := false
 	if hasSize {
 		if node.IsDir {
 			return syscall.EISDIR
@@ -332,14 +391,14 @@ func (d *DriveNode) Setattr(ctx context.Context, fh gofusefs.FileHandle, in *fus
 			return syscall.EFBIG
 		}
 		var err error
-		node, err = d.truncateNodeForSetattr(ctx, node, int64(newSize))
+		node, err = d.truncateNodeForSetattr(ctx, int64(newSize))
 		if err != nil {
 			return mapWriteErrno(ctx, err)
 		}
 		if h, ok := fh.(*driveFileHandle); ok && h != nil && h.writeMode {
 			h.wrote.Store(true)
-		} else if d.state.openWriteCount(node.NodeID) == 0 {
-			d.state.scheduleNodeUpload(ctx, node.NodeID)
+		} else {
+			shouldScheduleUpload = d.state.markSetattrDirtyAndShouldSchedule(node.NodeID)
 		}
 	}
 
@@ -354,13 +413,18 @@ func (d *DriveNode) Setattr(ctx context.Context, fh gofusefs.FileHandle, in *fus
 		if err != nil {
 			return mapWriteErrno(ctx, err)
 		}
-		if err := d.state.blobs.SetLocalBlobMTime(ctx, node.NodeID, mtimeNano); err != nil {
-			return mapWriteErrno(ctx, err)
+		if !updated.IsDir {
+			if err := d.state.blobs.SetLocalBlobMTime(ctx, node.NodeID, mtimeNano); err != nil {
+				return mapWriteErrno(ctx, err)
+			}
 		}
 		node = updated
-		if !hasSize && node.DriveID != nil && !node.Dirty {
-			d.state.notifyUpload()
-		}
+	}
+
+	if shouldScheduleUpload {
+		d.state.scheduleNodeUpload(ctx, node.NodeID)
+	} else if hasMTime && !hasSize && node.DriveID != nil && !node.Dirty {
+		d.state.notifyUpload()
 	}
 
 	// Spike S04: chmod / chown / atime changes are POSIX no-ops on Drive files.
@@ -371,19 +435,13 @@ func (d *DriveNode) Setattr(ctx context.Context, fh gofusefs.FileHandle, in *fus
 	return 0
 }
 
-func (d *DriveNode) truncateNodeForSetattr(ctx context.Context, node store.Node, targetSize int64) (store.Node, error) {
+func (d *DriveNode) truncateNodeForSetattr(ctx context.Context, targetSize int64) (store.Node, error) {
 	if targetSize < 0 {
 		return store.Node{}, syscall.EINVAL
 	}
-	nowNano := time.Now().UnixNano()
-	updated, err := d.state.blobs.TruncateLocal(ctx, node.NodeID, targetSize, nowNano)
-	if errors.Is(err, store.ErrIncompleteHydration) && targetSize > 0 {
-		if hErr := d.state.hydrateForWrite(ctx, node); hErr != nil {
-			return store.Node{}, hErr
-		}
-		updated, err = d.state.blobs.TruncateLocal(ctx, node.NodeID, targetSize, nowNano)
-	}
-	return updated, err
+	return d.mutateWithHydrationRetry(ctx, targetSize > 0, func(node store.Node, nowNano int64) (store.Node, error) {
+		return d.state.blobs.TruncateLocal(ctx, node.NodeID, targetSize, nowNano)
+	})
 }
 
 func validateFSPOSIXName(name string) syscall.Errno {
