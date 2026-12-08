@@ -1,10 +1,12 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -2120,5 +2122,194 @@ func TestINV_DATA_02_ApplyInitialCrawlPreservesPinnedSubtrees(t *testing.T) {
 				t.Fatalf("pruned node %q chunk count = (%d, %v), want 0", pruned.driveID, cnt, err)
 			}
 		}
+	}
+}
+
+func TestBlobStore_WriteChunkExpectedStaleRevision(t *testing.T) {
+	ctx := context.Background()
+	st, bs, _ := openTestBlobStore(t)
+
+	upsertRev := func(rev, md5 string) (Node, error) {
+		return st.UpsertNode(ctx, Node{
+			ParentID:         intPtr(RootNodeID),
+			DriveID:          strPtr("stale-write-drv"),
+			DriveName:        "payload.bin",
+			Size:             4096,
+			CanEdit:          true,
+			CanDownload:      true,
+			CanTrash:         true,
+			RemoteRevisionID: rev,
+			RemoteMD5:        md5,
+		})
+	}
+	nodeA, err := upsertRev("rev-A", "md5-A")
+	if err != nil {
+		t.Fatalf("UpsertNode rev-A: %v", err)
+	}
+
+	bs.faultBeforeCommit = func(nodeID, _ int64) error {
+		if nodeID != nodeA.NodeID {
+			return nil
+		}
+		_, upErr := upsertRev("rev-B", "md5-B")
+		return upErr
+	}
+
+	expectA := ChunkWriteExpectation{
+		Generation:       nodeA.Generation,
+		RemoteRevisionID: "rev-A",
+		RemoteMD5:        "md5-A",
+		Size:             4096,
+		DriveID:          "stale-write-drv",
+	}
+	err = bs.WriteChunkExpected(ctx, nodeA.NodeID, 0, bytes.Repeat([]byte("A"), 4096), expectA)
+	bs.faultBeforeCommit = nil
+	if !errors.Is(err, ErrStaleNodeVersion) {
+		t.Fatalf("WriteChunkExpected err = %v, want ErrStaleNodeVersion", err)
+	}
+
+	var chunkCount int
+	if qErr := st.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM chunks WHERE node_id = ?`, nodeA.NodeID).Scan(&chunkCount); qErr != nil || chunkCount != 0 {
+		t.Fatalf("chunks rows = (%d, %v), want 0 after stale abort", chunkCount, qErr)
+	}
+}
+
+func TestBlobStore_ReadChunkRange(t *testing.T) {
+	ctx := context.Background()
+	st, bs, _ := openTestBlobStore(t)
+
+	node, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(RootNodeID),
+		DriveID:     strPtr("range-read-drv"),
+		DriveName:   "range.bin",
+		Size:        32,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+
+	payload := []byte("0123456789abcdefghijklmnopqrstuv")
+	if err := bs.WriteChunk(ctx, node.NodeID, 0, payload); err != nil {
+		t.Fatalf("WriteChunk: %v", err)
+	}
+
+	// Sub-slice read from middle of chunk.
+	sub, err := bs.ReadChunkRange(ctx, node.NodeID, 0, 10, 6)
+	if err != nil || string(sub) != "abcdef" {
+		t.Fatalf("ReadChunkRange mid = (%q, %v), want %q", string(sub), err, "abcdef")
+	}
+
+	// Reading past recorded byte_len or zero length returns empty slice cleanly.
+	if empty, eErr := bs.ReadChunkRange(ctx, node.NodeID, 0, 32, 8); eErr != nil || len(empty) != 0 {
+		t.Fatalf("ReadChunkRange at byteLen = (%d, %v), want (0, nil)", len(empty), eErr)
+	}
+	if zero, zErr := bs.ReadChunkRange(ctx, node.NodeID, 0, 5, 0); zErr != nil || len(zero) != 0 {
+		t.Fatalf("ReadChunkRange len=0 = (%d, %v), want (0, nil)", len(zero), zErr)
+	}
+
+	// Bounds checks reject invalid offsets and lengths.
+	for _, tc := range []struct {
+		off, length int64
+	}{
+		{-1, 4},
+		{ChunkSize + 1, 4},
+		{0, -1},
+		{0, ChunkSize + 1},
+	} {
+		if _, bErr := bs.ReadChunkRange(ctx, node.NodeID, 0, tc.off, tc.length); bErr == nil {
+			t.Fatalf("ReadChunkRange(%d, %d) expected bounds error", tc.off, tc.length)
+		}
+	}
+
+	// Truncated backing blob fails with io.ErrUnexpectedEOF even on ReadChunkRange.
+	blobPath, err := bs.blobPath(node.NodeID)
+	if err != nil {
+		t.Fatalf("blobPath: %v", err)
+	}
+	if err := os.Truncate(blobPath, 8); err != nil {
+		t.Fatalf("Truncate: %v", err)
+	}
+	if _, tErr := bs.ReadChunkRange(ctx, node.NodeID, 0, 2, 4); !errors.Is(tErr, io.ErrUnexpectedEOF) {
+		t.Fatalf("truncated ReadChunkRange err = %v, want io.ErrUnexpectedEOF", tErr)
+	}
+}
+
+func TestBlobStore_ReadChunkRangeExpected(t *testing.T) {
+	ctx := context.Background()
+	st, bs, _ := openTestBlobStore(t)
+
+	seed := func(rev, md5 string, size int64) Node {
+		t.Helper()
+		n, err := st.UpsertNode(ctx, Node{
+			ParentID:         intPtr(RootNodeID),
+			DriveID:          strPtr("exp-read-drv"),
+			DriveName:        "multi.bin",
+			Size:             size,
+			CanEdit:          true,
+			CanDownload:      true,
+			CanTrash:         true,
+			RemoteRevisionID: rev,
+			RemoteMD5:        md5,
+		})
+		if err != nil {
+			t.Fatalf("UpsertNode(%s): %v", rev, err)
+		}
+		return n
+	}
+
+	nodeA := seed("rev-A", "md5-A", ChunkSize+64)
+	if err := bs.WriteChunk(ctx, nodeA.NodeID, 0, bytes.Repeat([]byte("A"), int(ChunkSize))); err != nil {
+		t.Fatalf("WriteChunk(0): %v", err)
+	}
+	expectA := ChunkWriteExpectation{
+		Generation:       nodeA.Generation,
+		RemoteRevisionID: "rev-A",
+		RemoteMD5:        "md5-A",
+		Size:             ChunkSize + 64,
+		DriveID:          "exp-read-drv",
+	}
+
+	got, err := bs.ReadChunkRangeExpected(ctx, nodeA.NodeID, 0, 4, 8, expectA)
+	if err != nil || string(got) != "AAAAAAAA" {
+		t.Fatalf("matching ReadChunkRangeExpected = (%q, %v), want AAAAAAAA", string(got), err)
+	}
+	// Missing cached chunk 1 while node still matches expectA must report ErrChunkNotCached.
+	if _, err := bs.ReadChunkRangeExpected(ctx, nodeA.NodeID, 1, 0, 16, expectA); !errors.Is(err, ErrChunkNotCached) {
+		t.Fatalf("uncached matching chunk err = %v, want ErrChunkNotCached", err)
+	}
+
+	// Once rev-B commits, even uncached chunk 1 under expectA must fail with ErrStaleNodeVersion.
+	nodeB := seed("rev-B", "md5-B", ChunkSize+64)
+	if err := bs.WriteChunk(ctx, nodeB.NodeID, 0, bytes.Repeat([]byte("B"), int(ChunkSize))); err != nil {
+		t.Fatalf("WriteChunk(rev-B, 0): %v", err)
+	}
+	for _, chunkIdx := range []int64{0, 1} {
+		if _, err := bs.ReadChunkRangeExpected(ctx, nodeA.NodeID, chunkIdx, 0, 16, expectA); !errors.Is(err, ErrStaleNodeVersion) {
+			t.Fatalf("stale chunk %d err = %v, want ErrStaleNodeVersion", chunkIdx, err)
+		}
+	}
+
+	expectB := ChunkWriteExpectation{
+		Generation:       nodeB.Generation,
+		RemoteRevisionID: "rev-B",
+		RemoteMD5:        "md5-B",
+		Size:             ChunkSize + 64,
+		DriveID:          "exp-read-drv",
+	}
+	// Marking dirty or trashed or deleting node must reject subsequent expected reads.
+	if err := st.SetDirty(ctx, nodeB.NodeID, true); err != nil {
+		t.Fatalf("SetDirty: %v", err)
+	}
+	if _, err := bs.ReadChunkRangeExpected(ctx, nodeB.NodeID, 0, 0, 8, expectB); !errors.Is(err, ErrStaleNodeVersion) {
+		t.Fatalf("dirty node expected read err = %v, want ErrStaleNodeVersion", err)
+	}
+	if _, err := st.Writer().ExecContext(ctx, `DELETE FROM nodes WHERE node_id = ?`, nodeB.NodeID); err != nil {
+		t.Fatalf("DELETE FROM nodes: %v", err)
+	}
+	if _, err := bs.ReadChunkRangeExpected(ctx, nodeB.NodeID, 0, 0, 8, expectB); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deleted node expected read err = %v, want ErrNotFound", err)
 	}
 }

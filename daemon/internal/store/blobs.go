@@ -39,7 +39,19 @@ var (
 	ErrBlobSymlink = errors.New("symlink is not permitted in blobs directory")
 	// ErrDirtyNode indicates WriteChunk refused to overwrite a dirty node's local blob.
 	ErrDirtyNode = errors.New("cannot write remote cache chunk on dirty node")
+	// ErrStaleNodeVersion indicates node metadata/revision changed during a remote chunk write.
+	ErrStaleNodeVersion = errors.New("node version changed during chunk write")
 )
+
+// ChunkWriteExpectation pins a remote chunk write to the exact active node version
+// and content metadata that was active when the download started.
+type ChunkWriteExpectation struct {
+	Generation       int64
+	RemoteRevisionID string
+	RemoteMD5        string
+	Size             int64
+	DriveID          string
+}
 
 // BlobStore manages sparse per-node cache blobs at <blobsDir>/<node_id>
 // backed by SQLite chunk tracking in Store (INV-STORE-01, INV-STORE-03, INV-DATA-02).
@@ -238,6 +250,64 @@ func (b *BlobStore) blobPath(nodeID int64) (string, error) {
 // durably invalidates/checkpoints previously occupied clean slots before reuse.
 // Dirty nodes are rejected with ErrDirtyNode (INV-DATA-03).
 func (b *BlobStore) WriteChunk(ctx context.Context, nodeID, chunkIndex int64, data []byte) error {
+	return b.writeChunk(ctx, nodeID, chunkIndex, data, nil)
+}
+
+// WriteChunkExpected behaves like WriteChunk but additionally pins the write
+// to expect so concurrent remote revision or size changes abort with
+// ErrStaleNodeVersion before disk writes and inside the SQLite commit transaction.
+func (b *BlobStore) WriteChunkExpected(ctx context.Context, nodeID, chunkIndex int64, data []byte, expect ChunkWriteExpectation) error {
+	return b.writeChunk(ctx, nodeID, chunkIndex, data, &expect)
+}
+
+type nodeStateRow struct {
+	dirty     int
+	trashed   int
+	gen       int64
+	remoteRev string
+	remoteMD5 string
+	size      int64
+	driveID   string
+	isDir     int
+	isStub    int
+}
+
+func (r nodeStateRow) checkExpectation(nodeID int64, expect ChunkWriteExpectation) error {
+	if r.trashed != 0 || r.isDir != 0 || r.isStub != 0 {
+		return fmt.Errorf("%w: node_id %d non-downloadable state", ErrStaleNodeVersion, nodeID)
+	}
+	if r.gen != expect.Generation || r.remoteRev != expect.RemoteRevisionID || r.remoteMD5 != expect.RemoteMD5 || r.size != expect.Size || r.driveID != expect.DriveID {
+		return fmt.Errorf("%w: node_id %d", ErrStaleNodeVersion, nodeID)
+	}
+	return nil
+}
+
+func validateNodeWriteState(ctx context.Context, q queryRunner, nodeID int64, expect *ChunkWriteExpectation) error {
+	var row nodeStateRow
+	if qErr := q.QueryRowContext(
+		ctx,
+		`SELECT dirty, trashed, generation, remote_revision_id, remote_md5, size, COALESCE(drive_id, ''), is_dir, is_workspace_stub
+		FROM nodes WHERE node_id = ?`,
+		nodeID,
+	).Scan(&row.dirty, &row.trashed, &row.gen, &row.remoteRev, &row.remoteMD5, &row.size, &row.driveID, &row.isDir, &row.isStub); qErr != nil {
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return fmt.Errorf("%w: node_id %d: %w", ErrNotFound, nodeID, sql.ErrNoRows)
+		}
+		return fmt.Errorf("query node state for %d: %w", nodeID, qErr)
+	}
+	if row.dirty != 0 {
+		return fmt.Errorf("%w: node_id %d", ErrDirtyNode, nodeID)
+	}
+	if expect != nil {
+		return row.checkExpectation(nodeID, *expect)
+	}
+	return nil
+}
+
+func (b *BlobStore) writeChunk(ctx context.Context, nodeID, chunkIndex int64, data []byte, expect *ChunkWriteExpectation) error {
+	if ctx == nil {
+		return errors.New("write chunk: context must not be nil")
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -259,15 +329,8 @@ func (b *BlobStore) WriteChunk(ctx context.Context, nodeID, chunkIndex int64, da
 	unlock := b.lockNode(nodeID)
 	defer unlock()
 
-	var dirty int
-	if qErr := b.store.Reader().QueryRowContext(ctx, `SELECT dirty FROM nodes WHERE node_id = ?`, nodeID).Scan(&dirty); qErr != nil {
-		if errors.Is(qErr, sql.ErrNoRows) {
-			return fmt.Errorf("%w: node_id %d: %w", ErrNotFound, nodeID, sql.ErrNoRows)
-		}
-		return fmt.Errorf("query dirty state for node %d: %w", nodeID, qErr)
-	}
-	if dirty != 0 {
-		return fmt.Errorf("%w: node_id %d", ErrDirtyNode, nodeID)
+	if err := validateNodeWriteState(ctx, b.store.Reader(), nodeID, expect); err != nil {
+		return err
 	}
 
 	if err := b.ensureDirChainDurable(); err != nil {
@@ -368,6 +431,12 @@ func (b *BlobStore) WriteChunk(ctx context.Context, nodeID, chunkIndex int64, da
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// Re-validate inside the writer tx (serialized with UpsertNode) so a stale
+	// concurrent revision update cannot be tagged with old chunk bytes.
+	if err := validateNodeWriteState(ctx, tx, nodeID, expect); err != nil {
+		return err
+	}
+
 	if _, err := tx.ExecContext(
 		ctx,
 		`INSERT INTO chunks (node_id, chunk_index, byte_len, last_accessed)
@@ -385,11 +454,29 @@ func (b *BlobStore) WriteChunk(ctx context.Context, nodeID, chunkIndex int64, da
 	return nil
 }
 
-// ReadChunk reads up to min(length, byte_len) bytes for a cached chunk recorded
-// in SQLite and rejects truncated blobs below chunkIndex*ChunkSize + byte_len.
-func (b *BlobStore) ReadChunk(ctx context.Context, nodeID, chunkIndex, length int64) ([]byte, error) {
+// ReadChunkRange reads up to min(length, byte_len-offsetInChunk) bytes starting
+// at chunkIndex*ChunkSize + offsetInChunk for a cached chunk recorded in SQLite,
+// rejecting symlinks and truncated blobs below chunkIndex*ChunkSize + byte_len.
+func (b *BlobStore) ReadChunkRange(ctx context.Context, nodeID, chunkIndex, offsetInChunk, length int64) ([]byte, error) {
+	return b.readChunkRange(ctx, nodeID, chunkIndex, offsetInChunk, length, nil)
+}
+
+// ReadChunkRangeExpected atomically checks that nodeID's active SQLite metadata
+// matches expect via a single nodes LEFT JOIN chunks query before trusting any
+// cached chunk bytes.
+func (b *BlobStore) ReadChunkRangeExpected(ctx context.Context, nodeID, chunkIndex, offsetInChunk, length int64, expect ChunkWriteExpectation) ([]byte, error) {
+	return b.readChunkRange(ctx, nodeID, chunkIndex, offsetInChunk, length, &expect)
+}
+
+func (b *BlobStore) readChunkRange(ctx context.Context, nodeID, chunkIndex, offsetInChunk, length int64, expect *ChunkWriteExpectation) ([]byte, error) {
+	if ctx == nil {
+		return nil, errors.New("read chunk: context must not be nil")
+	}
 	if chunkIndex < 0 {
 		return nil, fmt.Errorf("negative chunkIndex %d", chunkIndex)
+	}
+	if offsetInChunk < 0 || offsetInChunk > ChunkSize {
+		return nil, fmt.Errorf("invalid offsetInChunk %d (must be 0..%d)", offsetInChunk, ChunkSize)
 	}
 	if length < 0 || length > ChunkSize {
 		return nil, fmt.Errorf("invalid read length %d (must be 0..%d)", length, ChunkSize)
@@ -406,7 +493,15 @@ func (b *BlobStore) ReadChunk(ctx context.Context, nodeID, chunkIndex, length in
 	unlock := b.lockNode(nodeID)
 	defer unlock()
 
-	byteLen, cached, err := b.chunkByteLenLocked(ctx, nodeID, chunkIndex)
+	var (
+		byteLen int64
+		cached  bool
+	)
+	if expect != nil {
+		byteLen, cached, err = b.chunkByteLenExpectedLocked(ctx, nodeID, chunkIndex, *expect)
+	} else {
+		byteLen, cached, err = b.chunkByteLenLocked(ctx, nodeID, chunkIndex)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -415,9 +510,6 @@ func (b *BlobStore) ReadChunk(ctx context.Context, nodeID, chunkIndex, length in
 	}
 	if byteLen <= 0 || byteLen > ChunkSize {
 		return nil, fmt.Errorf("invalid recorded byte_len %d for node %d chunk %d", byteLen, nodeID, chunkIndex)
-	}
-	if length == 0 {
-		return []byte{}, nil
 	}
 
 	info, err := os.Lstat(path)
@@ -435,6 +527,9 @@ func (b *BlobStore) ReadChunk(ctx context.Context, nodeID, chunkIndex, length in
 	if info.Size() < minEnd {
 		return nil, fmt.Errorf("blob %d chunk %d truncated (file size %d < required %d): %w", nodeID, chunkIndex, info.Size(), minEnd, io.ErrUnexpectedEOF)
 	}
+	if length == 0 || offsetInChunk >= byteLen {
+		return []byte{}, nil
+	}
 
 	// #nosec G304 -- path is strictly <blobsDir>/<int64 node_id>.
 	f, err := os.Open(path)
@@ -443,13 +538,18 @@ func (b *BlobStore) ReadChunk(ctx context.Context, nodeID, chunkIndex, length in
 	}
 	defer func() { _ = f.Close() }()
 
-	readLen := min(length, byteLen)
+	readLen := min(length, byteLen-offsetInChunk)
 	buf := make([]byte, readLen)
-	n, err := f.ReadAt(buf, chunkIndex*ChunkSize)
+	n, err := f.ReadAt(buf, chunkIndex*ChunkSize+offsetInChunk)
 	if err != nil && (!errors.Is(err, io.EOF) || int64(n) < readLen) {
 		return nil, fmt.Errorf("read chunk %d of node %d: %w", chunkIndex, nodeID, err)
 	}
 	return buf[:n], nil
+}
+
+// ReadChunk reads up to min(length, byte_len) bytes from offset 0 of a cached chunk.
+func (b *BlobStore) ReadChunk(ctx context.Context, nodeID, chunkIndex, length int64) ([]byte, error) {
+	return b.ReadChunkRange(ctx, nodeID, chunkIndex, 0, length)
 }
 
 // HasChunk reports whether (nodeID, chunkIndex) is tracked as cached in SQLite.
@@ -475,6 +575,37 @@ func (b *BlobStore) chunkByteLenLocked(ctx context.Context, nodeID, chunkIndex i
 		return 0, false, fmt.Errorf("query chunk (%d, %d): %w", nodeID, chunkIndex, err)
 	}
 	return byteLen, true, nil
+}
+
+func (b *BlobStore) chunkByteLenExpectedLocked(ctx context.Context, nodeID, chunkIndex int64, expect ChunkWriteExpectation) (int64, bool, error) {
+	var (
+		row     nodeStateRow
+		byteLen sql.NullInt64
+	)
+	err := b.store.Reader().QueryRowContext(
+		ctx,
+		`SELECT n.dirty, n.trashed, n.generation, n.remote_revision_id, n.remote_md5, n.size, COALESCE(n.drive_id, ''), n.is_dir, n.is_workspace_stub, c.byte_len
+		FROM nodes n
+		LEFT JOIN chunks c ON c.node_id = n.node_id AND c.chunk_index = ?
+		WHERE n.node_id = ?`,
+		chunkIndex, nodeID,
+	).Scan(&row.dirty, &row.trashed, &row.gen, &row.remoteRev, &row.remoteMD5, &row.size, &row.driveID, &row.isDir, &row.isStub, &byteLen)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, fmt.Errorf("%w: node_id %d: %w", ErrNotFound, nodeID, sql.ErrNoRows)
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("query chunk (%d, %d) with node version: %w", nodeID, chunkIndex, err)
+	}
+	if row.dirty != 0 {
+		return 0, false, fmt.Errorf("%w: node_id %d dirty state", ErrStaleNodeVersion, nodeID)
+	}
+	if expErr := row.checkExpectation(nodeID, expect); expErr != nil {
+		return 0, false, expErr
+	}
+	if !byteLen.Valid {
+		return 0, false, nil
+	}
+	return byteLen.Int64, true, nil
 }
 
 // PunchHole commits deletion of (nodeID, chunkIndex) from SQLite (refusing

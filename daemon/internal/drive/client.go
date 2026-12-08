@@ -35,6 +35,9 @@ const (
 	maxErrorBodyRead int64 = 64 * 1024
 )
 
+// ErrRevisionMismatch indicates remote Drive metadata or revision changed during download.
+var ErrRevisionMismatch = errors.New("remote file revision changed during download")
+
 type bodyErrTrackerKey struct{}
 
 type bodyErrTracker struct {
@@ -317,6 +320,69 @@ func (c *Client) GetRootID(ctx context.Context) (string, error) {
 		return "", errors.New("drive files.get(root) returned empty id")
 	}
 	return f.Id, nil
+}
+
+// GetFileMetadata fetches minimal version, size, and trashed metadata for one Drive file.
+func (c *Client) GetFileMetadata(ctx context.Context, driveID string) (RemoteFile, error) {
+	if ctx == nil {
+		return RemoteFile{}, errors.New("get file metadata: context must not be nil")
+	}
+	cleanID := strings.TrimSpace(driveID)
+	if cleanID == "" || cleanID == "." || cleanID == ".." || strings.ContainsRune(cleanID, '/') {
+		return RemoteFile{}, fmt.Errorf("get file metadata: invalid driveID %q", driveID)
+	}
+
+	var df *drive.File
+	if err := c.doAPI(ctx, func(callCtx context.Context) error {
+		resp, err := c.svc.Files.Get(cleanID).
+			Fields("id,size,md5Checksum,headRevisionId,trashed").
+			SupportsAllDrives(false).
+			Context(callCtx).
+			Do()
+		if err != nil {
+			return err
+		}
+		df = resp
+		return nil
+	}); err != nil {
+		return RemoteFile{}, fmt.Errorf("drive files.get(%q): %w", cleanID, err)
+	}
+	if df == nil {
+		return RemoteFile{}, fmt.Errorf("drive files.get(%q) returned empty file", cleanID)
+	}
+	return convertDriveFile(df), nil
+}
+
+// VerifyFileVersion fails closed unless remote Drive metadata still matches the
+// expected revision, MD5, size, and untrashed state (PRRT_kwDOWJSxyM7BA76K).
+func (c *Client) VerifyFileVersion(ctx context.Context, driveID, expectedRevisionID, expectedMD5 string, expectedSize int64) error {
+	if ctx == nil {
+		return errors.New("verify file version: context must not be nil")
+	}
+	if strings.TrimSpace(expectedRevisionID) == "" && strings.TrimSpace(expectedMD5) == "" {
+		return fmt.Errorf("%w: missing both expected revision ID and MD5", ErrRevisionMismatch)
+	}
+	meta, err := c.GetFileMetadata(ctx, driveID)
+	if err != nil {
+		return err
+	}
+	if meta.Trashed {
+		return fmt.Errorf("%w: remote file %q is trashed", ErrRevisionMismatch, driveID)
+	}
+	if meta.Size != expectedSize {
+		return fmt.Errorf("%w: remote size %d != expected %d", ErrRevisionMismatch, meta.Size, expectedSize)
+	}
+	if expectedRevisionID != "" {
+		if meta.HeadRevisionID != expectedRevisionID {
+			return fmt.Errorf("%w: remote headRevisionId %q != expected %q", ErrRevisionMismatch, meta.HeadRevisionID, expectedRevisionID)
+		}
+	} else if meta.HeadRevisionID != "" {
+		return fmt.Errorf("%w: unexpected remote headRevisionId %q", ErrRevisionMismatch, meta.HeadRevisionID)
+	}
+	if expectedMD5 != "" && meta.MD5Checksum != expectedMD5 {
+		return fmt.Errorf("%w: remote md5Checksum %q != expected %q", ErrRevisionMismatch, meta.MD5Checksum, expectedMD5)
+	}
+	return nil
 }
 
 // ListMyDrivePage fetches one page of non-trashed My Drive metadata items.
