@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/devmarkpro/omagrive/daemon/internal/store"
 )
@@ -33,6 +34,8 @@ type EvictorOptions struct {
 	Blobs      *store.BlobStore
 	LimitBytes int64
 	Logger     *slog.Logger
+	RetryBase  time.Duration
+	RetryMax   time.Duration
 }
 
 // Evictor enforces the clean unpinned streaming cache cap measured in sparse
@@ -41,6 +44,8 @@ type EvictorOptions struct {
 type Evictor struct {
 	cacheDeps
 	limitBytes atomic.Int64
+	retryBase  time.Duration
+	retryMax   time.Duration
 
 	evictMu sync.Mutex
 
@@ -63,9 +68,13 @@ func NewEvictor(opts EvictorOptions) (*Evictor, error) {
 	if err != nil {
 		return nil, err
 	}
+	retryBase := positiveOrDefault(opts.RetryBase, defaultOfflineRetryBase)
+	retryMax := max(positiveOrDefault(opts.RetryMax, defaultOfflineRetryMax), retryBase)
 
 	e := &Evictor{
 		cacheDeps:      deps,
+		retryBase:      retryBase,
+		retryMax:       retryMax,
 		openCounts:     make(map[int64]int),
 		openEpoch:      make(map[int64]uint64),
 		pendingProtect: make(map[ChunkRef]struct{}),
@@ -422,14 +431,25 @@ func (e *Evictor) drainProtect() []ChunkRef {
 }
 
 func (e *Evictor) run(ctx context.Context) {
+	retryDelay := e.retryBase
+
 	for {
 		seq := e.worker.seq()
 		protect := e.drainProtect()
 		stats, err := e.Evict(ctx, protect...)
-		if err != nil && ctx.Err() == nil {
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			e.logger.Warn("cache eviction failed", "error", err)
+			if !e.worker.waitIntervalOrWakeSince(ctx, retryDelay, seq) {
+				return
+			}
+			retryDelay = min(retryDelay*2, e.retryMax)
+			continue
 		}
-		if err == nil && stats.SkippedProtected > 0 && stats.AfterBytes > e.LimitBytes() &&
+		retryDelay = e.retryBase
+		if stats.SkippedProtected > 0 && stats.AfterBytes > e.LimitBytes() &&
 			(len(protect) > 0 || stats.EvictedBlobs > 0 || stats.PunchedChunks > 0 || e.worker.seq() != seq) {
 			continue
 		}

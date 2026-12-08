@@ -65,9 +65,10 @@ type hydrationStamp struct {
 }
 
 type deferredFileState struct {
-	stamp     hydrationStamp
-	failCount int
-	retryAt   time.Time
+	stamp         hydrationStamp
+	failCount     int
+	retryAt       time.Time
+	verifyPending bool
 }
 
 func stampForNode(n store.Node) hydrationStamp {
@@ -97,6 +98,7 @@ type Hydrator struct {
 	paused     bool
 	status     HydrationStatus
 	deferred   map[int64]deferredFileState
+	verified   map[int64]hydrationStamp
 	passCancel context.CancelFunc
 }
 
@@ -137,6 +139,7 @@ func NewHydrator(opts HydratorOptions) (*Hydrator, error) {
 		lowDiskRetryInterval: positiveOrDefault(opts.LowDiskRetryInterval, defaultLowDiskRetryInterval),
 		worker:               newCacheWorker(),
 		deferred:             make(map[int64]deferredFileState),
+		verified:             make(map[int64]hydrationStamp),
 		status:               HydrationStatus{State: HydrationIdle},
 	}, nil
 }
@@ -306,9 +309,11 @@ func (h *Hydrator) run(ctx context.Context) {
 	}
 }
 
-func (h *Hydrator) clearDeferred(nodeID int64) {
+func (h *Hydrator) markHydrated(file store.Node) {
+	st := stampForNode(file)
 	h.mu.Lock()
-	delete(h.deferred, nodeID)
+	delete(h.deferred, file.NodeID)
+	h.verified[file.NodeID] = st
 	h.mu.Unlock()
 }
 
@@ -316,6 +321,7 @@ func (h *Hydrator) deferFile(file store.Node) {
 	st := stampForNode(file)
 	now := time.Now()
 	h.mu.Lock()
+	delete(h.verified, file.NodeID)
 	prev := h.deferred[file.NodeID]
 	failCount := 1
 	if prev.stamp == st {
@@ -324,9 +330,10 @@ func (h *Hydrator) deferFile(file store.Node) {
 	shift := min(failCount-1, 10)
 	delay := min(h.offlineRetryBase<<shift, h.offlineRetryMax)
 	h.deferred[file.NodeID] = deferredFileState{
-		stamp:     st,
-		failCount: failCount,
-		retryAt:   now.Add(delay),
+		stamp:         st,
+		failCount:     failCount,
+		retryAt:       now.Add(delay),
+		verifyPending: true,
 	}
 	h.mu.Unlock()
 }
@@ -347,6 +354,7 @@ func (h *Hydrator) scanPinnedFiles(ctx context.Context, avail int64) (pinnedScan
 	var res pinnedScanResult
 	seen := make(map[int64]struct{}, len(pinnedFiles))
 	var clearIDs []int64
+	var allChunksPresent []store.Node
 	var candidates []store.Node
 
 	for _, f := range pinnedFiles {
@@ -365,8 +373,7 @@ func (h *Hydrator) scanPinnedFiles(ctx context.Context, avail int64) (pinnedScan
 			return pinnedScanResult{}, mErr
 		}
 		if len(missing) == 0 {
-			clearIDs = append(clearIDs, f.NodeID)
-			res.hydratedCount++
+			allChunksPresent = append(allChunksPresent, f)
 			continue
 		}
 		candidates = append(candidates, f)
@@ -376,11 +383,33 @@ func (h *Hydrator) scanPinnedFiles(ctx context.Context, avail int64) (pinnedScan
 	h.mu.Lock()
 	for _, id := range clearIDs {
 		delete(h.deferred, id)
+		delete(h.verified, id)
 	}
 	for id := range h.deferred {
 		if _, ok := seen[id]; !ok {
 			delete(h.deferred, id)
 		}
+	}
+	for id := range h.verified {
+		if _, ok := seen[id]; !ok {
+			delete(h.verified, id)
+		}
+	}
+	for _, f := range candidates {
+		delete(h.verified, f.NodeID)
+	}
+	for _, f := range allChunksPresent {
+		st := stampForNode(f)
+		if d, ok := h.deferred[f.NodeID]; ok && d.verifyPending && d.stamp == st {
+			candidates = append(candidates, f)
+			continue
+		}
+		if strings.TrimSpace(f.RemoteMD5) != "" && h.verified[f.NodeID] != st {
+			candidates = append(candidates, f)
+			continue
+		}
+		delete(h.deferred, f.NodeID)
+		res.hydratedCount++
 	}
 	for _, f := range candidates {
 		d, ok := h.deferred[f.NodeID]
@@ -446,7 +475,7 @@ func (h *Hydrator) hydrateBatch(ctx context.Context, passSeq uint64, todo []stor
 
 		err := h.fetcher.HydrateFile(passCtx, file, preChunkCheck)
 		if err == nil {
-			h.clearDeferred(file.NodeID)
+			h.markHydrated(file)
 			hydratedCount++
 			pending := len(todo) - (i + 1) + deferredCount
 			h.setStatus(func(st *HydrationStatus) {

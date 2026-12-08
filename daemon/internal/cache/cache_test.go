@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -1065,13 +1066,14 @@ func TestEvictor_LeftoverBlobAfterCheckpointFailureAndProtectedResweep(t *testin
 			t.Fatalf("NewEvictor: %v", err)
 		}
 		ev.OnOpen(node.NodeID)
+		ev.Trigger(
+			ChunkRef{NodeID: node.NodeID, ChunkIndex: 0},
+			ChunkRef{NodeID: node.NodeID, ChunkIndex: 1},
+		)
 		if err := ev.Start(ctx); err != nil {
 			t.Fatalf("Start: %v", err)
 		}
 		defer ev.Stop()
-
-		ev.Trigger(ChunkRef{NodeID: node.NodeID, ChunkIndex: 0})
-		ev.Trigger(ChunkRef{NodeID: node.NodeID, ChunkIndex: 1})
 
 		waitUntil(t, 5*time.Second, "background evictor settles <= limit after protected pass", func() bool {
 			cur, cErr := ev.CleanUnpinnedAllocatedBytes(ctx)
@@ -1164,4 +1166,94 @@ func TestCacheWorker_ConcurrentStartStop(t *testing.T) {
 	}
 	wg.Wait()
 	w.stop(nil)
+}
+
+func TestEvictor_BackgroundWorkerRetriesAfterError(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	fx, _ := newCacheFixture(t)
+	payload := deterministicPayload(4096, 89)
+	node := fx.seedRemoteFile(t, ctx, store.RootNodeID, "retry-err.bin", payload, false, true)
+	fx.writeChunksWithOrder(t, ctx, node, payload, time.Now().Add(time.Minute).UnixNano(), 1)
+
+	ev, err := NewEvictor(EvictorOptions{
+		Store:      fx.st,
+		Blobs:      fx.blobs,
+		LimitBytes: 0,
+		RetryBase:  10 * time.Millisecond,
+		RetryMax:   40 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewEvictor: %v", err)
+	}
+
+	var attempts atomic.Int32
+	fx.blobs.SetEvictCheckpointHookForTest(func(id int64) error {
+		if id == node.NodeID && attempts.Add(1) == 1 {
+			return errors.New("transient checkpoint failure")
+		}
+		return nil
+	})
+	t.Cleanup(func() { fx.blobs.SetEvictCheckpointHookForTest(nil) })
+
+	if err := ev.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer ev.Stop()
+
+	ev.Trigger()
+	waitUntil(t, 5*time.Second, "background evictor auto-retries and reclaims blob", func() bool {
+		cur, cErr := ev.CleanUnpinnedAllocatedBytes(ctx)
+		return cErr == nil && cur == 0
+	})
+	if gotAttempts := attempts.Load(); gotAttempts < 2 {
+		t.Fatalf("eviction attempts = %d, want >= 2 after transient error", gotAttempts)
+	}
+	if alloc, aErr := fx.blobs.AllocatedBytes(node.NodeID); aErr != nil || alloc != 0 {
+		t.Fatalf("AllocatedBytes after auto-retry = (%d, %v), want 0", alloc, aErr)
+	}
+	ev.Stop()
+}
+
+func TestHydrator_RetriesVerificationIOErrorWithAllChunksPresent(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("cannot enforce 0o000 EACCES when running as root")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	fx, fetcher := newCacheFixture(t)
+	payload := deterministicPayload(4096, 91)
+	node := fx.seedRemoteFile(t, ctx, store.RootNodeID, "verify-io.bin", payload, true, true)
+	fx.writeChunksWithOrder(t, ctx, node, payload, time.Now().Add(time.Minute).UnixNano(), 1)
+
+	blobPath := filepath.Join(fx.blobsDir, fmt.Sprintf("%d", node.NodeID))
+	if err := os.Chmod(blobPath, 0o000); err != nil {
+		t.Fatalf("Chmod(0000): %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(blobPath, 0o600) })
+
+	dg := NewDiskGuard(DiskGuardOptions{
+		StatfsFn: func(string) (int64, error) { return 4 * 1024 * 1024 * 1024, nil },
+	})
+	h := startTestHydrator(t, ctx, fx, fetcher, dg)
+
+	waitUntil(t, 5*time.Second, "verify-pending deferral keeps HydratedFiles=0 PendingFiles=1", func() bool {
+		st := h.Status()
+		return st.State == HydrationIdle && st.HydratedFiles == 0 && st.PendingFiles == 1
+	})
+
+	if err := os.Chmod(blobPath, 0o600); err != nil {
+		t.Fatalf("Chmod(0600): %v", err)
+	}
+
+	waitUntil(t, 5*time.Second, "hydrator auto-retries MD5 verification without chunk downloads", func() bool {
+		st := h.Status()
+		return st.State == HydrationIdle && st.HydratedFiles == 1 && st.PendingFiles == 0
+	})
+	if calls := fx.dl.Calls(); len(calls) != 0 {
+		t.Fatalf("unexpected download calls %v for already-cached blob", calls)
+	}
 }
