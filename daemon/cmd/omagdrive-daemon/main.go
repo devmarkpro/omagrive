@@ -21,6 +21,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/devmarkpro/omagrive/daemon/internal/auth"
+	"github.com/devmarkpro/omagrive/daemon/internal/cache"
 	"github.com/devmarkpro/omagrive/daemon/internal/config"
 	"github.com/devmarkpro/omagrive/daemon/internal/drive"
 	"github.com/devmarkpro/omagrive/daemon/internal/fetch"
@@ -41,7 +42,9 @@ type daemonHooks struct {
 	offlineBase             time.Duration
 	initialCrawlRetryBase   time.Duration
 	initialCrawlRetryMax    time.Duration
+	cacheLimitBytes         int64
 	onMounted               func(mountpoint string)
+	onCacheReady            func(ev *cache.Evictor, hy *cache.Hydrator)
 	onInitialCrawlDone      func(drive.CrawlResult, error)
 	onInitialCrawlRetryWait func(delay time.Duration, err error)
 }
@@ -224,7 +227,9 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 		accessFlushPeriod       time.Duration
 		retryBase               = 5 * time.Second
 		retryMax                = 60 * time.Second
+		cacheLimit              = cfg.CacheLimitBytes
 		onMounted               func(string)
+		onCacheReady            func(*cache.Evictor, *cache.Hydrator)
 		onInitialCrawlDone      func(drive.CrawlResult, error)
 		onInitialCrawlRetryWait func(time.Duration, error)
 		offlineBase             time.Duration
@@ -235,6 +240,9 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 		httpClient = hooks.httpClient
 		accessFlushPeriod = hooks.accessFlushPeriod
 		offlineBase = hooks.offlineBase
+		if hooks.cacheLimitBytes > 0 {
+			cacheLimit = hooks.cacheLimitBytes
+		}
 		if hooks.initialCrawlRetryBase > 0 {
 			retryBase = hooks.initialCrawlRetryBase
 		}
@@ -245,8 +253,12 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 			retryMax = retryBase
 		}
 		onMounted = hooks.onMounted
+		onCacheReady = hooks.onCacheReady
 		onInitialCrawlDone = hooks.onInitialCrawlDone
 		onInitialCrawlRetryWait = hooks.onInitialCrawlRetryWait
+	}
+	if cacheLimit < 0 {
+		cacheLimit = config.DefaultConfig().CacheLimitBytes
 	}
 
 	pts, err := auth.NewPersistentTokenSource(auth.TokenSourceOptions{
@@ -282,11 +294,26 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 		return fmt.Errorf("initialize drive client: %s", scrubErr(err, creds.ClientSecret, tok.AccessToken, tok.RefreshToken))
 	}
 
+	diskGuard := cache.NewDiskGuard(cache.DiskGuardOptions{})
+	evictor, err := cache.NewEvictor(cache.EvictorOptions{
+		Store:      st,
+		Blobs:      blobs,
+		LimitBytes: cacheLimit,
+		Logger:     logger,
+	})
+	if err != nil {
+		return fmt.Errorf("initialize cache evictor: %w", err)
+	}
+	defer evictor.Stop()
+
 	fetcher, err := fetch.NewFetcher(fetch.Options{
 		Store:      st,
 		Blobs:      blobs,
 		Downloader: cl,
-		Logger:     logger,
+		OnChunkWritten: func(nodeID, chunkIdx int64) {
+			evictor.Trigger(cache.ChunkRef{NodeID: nodeID, ChunkIndex: chunkIdx})
+		},
+		Logger: logger,
 	})
 	if err != nil {
 		return fmt.Errorf("initialize chunk fetcher: %w", err)
@@ -300,15 +327,35 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 	}
 	defer closeFetcher()
 
+	hydrator, err := cache.NewHydrator(cache.HydratorOptions{
+		Store:            st,
+		Blobs:            blobs,
+		Fetcher:          fetcher,
+		BlobsDir:         blobsDir,
+		DiskGuard:        diskGuard,
+		OfflineRetryBase: offlineBase,
+		Logger:           logger,
+	})
+	if err != nil {
+		return fmt.Errorf("initialize pin hydrator: %w", err)
+	}
+	defer hydrator.Stop()
+
 	mountedFS, err := omafs.Mount(ctx, omafs.MountOptions{
 		Mountpoint:          paths.MountDir,
 		Store:               st,
 		Reader:              fetcher,
+		HandleTracker:       evictor,
 		AccessFlushInterval: accessFlushPeriod,
 		Logger:              logger,
 	})
 	if err != nil {
 		return fmt.Errorf("mount Google Drive: %w", err)
+	}
+	unmountOnErr := func() {
+		shutdownCtx, shutdownCancel := newShutdownContext()
+		defer shutdownCancel()
+		_ = mountedFS.Unmount(shutdownCtx)
 	}
 	logger.Info("mounted Google Drive", "mountpoint", mountedFS.Mountpoint(), "account_id", accountID)
 	if onMounted != nil {
@@ -318,11 +365,25 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 	syncState, err := st.GetSyncState(ctx)
 	if err != nil {
 		closeFetcher()
-		shutdownCtx, shutdownCancel := newShutdownContext()
-		defer shutdownCancel()
-		_ = mountedFS.Unmount(shutdownCtx)
+		unmountOnErr()
 		return fmt.Errorf("read sync state: %w", err)
 	}
+
+	if err := evictor.Start(ctx); err != nil {
+		closeFetcher()
+		unmountOnErr()
+		return fmt.Errorf("start cache evictor: %w", err)
+	}
+	if err := hydrator.Start(ctx); err != nil {
+		closeFetcher()
+		evictor.Stop()
+		unmountOnErr()
+		return fmt.Errorf("start pin hydrator: %w", err)
+	}
+	if onCacheReady != nil {
+		onCacheReady(evictor, hydrator)
+	}
+	hydrator.Notify()
 
 	crawlCtx, cancelCrawl := context.WithCancel(ctx)
 	defer cancelCrawl()
@@ -332,7 +393,7 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 		go func() {
 			defer crawlWG.Done()
 			runInitialCrawlLoop(
-				crawlCtx, cl, st, logger, retryBase, retryMax,
+				crawlCtx, cl, st, hydrator, logger, retryBase, retryMax,
 				onInitialCrawlDone, onInitialCrawlRetryWait, creds.ClientSecret, tok.AccessToken, tok.RefreshToken,
 			)
 		}()
@@ -341,7 +402,9 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 	<-ctx.Done()
 	cancelCrawl()
 	crawlWG.Wait()
+	hydrator.Stop()
 	closeFetcher()
+	evictor.Stop()
 
 	shutdownCtx, shutdownCancel := newShutdownContext()
 	defer shutdownCancel()
@@ -354,6 +417,7 @@ func runInitialCrawlLoop(
 	ctx context.Context,
 	cl *drive.Client,
 	st *store.Store,
+	hydrator *cache.Hydrator,
 	logger *slog.Logger,
 	retryBase, retryMax time.Duration,
 	onDone func(drive.CrawlResult, error),
@@ -365,6 +429,9 @@ func runInitialCrawlLoop(
 		res, crawlErr := drive.InitialCrawl(ctx, cl, st)
 		if crawlErr == nil {
 			logger.Info("initial drive crawl completed", "inserted", res.Inserted, "discarded_orphans", res.DiscardedOrphans)
+			if hydrator != nil {
+				hydrator.Notify()
+			}
 			if onDone != nil {
 				onDone(res, nil)
 			}

@@ -38,11 +38,19 @@ type ContentReader interface {
 	ReadAt(ctx context.Context, node store.Node, dst []byte, offset int64) (int, error)
 }
 
+// OpenHandleTracker observes regular-file open and release transitions so the
+// cache evictor preserves active open blobs while still permitting hole-punching (INV-DATA-02).
+type OpenHandleTracker interface {
+	OnOpen(nodeID int64)
+	OnRelease(nodeID int64)
+}
+
 // MountOptions configures mounting OmaGDrive via FUSE3.
 type MountOptions struct {
 	Mountpoint          string
 	Store               *store.Store
 	Reader              ContentReader
+	HandleTracker       OpenHandleTracker
 	AccessFlushInterval time.Duration
 	Logger              *slog.Logger
 	DebugFUSE           bool
@@ -194,7 +202,7 @@ func Mount(ctx context.Context, opts MountOptions) (*MountedFS, error) {
 	if _, err := opts.Store.GetNode(ctx, store.RootNodeID); err != nil {
 		return nil, fmt.Errorf("load root node: %w", err)
 	}
-	rootNode := newDriveNode(store.RootNodeID, opts.Store, opts.Reader, logger)
+	rootNode := newDriveNode(store.RootNodeID, opts.Store, opts.Reader, opts.HandleTracker, logger)
 	uid, gid := currentUIDGID()
 	entryTimeout := time.Second
 	attrTimeout := time.Second

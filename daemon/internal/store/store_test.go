@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -2311,5 +2312,364 @@ func TestBlobStore_ReadChunkRangeExpected(t *testing.T) {
 	}
 	if _, err := bs.ReadChunkRangeExpected(ctx, nodeB.NodeID, 0, 0, 8, expectB); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("deleted node expected read err = %v, want ErrNotFound", err)
+	}
+}
+
+func seedEvictTestFile(t *testing.T, st *Store, bs *BlobStore, parentID int64, driveID, name string, size int64, directPin bool) Node {
+	t.Helper()
+	n, err := st.UpsertNode(context.Background(), Node{
+		ParentID:    intPtr(parentID),
+		DriveID:     strPtr(driveID),
+		DriveName:   name,
+		Size:        size,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+		DirectPin:   directPin,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode(%s): %v", driveID, err)
+	}
+	if bs != nil && size > 0 {
+		if err := bs.WriteChunk(context.Background(), n.NodeID, 0, bytes.Repeat([]byte("X"), min(int(size), 4096))); err != nil {
+			t.Fatalf("WriteChunk(%s): %v", driveID, err)
+		}
+	}
+	return n
+}
+
+func TestINV_DATA_02_EvictCleanBlob(t *testing.T) {
+	ctx := context.Background()
+	st, bs, blobsDir := openTestBlobStore(t)
+
+	var nilCtx context.Context
+	if _, _, err := bs.EvictCleanBlob(nilCtx, 2); err == nil {
+		t.Fatal("EvictCleanBlob(nil ctx) expected error")
+	}
+	for _, invalidID := range []int64{0, RootNodeID, 99999} {
+		freed, evicted, err := bs.EvictCleanBlob(ctx, invalidID)
+		if err != nil || evicted || freed != 0 {
+			t.Fatalf("EvictCleanBlob(%d) = (%d, %v, %v), want (0, false, nil)", invalidID, freed, evicted, err)
+		}
+	}
+
+	pinnedDir, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(RootNodeID),
+		DriveID:     strPtr("evict-pin-dir"),
+		DriveName:   "PinnedDir",
+		IsDir:       true,
+		DirectPin:   true,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode pinnedDir: %v", err)
+	}
+
+	cleanUnpinned := seedEvictTestFile(t, st, bs, RootNodeID, "evict-clean", "clean.bin", 4096, false)
+	trashQueued := seedEvictTestFile(t, st, bs, RootNodeID, "evict-trashq", "trashq.bin", 4096, false)
+	if _, err := st.Writer().ExecContext(ctx, `INSERT INTO upload_queue (op_type, node_id, created_at) VALUES ('trash', ?, 1)`, trashQueued.NodeID); err != nil {
+		t.Fatalf("insert trash op: %v", err)
+	}
+
+	directPinned := seedEvictTestFile(t, st, bs, RootNodeID, "evict-direct-pin", "direct.bin", 4096, true)
+	inheritedPinned := seedEvictTestFile(t, st, bs, pinnedDir.NodeID, "evict-inh-pin", "inh.bin", 4096, false)
+	dirtyNode := seedEvictTestFile(t, st, bs, RootNodeID, "evict-dirty", "dirty.bin", 4096, false)
+	if err := st.SetDirty(ctx, dirtyNode.NodeID, true); err != nil {
+		t.Fatalf("SetDirty: %v", err)
+	}
+	updateQueued := seedEvictTestFile(t, st, bs, RootNodeID, "evict-updateq", "updateq.bin", 4096, false)
+	if _, err := st.Writer().ExecContext(ctx, `INSERT INTO upload_queue (op_type, node_id, created_at) VALUES ('update', ?, 1)`, updateQueued.NodeID); err != nil {
+		t.Fatalf("insert update op: %v", err)
+	}
+	stubNode, err := st.UpsertNode(ctx, Node{
+		ParentID:        intPtr(RootNodeID),
+		DriveID:         strPtr("evict-stub"),
+		DriveName:       "Doc",
+		MimeType:        "application/vnd.google-apps.document",
+		Size:            64,
+		IsWorkspaceStub: true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode stub: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name        string
+		nodeID      int64
+		wantEvicted bool
+	}{
+		{"clean_unpinned", cleanUnpinned.NodeID, true},
+		{"trash_queued_only", trashQueued.NodeID, true},
+		{"direct_pinned", directPinned.NodeID, false},
+		{"inherited_pinned", inheritedPinned.NodeID, false},
+		{"dirty", dirtyNode.NodeID, false},
+		{"pending_update", updateQueued.NodeID, false},
+		{"dir", pinnedDir.NodeID, false},
+		{"stub", stubNode.NodeID, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			beforeAlloc, aErr := bs.AllocatedBytes(tc.nodeID)
+			if aErr != nil {
+				t.Fatalf("AllocatedBytes(%d): %v", tc.nodeID, aErr)
+			}
+			freed, evicted, evErr := bs.EvictCleanBlob(ctx, tc.nodeID)
+			if evErr != nil {
+				t.Fatalf("EvictCleanBlob(%d): %v", tc.nodeID, evErr)
+			}
+			if evicted != tc.wantEvicted {
+				t.Fatalf("evicted = %v, want %v", evicted, tc.wantEvicted)
+			}
+			if tc.wantEvicted {
+				if freed != beforeAlloc || freed <= 0 {
+					t.Fatalf("freed = %d, want %d (>0)", freed, beforeAlloc)
+				}
+				if has, hErr := bs.HasChunk(ctx, tc.nodeID, 0); hErr != nil || has {
+					t.Fatalf("chunk survived EvictCleanBlob: (%v, %v)", has, hErr)
+				}
+				if _, stErr := os.Lstat(filepath.Join(blobsDir, fmt.Sprintf("%d", tc.nodeID))); !errors.Is(stErr, os.ErrNotExist) {
+					t.Fatalf("blob still exists after EvictCleanBlob: %v", stErr)
+				}
+			} else if freed != 0 {
+				t.Fatalf("protected node freed = %d, want 0", freed)
+			}
+		})
+	}
+
+	// Evicting again when blob is ENOENT succeeds idempotently with 0 freed bytes.
+	if freed, evicted, err := bs.EvictCleanBlob(ctx, cleanUnpinned.NodeID); err != nil || !evicted || freed != 0 {
+		t.Fatalf("EvictCleanBlob(ENOENT) = (%d, %v, %v), want (0, true, nil)", freed, evicted, err)
+	}
+
+	// Symlink blob path must fail with ErrBlobSymlink.
+	symTarget := seedEvictTestFile(t, st, nil, RootNodeID, "evict-sym", "sym.bin", 64, false)
+	if err := os.Symlink("/etc/hosts", filepath.Join(blobsDir, fmt.Sprintf("%d", symTarget.NodeID))); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if _, _, err := bs.EvictCleanBlob(ctx, symTarget.NodeID); !errors.Is(err, ErrBlobSymlink) {
+		t.Fatalf("EvictCleanBlob(symlink) err = %v, want ErrBlobSymlink", err)
+	}
+}
+
+func TestStore_TouchChunkAccessAndFlush(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "index.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	bs, err := NewBlobStore(filepath.Join(t.TempDir(), "blobs"), st)
+	if err != nil {
+		t.Fatalf("NewBlobStore: %v", err)
+	}
+
+	node := seedEvictTestFile(t, st, bs, RootNodeID, "touch-chunk", "chunks.bin", 2*ChunkSize, false)
+	if err := bs.WriteChunk(ctx, node.NodeID, 1, bytes.Repeat([]byte("Y"), 4096)); err != nil {
+		t.Fatalf("WriteChunk 1: %v", err)
+	}
+
+	readChunkAccess := func(storeRef *Store, chunkIdx int64) int64 {
+		t.Helper()
+		var ts int64
+		if err := storeRef.Reader().QueryRowContext(ctx, `SELECT last_accessed FROM chunks WHERE node_id = ? AND chunk_index = ?`, node.NodeID, chunkIdx).Scan(&ts); err != nil {
+			t.Fatalf("query chunk %d last_accessed: %v", chunkIdx, err)
+		}
+		return ts
+	}
+
+	c0Orig := readChunkAccess(st, 0)
+	c1Orig := readChunkAccess(st, 1)
+
+	// Older timestamp must not regress chunk 0; newer timestamp advances chunk 0.
+	st.TouchChunkAccess(node.NodeID, 0, c0Orig-1000)
+	c0Target := c0Orig + 5_000_000
+	st.TouchChunkAccess(node.NodeID, 0, c0Target)
+	st.TouchChunkAccess(RootNodeID, 0, c0Target)
+	st.TouchChunkAccess(node.NodeID, -1, c0Target)
+
+	if err := st.FlushAccessTimes(ctx); err != nil {
+		t.Fatalf("FlushAccessTimes: %v", err)
+	}
+	if got := readChunkAccess(st, 0); got != c0Target {
+		t.Fatalf("chunk 0 last_accessed = %d, want %d", got, c0Target)
+	}
+	if got := readChunkAccess(st, 1); got != c1Orig {
+		t.Fatalf("chunk 1 last_accessed changed unexpectedly from %d to %d", c1Orig, got)
+	}
+
+	// Unflushed TouchChunkAccess is persisted by Store.Close across reopen.
+	c1Target := c1Orig + 9_000_000
+	st.TouchChunkAccess(node.NodeID, 1, c1Target)
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	if got := readChunkAccess(reopened, 1); got != c1Target {
+		t.Fatalf("chunk 1 last_accessed after reopen = %d, want %d", got, c1Target)
+	}
+}
+
+func TestStore_EvictionQueriesSubtreeAndMissingChunks(t *testing.T) {
+	ctx := context.Background()
+	st, bs, _ := openTestBlobStore(t)
+
+	mkDir := func(parent int64, did, name string, pinned, trashed bool) Node {
+		n, uErr := st.UpsertNode(ctx, Node{
+			ParentID:  intPtr(parent),
+			DriveID:   strPtr(did),
+			DriveName: name,
+			IsDir:     true,
+			DirectPin: pinned,
+			Trashed:   trashed,
+		})
+		if uErr != nil {
+			t.Fatalf("upsert %s: %v", name, uErr)
+		}
+		return n
+	}
+	pinDir := mkDir(RootNodeID, "q-pin-dir", "PinDir", true, false)
+	subDir := mkDir(pinDir.NodeID, "q-sub-dir", "SubDir", false, false)
+	pinnedChild := seedEvictTestFile(t, st, bs, subDir.NodeID, "q-pinned", "pinned.bin", 4096, false)
+	trashedDir := mkDir(pinDir.NodeID, "q-trashed-dir", "TrashedDir", false, true)
+	underTrashed := seedEvictTestFile(t, st, bs, trashedDir.NodeID, "q-under-trashed", "under.bin", 4096, false)
+	if _, err := st.Writer().ExecContext(ctx, `UPDATE nodes SET trashed = 1 WHERE node_id = ?`, underTrashed.NodeID); err != nil {
+		t.Fatalf("mark underTrashed trashed: %v", err)
+	}
+
+	fOld := seedEvictTestFile(t, st, bs, RootNodeID, "q-old", "old.bin", 2*ChunkSize+128, false)
+	if err := bs.WriteChunk(ctx, fOld.NodeID, 2, []byte("tail")); err != nil {
+		t.Fatalf("WriteChunk fOld chunk 2: %v", err)
+	}
+	fNew := seedEvictTestFile(t, st, bs, RootNodeID, "q-new", "new.bin", 4096, false)
+	fDirty := seedEvictTestFile(t, st, bs, RootNodeID, "q-dirty", "dirty.bin", 4096, false)
+	if err := st.SetDirty(ctx, fDirty.NodeID, true); err != nil {
+		t.Fatalf("SetDirty: %v", err)
+	}
+	fQueued := seedEvictTestFile(t, st, bs, RootNodeID, "q-queued", "queued.bin", 4096, false)
+	if _, err := st.Writer().ExecContext(ctx, `INSERT INTO upload_queue (op_type, node_id, created_at) VALUES ('update', ?, 1)`, fQueued.NodeID); err != nil {
+		t.Fatalf("insert upload_queue: %v", err)
+	}
+
+	st.TouchAccess(fOld.NodeID, 100)
+	st.TouchAccess(fNew.NodeID, 200)
+	if err := st.FlushAccessTimes(ctx); err != nil {
+		t.Fatalf("FlushAccessTimes nodes: %v", err)
+	}
+	if _, err := st.Writer().ExecContext(ctx, `UPDATE chunks SET last_accessed = 10 WHERE node_id = ? AND chunk_index = 2`, fOld.NodeID); err != nil {
+		t.Fatalf("update chunk 2 ts: %v", err)
+	}
+	if _, err := st.Writer().ExecContext(ctx, `UPDATE chunks SET last_accessed = 20 WHERE node_id = ? AND chunk_index = 0`, fNew.NodeID); err != nil {
+		t.Fatalf("update fNew chunk ts: %v", err)
+	}
+	if _, err := st.Writer().ExecContext(ctx, `UPDATE chunks SET last_accessed = 30 WHERE node_id = ? AND chunk_index = 0`, fOld.NodeID); err != nil {
+		t.Fatalf("update fOld chunk 0 ts: %v", err)
+	}
+
+	cleanIDs, err := st.ListCleanUnpinnedCachedNodeIDs(ctx)
+	if err != nil {
+		t.Fatalf("ListCleanUnpinnedCachedNodeIDs: %v", err)
+	}
+	if len(cleanIDs) != 3 {
+		t.Fatalf("ListCleanUnpinnedCachedNodeIDs = %v, want 3 clean unpinned nodes", cleanIDs)
+	}
+
+	nodeCands, err := st.ListEvictableCleanUnpinnedNodes(ctx)
+	if err != nil {
+		t.Fatalf("ListEvictableCleanUnpinnedNodes: %v", err)
+	}
+	if len(nodeCands) != 2 || nodeCands[0].NodeID != fOld.NodeID || nodeCands[1].NodeID != fNew.NodeID {
+		t.Fatalf("ListEvictableCleanUnpinnedNodes = %+v, want [fOld(%d), fNew(%d)]", nodeCands, fOld.NodeID, fNew.NodeID)
+	}
+
+	chunkCands, err := st.ListEvictableCleanUnpinnedChunks(ctx)
+	if err != nil {
+		t.Fatalf("ListEvictableCleanUnpinnedChunks: %v", err)
+	}
+	if len(chunkCands) != 3 ||
+		chunkCands[0].NodeID != fOld.NodeID || chunkCands[0].ChunkIndex != 2 ||
+		chunkCands[1].NodeID != fNew.NodeID || chunkCands[1].ChunkIndex != 0 ||
+		chunkCands[2].NodeID != fOld.NodeID || chunkCands[2].ChunkIndex != 0 {
+		t.Fatalf("ListEvictableCleanUnpinnedChunks = %+v, want [(fOld,2), (fNew,0), (fOld,0)]", chunkCands)
+	}
+
+	// Missing chunks check: fOld has 3 expected chunks (0,1,2) and cached (0,2) -> missing [1].
+	missing, err := bs.ListMissingChunkIndices(ctx, fOld.NodeID, fOld.Size)
+	if err != nil || len(missing) != 1 || missing[0] != 1 {
+		t.Fatalf("ListMissingChunkIndices(fOld) = (%v, %v), want [1]", missing, err)
+	}
+	zeroMissing, err := bs.ListMissingChunkIndices(ctx, fNew.NodeID, 0)
+	if err != nil || len(zeroMissing) != 0 {
+		t.Fatalf("ListMissingChunkIndices(size=0) = (%v, %v), want empty", zeroMissing, err)
+	}
+	var nilCtx context.Context
+	if _, err := bs.ListMissingChunkIndices(nilCtx, fNew.NodeID, 10); err == nil {
+		t.Fatal("ListMissingChunkIndices(nil ctx) expected error")
+	}
+	if _, err := bs.ListMissingChunkIndices(ctx, fNew.NodeID, -1); err == nil {
+		t.Fatal("ListMissingChunkIndices(negative size) expected error")
+	}
+
+	// Subtree check: inclusive of pinDir, skips trashedDir, survives injected cycle.
+	if _, err := st.Writer().ExecContext(ctx, `UPDATE nodes SET parent_id = ? WHERE node_id = ?`, subDir.NodeID, pinDir.NodeID); err != nil {
+		t.Fatalf("inject cycle: %v", err)
+	}
+	subtree, err := st.ListSubtreeNodes(ctx, pinDir.NodeID)
+	if err != nil {
+		t.Fatalf("ListSubtreeNodes: %v", err)
+	}
+	if len(subtree) != 3 || subtree[0].NodeID != pinDir.NodeID || subtree[1].NodeID != subDir.NodeID || subtree[2].NodeID != pinnedChild.NodeID {
+		t.Fatalf("ListSubtreeNodes = %+v, want [pinDir, subDir, pinnedChild]", subtree)
+	}
+}
+
+func TestINV_DATA_04_WriteChunkNewBlobCleanupOnFailure(t *testing.T) {
+	ctx := context.Background()
+	st, bs, blobsDir := openTestBlobStore(t)
+
+	newFile := seedEvictTestFile(t, st, nil, RootNodeID, "enospc-new", "newfail.bin", ChunkSize, false)
+	bs.writeAtFn = func(f *os.File, data []byte, offset int64) error {
+		_, _ = f.WriteAt(data[:min(len(data), 4096)], offset)
+		return syscall.ENOSPC
+	}
+	err := bs.WriteChunk(ctx, newFile.NodeID, 0, bytes.Repeat([]byte("E"), 8192))
+	bs.writeAtFn = nil
+	if !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("WriteChunk partial failure err = %v, want ENOSPC", err)
+	}
+	if _, stErr := os.Lstat(filepath.Join(blobsDir, fmt.Sprintf("%d", newFile.NodeID))); !errors.Is(stErr, os.ErrNotExist) {
+		t.Fatalf("newly created failing blob was not removed: %v", stErr)
+	}
+	if has, hErr := bs.HasChunk(ctx, newFile.NodeID, 0); hErr != nil || has {
+		t.Fatalf("chunks row present after failed WriteChunk: (%v, %v)", has, hErr)
+	}
+
+	// faultBeforeWriteSync also cleans up newly created blob.
+	bs.SetWriteFailureHookForTest(func(int64, int64) error { return syscall.ENOSPC })
+	err = bs.WriteChunk(ctx, newFile.NodeID, 0, []byte("hook-fail"))
+	bs.SetWriteFailureHookForTest(nil)
+	if !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("WriteChunk hook failure err = %v, want ENOSPC", err)
+	}
+	if _, stErr := os.Lstat(filepath.Join(blobsDir, fmt.Sprintf("%d", newFile.NodeID))); !errors.Is(stErr, os.ErrNotExist) {
+		t.Fatalf("newly created hook-failing blob was not removed: %v", stErr)
+	}
+
+	// Pre-existing blob (newlyCreated == false) must preserve existing chunk 0 when chunk 1 fails.
+	existing := seedEvictTestFile(t, st, bs, RootNodeID, "enospc-existing", "exist.bin", 2*ChunkSize, false)
+	bs.SetWriteFailureHookForTest(func(int64, int64) error { return syscall.ENOSPC })
+	err = bs.WriteChunk(ctx, existing.NodeID, 1, []byte("chunk1-fail"))
+	bs.SetWriteFailureHookForTest(nil)
+	if !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("WriteChunk chunk 1 on existing blob err = %v, want ENOSPC", err)
+	}
+	if has0, hErr := bs.HasChunk(ctx, existing.NodeID, 0); hErr != nil || !has0 {
+		t.Fatalf("existing chunk 0 lost after chunk 1 ENOSPC: (%v, %v)", has0, hErr)
 	}
 }
