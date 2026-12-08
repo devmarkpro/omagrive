@@ -1220,3 +1220,30 @@ func TestReadAtRetriesAcrossDirtyCleanTransitions(t *testing.T) {
 		t.Fatalf("ReadAt across clean->dirty transition = (%d, %q, %v)", nr2, got2, err)
 	}
 }
+
+func TestReadAtRetriesWhenWriteLocalAtCommitsMidDownload(t *testing.T) {
+	ctx := context.Background()
+	var st *store.Store
+	var blobs *store.BlobStore
+	var targetNodeID int64
+
+	dl := stubRangeDownloader(func(dlCtx context.Context, _ string, _, _ int64) ([]byte, error) {
+		if _, err := blobs.TruncateLocal(dlCtx, targetNodeID, 0, 500); err != nil {
+			return nil, fmt.Errorf("mid-download TruncateLocal: %w", err)
+		}
+		if _, _, err := blobs.WriteLocalAt(dlCtx, targetNodeID, []byte("MID-WRITTEN!"), 0, 501); err != nil {
+			return nil, fmt.Errorf("mid-download WriteLocalAt: %w", err)
+		}
+		return []byte("remote-12345"), nil
+	})
+	var f *Fetcher
+	st, blobs, f = setupFetcherEnv(t, dl, 2)
+	midNode := seedNodeFull(t, st, "drv-mid", "mid.bin", 12, true, true, "rev1", "")
+	targetNodeID = midNode.NodeID
+
+	got := make([]byte, 12)
+	nr, err := f.ReadAt(ctx, midNode, got, 0)
+	if err != nil || nr != 12 || string(got) != "MID-WRITTEN!" {
+		t.Fatalf("ReadAt mid-download dirty commit = (%d, %q, %v), want (12, %q, nil)", nr, got, err, "MID-WRITTEN!")
+	}
+}

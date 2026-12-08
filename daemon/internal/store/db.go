@@ -920,7 +920,7 @@ func (s *Store) UpdateNodeMTime(ctx context.Context, nodeID, mtimeNano int64, en
 		res, err := tx.ExecContext(
 			ctx,
 			`UPDATE upload_queue
-			SET op_generation = ?, retry_after = ?, attempts = 0, last_error = ''
+			SET payload_json = '{}', op_generation = ?, retry_after = ?, attempts = 0, last_error = ''
 			WHERE node_id = ? AND op_type = 'utimens'`,
 			node.Generation, nowNano, nodeID,
 		)

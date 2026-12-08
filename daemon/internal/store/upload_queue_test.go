@@ -386,3 +386,28 @@ func TestUploadQueueReviewEdgeCases(t *testing.T) {
 		t.Fatalf("NextUploadRetryAt with trashed parent = (%v, %v)", hasNext, err)
 	}
 }
+
+func TestUpdateNodeMTimeClearsInFlightUtimensPayload(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	f := seedQueueTestFolderAndFile(t, st, ctx, "utimens-coalesce.txt", 16)
+	opID, err := st.EnqueueOrCoalesceContentUpload(ctx, f.NodeID, 0)
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	if _, err := st.UpdateNodeMTime(ctx, f.NodeID, 7777, true); err != nil {
+		t.Fatalf("in-flight UpdateNodeMTime(T1): %v", err)
+	}
+	if _, err := st.ApplyUploadCreateResult(ctx, f.NodeID, opID, f.Generation, "drv-ut-clear", "rev1", "md5", "", 16, 2000, 16, f.MTime, false); err != nil {
+		t.Fatalf("ApplyUploadCreateResult: %v", err)
+	}
+
+	if updated, err := st.UpdateNodeMTime(ctx, f.NodeID, 8888, true); err != nil || updated.MTime != 8888 {
+		t.Fatalf("subsequent UpdateNodeMTime(T2) = (%+v, %v)", updated, err)
+	}
+	ops, err := st.ListPendingUploadOps(ctx)
+	if err != nil || len(ops) != 1 || ops[0].OpType != UploadOpUtimens || ops[0].PayloadJSON != "{}" {
+		t.Fatalf("expected coalesced utimens with cleared payload '{}', got %+v (err=%v)", ops, err)
+	}
+}

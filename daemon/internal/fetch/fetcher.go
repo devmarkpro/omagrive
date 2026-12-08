@@ -588,6 +588,9 @@ func mapReadError(callerCtx context.Context, err error, fetcherClosed bool) erro
 	if errors.Is(err, store.ErrNotFound) {
 		return fmt.Errorf("%w: %s: %w", store.ErrNotFound, config.RedactString(err.Error()), syscall.ENOENT)
 	}
+	if errors.Is(err, store.ErrDirtyNode) {
+		return fmt.Errorf("%w: %w", store.ErrDirtyNode, syscall.EIO)
+	}
 	if errors.Is(err, store.ErrStaleNodeVersion) {
 		return fmt.Errorf("%w: %w", store.ErrStaleNodeVersion, syscall.EIO)
 	}
