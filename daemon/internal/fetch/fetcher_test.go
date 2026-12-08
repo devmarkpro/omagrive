@@ -26,6 +26,31 @@ func (fn stubRangeDownloader) DownloadRange(ctx context.Context, driveID string,
 	return fn(ctx, driveID, start, end)
 }
 
+func (fn stubRangeDownloader) VerifyFileVersion(context.Context, string, string, string, int64) error {
+	return nil
+}
+
+type verifyRangeDownloader struct {
+	downloadFn func(ctx context.Context, driveID string, start, end int64) ([]byte, error)
+	verifyFn   func(ctx context.Context, driveID, expectedRevisionID, expectedMD5 string, expectedSize int64) error
+}
+
+func (d verifyRangeDownloader) DownloadRange(ctx context.Context, driveID string, start, end int64) ([]byte, error) {
+	return d.downloadFn(ctx, driveID, start, end)
+}
+
+func (d verifyRangeDownloader) VerifyFileVersion(ctx context.Context, driveID, expectedRevisionID, expectedMD5 string, expectedSize int64) error {
+	if d.verifyFn != nil {
+		return d.verifyFn(ctx, driveID, expectedRevisionID, expectedMD5, expectedSize)
+	}
+	return nil
+}
+
+func upsertRevisionedFile(t *testing.T, st *store.Store, driveID, name string, size int64, rev, md5 string) store.Node {
+	t.Helper()
+	return seedNodeFull(t, st, driveID, name, size, true, true, rev, md5)
+}
+
 func setupFetcherEnv(t *testing.T, dl RangeDownloader, maxConc int) (*store.Store, *store.BlobStore, *Fetcher) {
 	t.Helper()
 	dir := t.TempDir()
@@ -55,20 +80,27 @@ func setupFetcherEnv(t *testing.T, dl RangeDownloader, maxConc int) (*store.Stor
 
 func seedRemoteFile(t *testing.T, st *store.Store, driveID, name string, size int64, canEdit, canDownload bool) store.Node {
 	t.Helper()
+	return seedNodeFull(t, st, driveID, name, size, canEdit, canDownload, "", "")
+}
+
+func seedNodeFull(t *testing.T, st *store.Store, driveID, name string, size int64, canEdit, canDownload bool, rev, md5 string) store.Node {
+	t.Helper()
 	rootID := store.RootNodeID
 	n, err := st.UpsertNode(context.Background(), store.Node{
-		ParentID:    &rootID,
-		DriveID:     &driveID,
-		DriveName:   name,
-		MimeType:    "application/octet-stream",
-		Size:        size,
-		MTime:       1700000000_000000000,
-		CanEdit:     canEdit,
-		CanDownload: canDownload,
-		CanTrash:    true,
+		ParentID:         &rootID,
+		DriveID:          &driveID,
+		DriveName:        name,
+		MimeType:         "application/octet-stream",
+		Size:             size,
+		MTime:            1700000000_000000000,
+		CanEdit:          canEdit,
+		CanDownload:      canDownload,
+		CanTrash:         true,
+		RemoteRevisionID: rev,
+		RemoteMD5:        md5,
 	})
 	if err != nil {
-		t.Fatalf("UpsertNode(%q): %v", driveID, err)
+		t.Fatalf("UpsertNode(%q %s): %v", driveID, rev, err)
 	}
 	return n
 }
@@ -560,7 +592,6 @@ func TestFetcher_WaiterZeroCancelDoesNotPoisonNextReader(t *testing.T) {
 	release := func() {
 		releaseOnce.Do(func() { close(releaseFlight1) })
 	}
-	t.Cleanup(release)
 	var calls atomic.Int32
 
 	dl := stubRangeDownloader(func(ctx context.Context, _ string, start, end int64) ([]byte, error) {
@@ -575,6 +606,7 @@ func TestFetcher_WaiterZeroCancelDoesNotPoisonNextReader(t *testing.T) {
 	})
 
 	st, _, f := setupFetcherEnv(t, dl, 2)
+	t.Cleanup(release)
 	node := seedRemoteFile(t, st, "drv-nopoison", "nopoison.bin", 64*1024, true, true)
 
 	ctx1, cancel1 := context.WithCancel(context.Background())
@@ -650,7 +682,6 @@ func TestFetcher_RevisionChangeInFlightDoesNotCacheStaleChunk(t *testing.T) {
 	releaseDL1 := make(chan struct{})
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(releaseDL1) }) }
-	t.Cleanup(release)
 
 	var calls atomic.Int32
 	dl := stubRangeDownloader(func(_ context.Context, _ string, start, end int64) ([]byte, error) {
@@ -663,28 +694,8 @@ func TestFetcher_RevisionChangeInFlightDoesNotCacheStaleChunk(t *testing.T) {
 	})
 
 	st, blobs, f := setupFetcherEnv(t, dl, 2)
-	rootID := store.RootNodeID
-	driveID := "drv-rev-race"
-	upsertRev := func(rev, md5 string) store.Node {
-		t.Helper()
-		n, uErr := st.UpsertNode(context.Background(), store.Node{
-			ParentID:         &rootID,
-			DriveID:          &driveID,
-			DriveName:        "doc.bin",
-			MimeType:         "application/octet-stream",
-			Size:             8192,
-			CanEdit:          true,
-			CanDownload:      true,
-			CanTrash:         true,
-			RemoteRevisionID: rev,
-			RemoteMD5:        md5,
-		})
-		if uErr != nil {
-			t.Fatalf("upsert %s: %v", rev, uErr)
-		}
-		return n
-	}
-	revANode := upsertRev("rev-A", "md5-A")
+	t.Cleanup(release)
+	revANode := upsertRevisionedFile(t, st, "drv-rev-race", "doc.bin", 8192, "rev-A", "md5-A")
 
 	resA := make(chan error, 1)
 	go func() {
@@ -694,7 +705,7 @@ func TestFetcher_RevisionChangeInFlightDoesNotCacheStaleChunk(t *testing.T) {
 
 	<-dlStarted
 	// Commit same-size revision B while revision A download is still in flight.
-	revBNode := upsertRev("rev-B", "md5-B")
+	revBNode := upsertRevisionedFile(t, st, "drv-rev-race", "doc.bin", 8192, "rev-B", "md5-B")
 	release()
 
 	errA := <-resA
@@ -712,5 +723,73 @@ func TestFetcher_RevisionChangeInFlightDoesNotCacheStaleChunk(t *testing.T) {
 	}
 	if !bytes.Equal(bufB, deterministicBytes(83, 2048, 256)) {
 		t.Fatal("revB payload mismatch (got stale revA bytes)")
+	}
+}
+
+func TestFetcher_RemoteRevisionMismatchBeforeCacheDoesNotPublish(t *testing.T) {
+	var verifyCalls atomic.Int32
+	dl := verifyRangeDownloader{
+		downloadFn: func(_ context.Context, _ string, start, end int64) ([]byte, error) {
+			return deterministicBytes(17, start, end-start+1), nil
+		},
+		verifyFn: func(_ context.Context, driveID, expRev, expMD5 string, expSize int64) error {
+			verifyCalls.Add(1)
+			if driveID != "drv-rev-verify" || expRev != "rev-A" || expMD5 != "md5-A" || expSize != 8192 {
+				return fmt.Errorf("unexpected VerifyFileVersion args: (%q, %q, %q, %d)", driveID, expRev, expMD5, expSize)
+			}
+			return fmt.Errorf("%w: remote changed to rev-B", drive.ErrRevisionMismatch)
+		},
+	}
+
+	st, blobs, f := setupFetcherEnv(t, dl, 2)
+	node := upsertRevisionedFile(t, st, "drv-rev-verify", "verify.bin", 8192, "rev-A", "md5-A")
+
+	_, err := f.ReadAt(context.Background(), node, make([]byte, 128), 0)
+	if !errors.Is(err, drive.ErrRevisionMismatch) || !errors.Is(err, syscall.EIO) {
+		t.Fatalf("ReadAt on VerifyFileVersion mismatch err = %v, want ErrRevisionMismatch + EIO", err)
+	}
+	if verifyCalls.Load() != 1 {
+		t.Fatalf("VerifyFileVersion calls = %d, want 1", verifyCalls.Load())
+	}
+	if has, hErr := blobs.HasChunk(context.Background(), node.NodeID, 0); hErr != nil || has {
+		t.Fatalf("chunk cached despite VerifyFileVersion mismatch: (%v, %v)", has, hErr)
+	}
+}
+
+func TestFetcher_MultiChunkReadFailsOnMidReadRevisionChange(t *testing.T) {
+	const totalSize = store.ChunkSize + 512
+	var st *store.Store
+	var blobs *store.BlobStore
+
+	dl := stubRangeDownloader(func(_ context.Context, _ string, start, end int64) ([]byte, error) {
+		if start == store.ChunkSize {
+			revB := upsertRevisionedFile(t, st, "drv-multi-rev", "multi.bin", totalSize, "rev-B", "md5-B")
+			if err := blobs.WriteChunk(context.Background(), revB.NodeID, 1, deterministicBytes(99, store.ChunkSize, 512)); err != nil {
+				t.Fatalf("seed revB chunk 1: %v", err)
+			}
+		}
+		return deterministicBytes(99, start, end-start+1), nil
+	})
+
+	var f *Fetcher
+	st, blobs, f = setupFetcherEnv(t, dl, 2)
+
+	revA := upsertRevisionedFile(t, st, "drv-multi-rev", "multi.bin", totalSize, "rev-A", "md5-A")
+	if err := blobs.WriteChunk(context.Background(), revA.NodeID, 0, deterministicBytes(23, 0, store.ChunkSize)); err != nil {
+		t.Fatalf("seed revA chunk 0: %v", err)
+	}
+
+	buf := make([]byte, 128)
+	n, err := f.ReadAt(context.Background(), revA, buf, store.ChunkSize-64)
+	if n != 64 || !errors.Is(err, store.ErrStaleNodeVersion) || !errors.Is(err, syscall.EIO) {
+		t.Fatalf("mid-read rev change ReadAt = (%d, %v), want (64, ErrStaleNodeVersion + EIO)", n, err)
+	}
+
+	// Even when chunk 0 and chunk 1 are now cached under revB, reading with stale revA fails before chunk 0.
+	if err := blobs.WriteChunk(context.Background(), revA.NodeID, 0, deterministicBytes(99, 0, store.ChunkSize)); err != nil {
+		t.Fatalf("seed revB chunk 0: %v", err)
+	}
+	if n2, err2 := f.ReadAt(context.Background(), revA, buf, store.ChunkSize-64); n2 != 0 || !errors.Is(err2, store.ErrStaleNodeVersion) || !errors.Is(err2, syscall.EIO) {
+		t.Fatalf("cached stale revA ReadAt = (%d, %v), want (0, ErrStaleNodeVersion + EIO)", n2, err2)
 	}
 }

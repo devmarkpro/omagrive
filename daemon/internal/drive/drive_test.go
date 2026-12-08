@@ -2100,3 +2100,97 @@ func TestInitialCrawl_AbortedCrawlLeavesNoPartialStateAndRetryReconciles(t *test
 		}
 	})
 }
+
+func TestClient_VerifyFileVersion(t *testing.T) {
+	var serverMeta atomic.Value
+	serverMeta.Store(map[string]any{
+		"id":             "drv-meta-1",
+		"size":           "4096",
+		"md5Checksum":    "md5-v1",
+		"headRevisionId": "rev-v1",
+		"trashed":        false,
+	})
+	var hits atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Path != "/drive/v3/files/drv-meta-1" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Query().Get("supportsAllDrives") != "false" {
+			t.Errorf("supportsAllDrives = %q, want false", r.URL.Query().Get("supportsAllDrives"))
+		}
+		fields := r.URL.Query().Get("fields")
+		for _, want := range []string{"id", "size", "md5Checksum", "headRevisionId", "trashed"} {
+			if !strings.Contains(fields, want) {
+				t.Errorf("fields %q missing %q", fields, want)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(serverMeta.Load())
+	}))
+	defer srv.Close()
+
+	cl := newTestDriveClient(t, ClientOptions{
+		HTTPClient: srv.Client(),
+		Endpoint:   srv.URL,
+	})
+
+	// nil context must fail explicitly without falling back to context.Background().
+	//nolint:staticcheck // Intentionally testing nil context rejection (go:S8196).
+	if _, err := cl.GetFileMetadata(nil, "drv-meta-1"); err == nil {
+		t.Fatal("GetFileMetadata(nil) expected error")
+	}
+	//nolint:staticcheck // Intentionally testing nil context rejection (go:S8196).
+	if err := cl.VerifyFileVersion(nil, "drv-meta-1", "rev-v1", "md5-v1", 4096); err == nil {
+		t.Fatal("VerifyFileVersion(nil) expected error")
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected 0 HTTP calls for nil ctx, got %d", hits.Load())
+	}
+
+	for _, badID := range []string{"", " ", ".", "..", "dir/file"} {
+		if _, err := cl.GetFileMetadata(context.Background(), badID); err == nil {
+			t.Fatalf("GetFileMetadata(%q) expected error", badID)
+		}
+	}
+
+	// Both revision and MD5 empty must fail closed with ErrRevisionMismatch without calling server.
+	if err := cl.VerifyFileVersion(context.Background(), "drv-meta-1", "", "  ", 4096); !errors.Is(err, ErrRevisionMismatch) {
+		t.Fatalf("empty validators VerifyFileVersion err = %v, want ErrRevisionMismatch", err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected 0 HTTP calls when validators are empty, got %d", hits.Load())
+	}
+
+	if err := cl.VerifyFileVersion(context.Background(), "drv-meta-1", "rev-v1", "md5-v1", 4096); err != nil {
+		t.Fatalf("matching VerifyFileVersion: %v", err)
+	}
+
+	metaMap := func(size, md5, rev string, trashed bool) map[string]any {
+		return map[string]any{"id": "drv-meta-1", "size": size, "md5Checksum": md5, "headRevisionId": rev, "trashed": trashed}
+	}
+	mismatchCases := []struct {
+		name    string
+		meta    map[string]any
+		expRev  string
+		expMD5  string
+		expSize int64
+	}{
+		{"trashed", metaMap("4096", "md5-v1", "rev-v1", true), "rev-v1", "md5-v1", 4096},
+		{"size_changed", metaMap("8192", "md5-v1", "rev-v1", false), "rev-v1", "md5-v1", 4096},
+		{"revision_changed", metaMap("4096", "md5-v1", "rev-v2", false), "rev-v1", "md5-v1", 4096},
+		{"unexpected_revision_when_empty_expected", metaMap("4096", "md5-v1", "rev-v2", false), "", "md5-v1", 4096},
+		{"md5_changed", metaMap("4096", "md5-v2", "rev-v1", false), "rev-v1", "md5-v1", 4096},
+	}
+	for _, tc := range mismatchCases {
+		t.Run(tc.name, func(t *testing.T) {
+			serverMeta.Store(tc.meta)
+			err := cl.VerifyFileVersion(context.Background(), "drv-meta-1", tc.expRev, tc.expMD5, tc.expSize)
+			if !errors.Is(err, ErrRevisionMismatch) {
+				t.Fatalf("VerifyFileVersion(%s) err = %v, want ErrRevisionMismatch", tc.name, err)
+			}
+		})
+	}
+}

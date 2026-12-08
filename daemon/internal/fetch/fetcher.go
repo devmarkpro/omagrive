@@ -20,9 +20,11 @@ import (
 
 const defaultMaxConcurrentDownloads = 8
 
-// RangeDownloader fetches inclusive byte spans [start, end] from Google Drive.
+// RangeDownloader fetches inclusive byte spans [start, end] from Google Drive
+// and verifies the remote revision still matches the node snapshot before caching.
 type RangeDownloader interface {
 	DownloadRange(ctx context.Context, driveID string, start, end int64) ([]byte, error)
+	VerifyFileVersion(ctx context.Context, driveID, expectedRevisionID, expectedMD5 string, expectedSize int64) error
 }
 
 // Options configures a bounded single-flight chunk Fetcher.
@@ -45,6 +47,16 @@ type nodeContentStamp struct {
 	remoteMD5        string
 	size             int64
 	driveID          string
+}
+
+func (s nodeContentStamp) chunkExpectation() store.ChunkWriteExpectation {
+	return store.ChunkWriteExpectation{
+		Generation:       s.generation,
+		RemoteRevisionID: s.remoteRevisionID,
+		RemoteMD5:        s.remoteMD5,
+		Size:             s.size,
+		DriveID:          s.driveID,
+	}
 }
 
 func stampFromNode(n store.Node) nodeContentStamp {
@@ -178,6 +190,7 @@ func (f *Fetcher) ReadAt(ctx context.Context, node store.Node, dst []byte, offse
 		return 0, fmt.Errorf("fetch read: chunk index %d exceeds addressable range: %w", maxChunkIdx, syscall.EINVAL)
 	}
 
+	expect := stampFromNode(node).chunkExpectation()
 	written := 0
 	defer func() {
 		if written > 0 {
@@ -194,7 +207,7 @@ func (f *Fetcher) ReadAt(ctx context.Context, node store.Node, dst []byte, offse
 		remaining := totalToRead - int64(written)
 		needInChunk := min(remaining, expectedChunkLen-inChunkStart)
 
-		sliceData, err := f.blobs.ReadChunkRange(ctx, node.NodeID, chunkIdx, inChunkStart, needInChunk)
+		sliceData, err := f.blobs.ReadChunkRangeExpected(ctx, node.NodeID, chunkIdx, inChunkStart, needInChunk, expect)
 		if err != nil {
 			if !errors.Is(err, store.ErrChunkNotCached) {
 				return written, mapReadError(ctx, err, f.isClosed())
@@ -242,9 +255,10 @@ func (f *Fetcher) readStub(node store.Node, dst []byte, offset int64) (int, erro
 func (f *Fetcher) fetchChunkSlice(ctx context.Context, node store.Node, chunkIdx, expectedChunkLen, inChunkStart, needInChunk int64) ([]byte, error) {
 	key := chunkKey{nodeID: node.NodeID, chunkIndex: chunkIdx}
 	wantStamp := stampFromNode(node)
+	expect := wantStamp.chunkExpectation()
 
 	for {
-		cachedSlice, err := f.blobs.ReadChunkRange(ctx, node.NodeID, chunkIdx, inChunkStart, needInChunk)
+		cachedSlice, err := f.blobs.ReadChunkRangeExpected(ctx, node.NodeID, chunkIdx, inChunkStart, needInChunk, expect)
 		if err == nil {
 			return cachedSlice, nil
 		}
@@ -404,7 +418,8 @@ func (f *Fetcher) downloadAndStoreChunk(ctx context.Context, key chunkKey, wantS
 		return nil, fmt.Errorf("chunk %d span mismatch for node %d: %w", key.chunkIndex, key.nodeID, io.ErrUnexpectedEOF)
 	}
 
-	if cached, readErr := f.blobs.ReadChunkRange(ctx, key.nodeID, key.chunkIndex, 0, expectedChunkLen); readErr == nil && int64(len(cached)) == expectedChunkLen {
+	expect := wantStamp.chunkExpectation()
+	if cached, readErr := f.blobs.ReadChunkRangeExpected(ctx, key.nodeID, key.chunkIndex, 0, expectedChunkLen, expect); readErr == nil && int64(len(cached)) == expectedChunkLen {
 		return cached, nil
 	}
 
@@ -419,12 +434,8 @@ func (f *Fetcher) downloadAndStoreChunk(ctx context.Context, key chunkKey, wantS
 		)
 	}
 
-	expect := store.ChunkWriteExpectation{
-		Generation:       wantStamp.generation,
-		RemoteRevisionID: wantStamp.remoteRevisionID,
-		RemoteMD5:        wantStamp.remoteMD5,
-		Size:             wantStamp.size,
-		DriveID:          wantStamp.driveID,
+	if err := f.downloader.VerifyFileVersion(ctx, wantStamp.driveID, wantStamp.remoteRevisionID, wantStamp.remoteMD5, wantStamp.size); err != nil {
+		return nil, err
 	}
 	if err := f.blobs.WriteChunkExpected(ctx, key.nodeID, key.chunkIndex, chunk, expect); err != nil {
 		return nil, err
@@ -447,6 +458,9 @@ func mapReadError(callerCtx context.Context, err error, fetcherClosed bool) erro
 	}
 	if errors.Is(err, store.ErrStaleNodeVersion) {
 		return fmt.Errorf("%w: %w", store.ErrStaleNodeVersion, syscall.EIO)
+	}
+	if errors.Is(err, drive.ErrRevisionMismatch) {
+		return fmt.Errorf("%w: %s: %w", drive.ErrRevisionMismatch, config.RedactString(err.Error()), syscall.EIO)
 	}
 	if !fetcherClosed && callerCtx.Err() != nil && errors.Is(callerCtx.Err(), context.Canceled) {
 		return fmt.Errorf("read canceled: %w", syscall.EINTR)

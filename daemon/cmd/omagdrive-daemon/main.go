@@ -32,16 +32,18 @@ import (
 const maxCredentialsFileBytes int64 = 1 << 20 // 1 MiB
 
 type daemonHooks struct {
-	endpoint              oauth2.Endpoint
-	driveEndpoint         string
-	httpClient            *http.Client
-	browserOpener         auth.BrowserOpener
-	timeout               time.Duration
-	accessFlushPeriod     time.Duration
-	initialCrawlRetryBase time.Duration
-	initialCrawlRetryMax  time.Duration
-	onMounted             func(mountpoint string)
-	onInitialCrawlDone    func(drive.CrawlResult, error)
+	endpoint                oauth2.Endpoint
+	driveEndpoint           string
+	httpClient              *http.Client
+	browserOpener           auth.BrowserOpener
+	timeout                 time.Duration
+	accessFlushPeriod       time.Duration
+	offlineBase             time.Duration
+	initialCrawlRetryBase   time.Duration
+	initialCrawlRetryMax    time.Duration
+	onMounted               func(mountpoint string)
+	onInitialCrawlDone      func(drive.CrawlResult, error)
+	onInitialCrawlRetryWait func(delay time.Duration, err error)
 }
 
 func main() {
@@ -216,20 +218,23 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 	}
 
 	var (
-		endpoint           oauth2.Endpoint
-		driveEndpoint      string
-		httpClient         *http.Client
-		accessFlushPeriod  time.Duration
-		retryBase          = 5 * time.Second
-		retryMax           = 60 * time.Second
-		onMounted          func(string)
-		onInitialCrawlDone func(drive.CrawlResult, error)
+		endpoint                oauth2.Endpoint
+		driveEndpoint           string
+		httpClient              *http.Client
+		accessFlushPeriod       time.Duration
+		retryBase               = 5 * time.Second
+		retryMax                = 60 * time.Second
+		onMounted               func(string)
+		onInitialCrawlDone      func(drive.CrawlResult, error)
+		onInitialCrawlRetryWait func(time.Duration, error)
+		offlineBase             time.Duration
 	)
 	if hooks != nil {
 		endpoint = hooks.endpoint
 		driveEndpoint = hooks.driveEndpoint
 		httpClient = hooks.httpClient
 		accessFlushPeriod = hooks.accessFlushPeriod
+		offlineBase = hooks.offlineBase
 		if hooks.initialCrawlRetryBase > 0 {
 			retryBase = hooks.initialCrawlRetryBase
 		}
@@ -241,6 +246,7 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 		}
 		onMounted = hooks.onMounted
 		onInitialCrawlDone = hooks.onInitialCrawlDone
+		onInitialCrawlRetryWait = hooks.onInitialCrawlRetryWait
 	}
 
 	pts, err := auth.NewPersistentTokenSource(auth.TokenSourceOptions{
@@ -262,9 +268,14 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 		baseRT = httpClient.Transport
 	}
 	driveHTTP := drive.NewHTTPClient(pts, baseRT)
+	var offlineTracker *drive.OfflineTracker
+	if offlineBase > 0 {
+		offlineTracker = drive.NewOfflineTracker(drive.OfflineOptions{Base: offlineBase})
+	}
 	cl, err := drive.NewClient(ctx, drive.ClientOptions{
 		HTTPClient: driveHTTP,
 		Endpoint:   driveEndpoint,
+		Offline:    offlineTracker,
 		Logger:     logger,
 	})
 	if err != nil {
@@ -322,7 +333,7 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 			defer crawlWG.Done()
 			runInitialCrawlLoop(
 				crawlCtx, cl, st, logger, retryBase, retryMax,
-				onInitialCrawlDone, creds.ClientSecret, tok.AccessToken, tok.RefreshToken,
+				onInitialCrawlDone, onInitialCrawlRetryWait, creds.ClientSecret, tok.AccessToken, tok.RefreshToken,
 			)
 		}()
 	}
@@ -346,6 +357,7 @@ func runInitialCrawlLoop(
 	logger *slog.Logger,
 	retryBase, retryMax time.Duration,
 	onDone func(drive.CrawlResult, error),
+	onRetryWait func(time.Duration, error),
 	secrets ...string,
 ) {
 	delay := retryBase
@@ -369,6 +381,9 @@ func runInitialCrawlLoop(
 			return
 		}
 		logger.Warn("initial drive crawl failed; retrying", "retry_in", delay, "error", scrubErr(crawlErr, secrets...))
+		if onRetryWait != nil {
+			onRetryWait(delay, crawlErr)
+		}
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():

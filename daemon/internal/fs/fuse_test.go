@@ -32,6 +32,40 @@ func (fn fakeRangeFunc) DownloadRange(ctx context.Context, driveID string, start
 	return fn(ctx, driveID, start, end)
 }
 
+func (fn fakeRangeFunc) VerifyFileVersion(context.Context, string, string, string, int64) error {
+	return nil
+}
+
+func registerMountCleanup(t *testing.T, mnt string, mfsPtr **MountedFS) {
+	t.Helper()
+	t.Cleanup(func() {
+		var uErr error
+		if mfsPtr != nil && *mfsPtr != nil {
+			uCtx, uCancel := newTestShutdownContext()
+			uErr = (*mfsPtr).Unmount(uCtx)
+			uCancel()
+			if uErr != nil {
+				t.Errorf("Unmount(%s): %v", mnt, uErr)
+			}
+		}
+		mounted, checkErr := IsOmaGDriveMount(mnt)
+		if checkErr != nil {
+			t.Errorf("IsOmaGDriveMount(%s): %v", mnt, checkErr)
+			return
+		}
+		if uErr != nil || mounted {
+			staleCtx, staleCancel := newTestShutdownContext()
+			defer staleCancel()
+			if _, staleErr := UnmountStale(staleCtx, mnt); staleErr != nil {
+				t.Errorf("fallback UnmountStale(%s): %v (initial unmount err: %v)", mnt, staleErr, uErr)
+			}
+			if stillMounted, postErr := IsOmaGDriveMount(mnt); postErr != nil || stillMounted {
+				t.Errorf("mountpoint %s still attached after fallback UnmountStale: mounted=%v err=%v", mnt, stillMounted, postErr)
+			}
+		}
+	})
+}
+
 func requireFUSE(t *testing.T) {
 	t.Helper()
 	failOrSkip := func(format string, args ...any) {
@@ -72,7 +106,11 @@ func mountTestFS(t *testing.T, mnt string, st *store.Store, reader ContentReader
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	mfs, err := Mount(ctx, MountOptions{
+	var mfs *MountedFS
+	registerMountCleanup(t, mnt, &mfs)
+
+	var err error
+	mfs, err = Mount(ctx, MountOptions{
 		Mountpoint:          mnt,
 		Store:               st,
 		Reader:              reader,
@@ -84,21 +122,6 @@ func mountTestFS(t *testing.T, mnt string, st *store.Store, reader ContentReader
 		}
 		t.Skipf("live FUSE Mount unavailable: %v", err)
 	}
-	t.Cleanup(func() {
-		uCtx, uCancel := newTestShutdownContext()
-		uErr := mfs.Unmount(uCtx)
-		uCancel()
-		if uErr != nil {
-			staleCtx, staleCancel := newTestShutdownContext()
-			defer staleCancel()
-			if _, staleErr := UnmountStale(staleCtx, mnt); staleErr != nil {
-				t.Errorf("fallback UnmountStale(%s): %v (initial unmount err: %v)", mnt, staleErr, uErr)
-			}
-			if stillMounted, checkErr := IsOmaGDriveMount(mnt); checkErr != nil || stillMounted {
-				t.Errorf("mountpoint %s still attached after fallback UnmountStale: mounted=%v err=%v", mnt, stillMounted, checkErr)
-			}
-		}
-	})
 	return mfs
 }
 
@@ -528,11 +551,14 @@ func TestFUSE_MountAbortsIfFileAppearsDuringAttach(t *testing.T) {
 	t.Cleanup(f.Close)
 
 	mnt := t.TempDir()
+	var mfs *MountedFS
+	registerMountCleanup(t, mnt, &mfs)
+
 	raceFile := filepath.Join(mnt, "race.txt")
 	ctx, cancel := newTestShutdownContext()
 	defer cancel()
 
-	mfs, err := Mount(ctx, MountOptions{
+	mfs, err = Mount(ctx, MountOptions{
 		Mountpoint: mnt,
 		Store:      st,
 		Reader:     f,
@@ -543,9 +569,6 @@ func TestFUSE_MountAbortsIfFileAppearsDuringAttach(t *testing.T) {
 		},
 	})
 	if !errors.Is(err, ErrMountpointNotEmpty) || mfs != nil {
-		if mfs != nil {
-			_ = mfs.Unmount(ctx)
-		}
 		t.Fatalf("Mount = (%v, %v), want ErrMountpointNotEmpty", mfs, err)
 	}
 	if mounted, mErr := IsOmaGDriveMount(mnt); mErr != nil || mounted {
@@ -554,5 +577,43 @@ func TestFUSE_MountAbortsIfFileAppearsDuringAttach(t *testing.T) {
 	got, rErr := os.ReadFile(raceFile)
 	if rErr != nil || string(got) != "keep-local" {
 		t.Fatalf("race file after aborted Mount = (%q, %v), want %q", string(got), rErr, "keep-local")
+	}
+}
+
+type failingVerifierDownloader struct {
+	fakeRangeFunc
+	err error
+}
+
+func (d failingVerifierDownloader) VerifyFileVersion(context.Context, string, string, string, int64) error {
+	return d.err
+}
+
+func TestFUSE_VerifierFailureReturnsEIO(t *testing.T) {
+	requireFUSE(t)
+	_, _, st, blobs := setupFuseStorage(t)
+
+	dl := failingVerifierDownloader{
+		fakeRangeFunc: func(_ context.Context, _ string, _, _ int64) ([]byte, error) {
+			return []byte("stale-payload"), nil
+		},
+		err: errors.New("version mismatch in mock verifier"),
+	}
+	f, err := fetch.NewFetcher(fetch.Options{Store: st, Blobs: blobs, Downloader: dl})
+	if err != nil {
+		t.Fatalf("NewFetcher: %v", err)
+	}
+	t.Cleanup(f.Close)
+
+	node := insertNode(t, st, store.RootNodeID, "drv-verfail", "verfail.txt", "", "text/plain", 13, false, false, true, true, true, "", "")
+
+	mnt := t.TempDir()
+	mountTestFS(t, mnt, st, f)
+
+	if _, rErr := os.ReadFile(filepath.Join(mnt, "verfail.txt")); !errors.Is(rErr, syscall.EIO) {
+		t.Fatalf("ReadFile after VerifyFileVersion failure err = %v, want EIO", rErr)
+	}
+	if has, hErr := blobs.HasChunk(context.Background(), node.NodeID, 0); hErr != nil || has {
+		t.Fatalf("chunk cached despite verifier failure: (%v, %v)", has, hErr)
 	}
 }

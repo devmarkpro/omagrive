@@ -7,11 +7,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -144,10 +146,20 @@ func TestFUSE_DaemonLifecycle(t *testing.T) {
 	seedAuthenticatedAccount(t, paths, accountID, "daemon-fuse@example.com")
 
 	mockDrive := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/drive/v3/files/drv-hello" && r.URL.Query().Get("alt") == "media" {
-			w.Header().Set("Content-Range", "bytes 0-17/18")
-			w.WriteHeader(http.StatusPartialContent)
-			_, _ = w.Write([]byte(helloPayload))
+		if r.URL.Path == "/drive/v3/files/drv-hello" {
+			if r.URL.Query().Get("alt") == "media" {
+				w.Header().Set("Content-Range", "bytes 0-17/18")
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write([]byte(helloPayload))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":             "drv-hello",
+				"size":           "18",
+				"headRevisionId": "rev-hello-1",
+				"trashed":        false,
+			})
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -171,11 +183,12 @@ func TestFUSE_DaemonLifecycle(t *testing.T) {
 						},
 					},
 					{
-						"id":       "drv-hello",
-						"name":     "hello.txt",
-						"mimeType": "text/plain",
-						"size":     "18",
-						"parents":  []string{"drv-docs"},
+						"id":             "drv-hello",
+						"name":           "hello.txt",
+						"mimeType":       "text/plain",
+						"size":           "18",
+						"headRevisionId": "rev-hello-1",
+						"parents":        []string{"drv-docs"},
 						"capabilities": map[string]bool{
 							"canEdit":     true,
 							"canDownload": true,
@@ -217,26 +230,12 @@ func TestFUSE_DaemonLifecycle(t *testing.T) {
 		}
 		h, mountedCh, crawlCh := startTestDaemon(t, ctx, cancel, paths.MountDir, hooks)
 
-		select {
-		case mnt := <-mountedCh:
-			if mnt != paths.MountDir {
-				t.Fatalf("mounted at %q, want %q", mnt, paths.MountDir)
-			}
-		case <-h.done:
-			t.Fatalf("daemon exited early (%d): %s", h.code, h.stderr.String())
-		case <-time.After(10 * time.Second):
-			t.Fatal("timed out waiting for daemon mount")
+		mnt := waitDaemonMounted(t, h, mountedCh)
+		if mnt != paths.MountDir {
+			t.Fatalf("mounted at %q, want %q", mnt, paths.MountDir)
 		}
-
 		if expectCrawl {
-			select {
-			case out := <-crawlCh:
-				if out.err != nil || out.res.Inserted != 3 {
-					t.Fatalf("initial crawl = (%+v, %v), want Inserted=3", out.res, out.err)
-				}
-			case <-time.After(10 * time.Second):
-				t.Fatal("timed out waiting for initial background crawl")
-			}
+			waitDaemonCrawl(t, crawlCh, 3)
 		}
 
 		if mounted, err := omafs.IsOmaGDriveMount(paths.MountDir); err != nil || !mounted {
@@ -288,68 +287,139 @@ func TestFUSE_DaemonLifecycle(t *testing.T) {
 	runOnce(offlineClient, false)
 }
 
+func hijackAndCloseConn(w http.ResponseWriter) {
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "hijack unsupported", http.StatusServiceUnavailable)
+		return
+	}
+	conn, _, err := hj.Hijack()
+	if err == nil {
+		_ = conn.Close()
+	}
+}
+
+func waitDaemonMounted(t *testing.T, h *testDaemonHandle, mountedCh <-chan string) string {
+	t.Helper()
+	select {
+	case mnt := <-mountedCh:
+		return mnt
+	case <-h.done:
+		t.Fatalf("daemon exited early (%d): %s", h.code, h.stderr.String())
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for daemon mount")
+	}
+	return ""
+}
+
+func waitDaemonCrawl(t *testing.T, crawlCh <-chan daemonCrawlOutcome, wantInserted int) {
+	t.Helper()
+	select {
+	case out := <-crawlCh:
+		if out.err != nil || out.res.Inserted != wantInserted {
+			t.Fatalf("initial crawl = (%+v, %v), want Inserted=%d", out.res, out.err, wantInserted)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for initial background crawl")
+	}
+}
+
+func newSingleFileMockDrive(
+	t *testing.T,
+	rootID, startToken, fileID, fileName, listRev, serverRev, payload string,
+	preHandler func(http.ResponseWriter, *http.Request) bool,
+) *httptest.Server {
+	t.Helper()
+	sizeStr := strconv.Itoa(len(payload))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if preHandler != nil && preHandler(w, r) {
+			return
+		}
+		if r.URL.Path == "/drive/v3/files/"+fileID {
+			if r.URL.Query().Get("alt") == "media" {
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(payload)-1, len(payload)))
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write([]byte(payload))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": fileID, "size": sizeStr, "headRevisionId": serverRev, "trashed": false,
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/drive/v3/changes/startPageToken":
+			_ = json.NewEncoder(w).Encode(map[string]any{"startPageToken": startToken})
+		case "/drive/v3/files/root":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": rootID})
+		case "/drive/v3/files":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"files": []map[string]any{{
+					"id": fileID, "name": fileName, "mimeType": "text/plain", "size": sizeStr,
+					"headRevisionId": listRev,
+					"parents":        []string{rootID},
+					"capabilities":   map[string]bool{"canEdit": true, "canDownload": true, "canTrash": true},
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
 func TestFUSE_InitialCrawlTransientRetryAndCancel(t *testing.T) {
 	requireDaemonFUSE(t)
 
-	t.Run("retries_transient_503_then_populates_mount", func(t *testing.T) {
+	startRetryDaemon := func(t *testing.T, acctID, email string, srv *httptest.Server, retryBase, retryMax time.Duration, onWait func()) (config.Paths, context.CancelFunc, *testDaemonHandle, <-chan string, <-chan daemonCrawlOutcome) {
+		t.Helper()
 		paths := isolateDaemonEnv(t)
-		seedAuthenticatedAccount(t, paths, "acct-retry-1", "retry@example.com")
-
-		var calls atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.Path {
-			case "/drive/v3/changes/startPageToken":
-				if calls.Add(1) == 1 {
-					http.Error(w, `{"error":{"code":503,"message":"backend error"}}`, http.StatusServiceUnavailable)
-					return
-				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"startPageToken": "tok-retry-2"})
-			case "/drive/v3/files/root":
-				_ = json.NewEncoder(w).Encode(map[string]any{"id": "root-retry"})
-			case "/drive/v3/files":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"files": []map[string]any{{
-						"id": "drv-ok", "name": "retry.txt", "mimeType": "text/plain", "size": "10",
-						"parents":      []string{"root-retry"},
-						"capabilities": map[string]bool{"canEdit": true, "canDownload": true, "canTrash": true},
-					}},
-				})
-			case "/drive/v3/files/drv-ok":
-				w.Header().Set("Content-Range", "bytes 0-9/10")
-				w.WriteHeader(http.StatusPartialContent)
-				_, _ = w.Write([]byte("recovered\n"))
-			default:
-				http.NotFound(w, r)
-			}
-		}))
-		defer srv.Close()
-
+		seedAuthenticatedAccount(t, paths, acctID, email)
 		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		t.Cleanup(cancel)
 		h, mountedCh, crawlCh := startTestDaemon(t, ctx, cancel, paths.MountDir, &daemonHooks{
 			driveEndpoint:         srv.URL,
 			httpClient:            srv.Client(),
-			initialCrawlRetryBase: 10 * time.Millisecond,
-			initialCrawlRetryMax:  30 * time.Millisecond,
+			offlineBase:           5 * time.Millisecond,
+			initialCrawlRetryBase: retryBase,
+			initialCrawlRetryMax:  retryMax,
+			onInitialCrawlRetryWait: func(delay time.Duration, err error) {
+				if !errors.Is(err, drive.ErrOffline) {
+					t.Errorf("retry wait err = %v, want drive.ErrOffline", err)
+				}
+				if delay < retryBase {
+					t.Errorf("retry wait delay = %v, want >= %v", delay, retryBase)
+				}
+				onWait()
+			},
+		})
+		waitDaemonMounted(t, h, mountedCh)
+		return paths, cancel, h, mountedCh, crawlCh
+	}
+
+	t.Run("retries_transient_offline_then_populates_mount", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := newSingleFileMockDrive(t, "root-retry", "tok-retry-2", "drv-ok", "retry.txt", "rev-ok-1", "rev-ok-1", "recovered\n",
+			func(w http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path == "/drive/v3/changes/startPageToken" && calls.Add(1) == 1 {
+					hijackAndCloseConn(w)
+					return true
+				}
+				return false
+			},
+		)
+
+		var retryWaitCalls atomic.Int32
+		paths, cancel, h, _, crawlCh := startRetryDaemon(t, "acct-retry-1", "retry@example.com", srv, 15*time.Millisecond, 30*time.Millisecond, func() {
+			retryWaitCalls.Add(1)
 		})
 
-		select {
-		case <-mountedCh:
-		case <-h.done:
-			t.Fatalf("daemon exited early (%d): %s", h.code, h.stderr.String())
-		case <-time.After(10 * time.Second):
-			t.Fatal("timed out waiting for mount")
-		}
-		select {
-		case out := <-crawlCh:
-			if out.err != nil || out.res.Inserted != 1 {
-				t.Fatalf("retried crawl = (%+v, %v), want Inserted=1", out.res, out.err)
-			}
-		case <-time.After(10 * time.Second):
-			t.Fatal("timed out waiting for retried InitialCrawl")
-		}
-		if calls.Load() < 2 {
-			t.Fatalf("expected retry attempt >= 2, got %d", calls.Load())
+		waitDaemonCrawl(t, crawlCh, 1)
+		if retryWaitCalls.Load() < 1 || calls.Load() < 2 {
+			t.Fatalf("expected outer retry wait >= 1 and server calls >= 2, got retryWait=%d calls=%d", retryWaitCalls.Load(), calls.Load())
 		}
 		got, err := os.ReadFile(filepath.Join(paths.MountDir, "retry.txt"))
 		if err != nil || string(got) != "recovered\n" {
@@ -359,39 +429,25 @@ func TestFUSE_InitialCrawlTransientRetryAndCancel(t *testing.T) {
 	})
 
 	t.Run("shutdown_cancels_retry_wait_promptly", func(t *testing.T) {
-		paths := isolateDaemonEnv(t)
-		seedAuthenticatedAccount(t, paths, "acct-retry-cancel", "cancel@example.com")
+		srv := newSingleFileMockDrive(t, "root-cancel", "tok-cancel", "drv-none", "none.txt", "r1", "r1", "x",
+			func(w http.ResponseWriter, _ *http.Request) bool {
+				hijackAndCloseConn(w)
+				return true
+			},
+		)
 
-		firstHit := make(chan struct{})
-		var hitCount atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if hitCount.Add(1) == 1 {
-				close(firstHit)
+		retryWaitHit := make(chan struct{})
+		var closedHit atomic.Bool
+		paths, cancel, h, _, _ := startRetryDaemon(t, "acct-retry-cancel", "cancel@example.com", srv, 5*time.Second, 10*time.Second, func() {
+			if closedHit.CompareAndSwap(false, true) {
+				close(retryWaitHit)
 			}
-			http.Error(w, "unavailable", http.StatusServiceUnavailable)
-		}))
-		defer srv.Close()
-
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		h, mountedCh, _ := startTestDaemon(t, ctx, cancel, paths.MountDir, &daemonHooks{
-			driveEndpoint:         srv.URL,
-			httpClient:            srv.Client(),
-			initialCrawlRetryBase: 5 * time.Second,
-			initialCrawlRetryMax:  10 * time.Second,
 		})
 
 		select {
-		case <-mountedCh:
-		case <-h.done:
-			t.Fatalf("daemon exited early (%d): %s", h.code, h.stderr.String())
+		case <-retryWaitHit:
 		case <-time.After(10 * time.Second):
-			t.Fatal("timed out waiting for mount")
-		}
-		select {
-		case <-firstHit:
-		case <-time.After(10 * time.Second):
-			t.Fatal("timed out waiting for initial crawl failure attempt")
+			t.Fatal("timed out waiting for outer initial crawl retry wait")
 		}
 
 		start := time.Now()
@@ -400,4 +456,42 @@ func TestFUSE_InitialCrawlTransientRetryAndCancel(t *testing.T) {
 			t.Fatalf("shutdown took %v while sleeping on 5s crawl retry backoff", elapsed)
 		}
 	})
+}
+
+func TestFUSE_RemoteRevisionMismatchDoesNotCache(t *testing.T) {
+	requireDaemonFUSE(t)
+	paths := isolateDaemonEnv(t)
+	const accountID = "acct-rev-mismatch"
+	seedAuthenticatedAccount(t, paths, accountID, "mismatch@example.com")
+
+	srv := newSingleFileMockDrive(t, "root-mis", "tok-mis-1", "drv-mis", "drifted.txt", "rev-1", "rev-2", "stale-data\n", nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h, mountedCh, crawlCh := startTestDaemon(t, ctx, cancel, paths.MountDir, &daemonHooks{
+		driveEndpoint: srv.URL,
+		httpClient:    srv.Client(),
+	})
+	waitDaemonMounted(t, h, mountedCh)
+	waitDaemonCrawl(t, crawlCh, 1)
+
+	if _, err := os.ReadFile(filepath.Join(paths.MountDir, "drifted.txt")); err == nil {
+		t.Fatal("expected FUSE ReadFile to fail when remote headRevisionId drifted during download")
+	}
+	h.waitCleanExit(t, cancel, paths.MountDir)
+
+	dbPath, err := paths.IndexDBPath(accountID)
+	if err != nil {
+		t.Fatalf("IndexDBPath: %v", err)
+	}
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var chunks int
+	if qErr := st.Reader().QueryRowContext(context.Background(), `SELECT COUNT(*) FROM chunks`).Scan(&chunks); qErr != nil || chunks != 0 {
+		t.Fatalf("chunks count after drifted download = (%d, %v), want 0", chunks, qErr)
+	}
 }

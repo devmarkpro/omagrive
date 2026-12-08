@@ -256,11 +256,17 @@ func Mount(ctx context.Context, opts MountOptions) (*MountedFS, error) {
 	stillEmpty, postErr := checkUnderlyingDirEmpty(dirFD, cleanMount)
 	closeDirFD()
 	if postErr != nil || !stillEmpty {
-		_ = unmountServerWithFallback(ctx, cleanMount, server)
+		rollbackErr := unmountServerWithFallback(ctx, cleanMount, server)
+		var validationErr error
 		if postErr != nil {
-			return nil, fmt.Errorf("verify mountpoint %q after attach: %w", cleanMount, postErr)
+			validationErr = fmt.Errorf("verify mountpoint %q after attach: %w", cleanMount, postErr)
+		} else {
+			validationErr = fmt.Errorf("%w: %s", ErrMountpointNotEmpty, cleanMount)
 		}
-		return nil, fmt.Errorf("%w: %s", ErrMountpointNotEmpty, cleanMount)
+		if rollbackErr != nil {
+			return nil, errors.Join(validationErr, fmt.Errorf("rollback unmount %q: %w", cleanMount, rollbackErr))
+		}
+		return nil, validationErr
 	}
 
 	m := &MountedFS{

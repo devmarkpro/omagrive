@@ -1415,6 +1415,10 @@ func TestPersistentTokenSource_ExpectedAccountID(t *testing.T) {
 
 	inFlight := make(chan struct{})
 	allowResp := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(allowResp) })
+	}
 	var waitRefresh bool
 	var mu sync.Mutex
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -1433,6 +1437,7 @@ func TestPersistentTokenSource_ExpectedAccountID(t *testing.T) {
 		})
 	}))
 	defer srv.Close()
+	defer release()
 
 	pts, err := NewPersistentTokenSource(TokenSourceOptions{
 		ConfigManager:     mgr,
@@ -1467,7 +1472,7 @@ func TestPersistentTokenSource_ExpectedAccountID(t *testing.T) {
 	}()
 	waitSignal(t, inFlight, "timed out waiting for acct-A refresh HTTP call")
 	savePair("acct-B", "b@example.com", "ya29.acct-B-live", time.Now().Add(time.Hour))
-	close(allowResp)
+	release()
 
 	raceErr := <-raceErrCh
 	if !errors.Is(raceErr, ErrAccountMismatch) || !errors.Is(raceErr, ErrAuthRequired) {
