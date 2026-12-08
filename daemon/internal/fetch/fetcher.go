@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"strings"
 	"sync"
 	"syscall"
@@ -39,9 +40,11 @@ type chunkKey struct {
 }
 
 type flight struct {
+	key        chunkKey
 	ctx        context.Context
 	cancel     context.CancelFunc
 	waiters    int
+	canceled   bool
 	done       chan struct{}
 	data       []byte // written strictly before close(done)
 	err        error  // written strictly before close(done)
@@ -148,13 +151,22 @@ func (f *Fetcher) ReadAt(ctx context.Context, node store.Node, dst []byte, offse
 	}
 
 	totalToRead := min(int64(len(dst)), node.Size-offset)
+	maxChunkIdx := (offset + totalToRead - 1) / store.ChunkSize
+	if maxChunkIdx > (math.MaxInt64-store.ChunkSize)/store.ChunkSize {
+		return 0, fmt.Errorf("fetch read: chunk index %d exceeds addressable range: %w", maxChunkIdx, syscall.EINVAL)
+	}
+
 	written := 0
+	defer func() {
+		if written > 0 {
+			f.store.TouchAccess(node.NodeID, time.Now().UnixNano())
+		}
+	}()
 	for int64(written) < totalToRead {
 		curOff := offset + int64(written)
 		chunkIdx := curOff / store.ChunkSize
 		chunkStart := chunkIdx * store.ChunkSize
-		chunkEnd := min(chunkStart+store.ChunkSize, node.Size)
-		expectedChunkLen := chunkEnd - chunkStart
+		expectedChunkLen := min(store.ChunkSize, node.Size-chunkStart)
 
 		inChunkStart := curOff - chunkStart
 		remaining := totalToRead - int64(written)
@@ -182,9 +194,6 @@ func (f *Fetcher) ReadAt(ctx context.Context, node store.Node, dst []byte, offse
 		written += n
 	}
 
-	if written > 0 {
-		f.store.TouchAccess(node.NodeID, time.Now().UnixNano())
-	}
 	return written, nil
 }
 
@@ -227,7 +236,7 @@ func (f *Fetcher) fetchChunk(ctx context.Context, node store.Node, chunkIdx, exp
 			return nil, fmt.Errorf("fetcher closed: %w", syscall.EIO)
 		}
 		if existing, ok := f.flights[key]; ok {
-			if existing.generation != node.Generation {
+			if existing.canceled || existing.generation != node.Generation {
 				staleDone := existing.done
 				f.mu.Unlock()
 				select {
@@ -250,6 +259,7 @@ func (f *Fetcher) fetchChunk(ctx context.Context, node store.Node, chunkIdx, exp
 
 		flightCtx, flightCancel := context.WithCancel(f.baseCtx)
 		fl := &flight{
+			key:        key,
 			ctx:        flightCtx,
 			cancel:     flightCancel,
 			waiters:    1,
@@ -260,7 +270,7 @@ func (f *Fetcher) fetchChunk(ctx context.Context, node store.Node, chunkIdx, exp
 		f.wg.Add(1)
 		f.mu.Unlock()
 
-		go f.runFlight(key, fl, node, expectedChunkLen)
+		go f.runFlight(key, fl, expectedChunkLen)
 		return f.waitFlight(ctx, fl)
 	}
 }
@@ -279,6 +289,12 @@ func (f *Fetcher) waitFlight(ctx context.Context, fl *flight) ([]byte, error) {
 		f.mu.Lock()
 		fl.waiters--
 		shouldCancel := fl.waiters == 0
+		if shouldCancel {
+			fl.canceled = true
+			if f.flights[fl.key] == fl {
+				delete(f.flights, fl.key)
+			}
+		}
 		f.mu.Unlock()
 		if shouldCancel {
 			fl.cancel()
@@ -287,8 +303,9 @@ func (f *Fetcher) waitFlight(ctx context.Context, fl *flight) ([]byte, error) {
 	}
 }
 
-func (f *Fetcher) runFlight(key chunkKey, fl *flight, node store.Node, expectedChunkLen int64) {
+func (f *Fetcher) runFlight(key chunkKey, fl *flight, expectedChunkLen int64) {
 	defer f.wg.Done()
+	defer fl.cancel()
 
 	data, err := f.downloadAndStoreChunk(fl.ctx, key, fl.generation, expectedChunkLen)
 	if err != nil {
@@ -304,7 +321,6 @@ func (f *Fetcher) runFlight(key chunkKey, fl *flight, node store.Node, expectedC
 	f.mu.Unlock()
 
 	close(fl.done)
-	fl.cancel()
 }
 
 func (f *Fetcher) downloadAndStoreChunk(ctx context.Context, key chunkKey, expectedGen, expectedChunkLen int64) ([]byte, error) {
@@ -335,9 +351,16 @@ func (f *Fetcher) downloadAndStoreChunk(ctx context.Context, key chunkKey, expec
 		return nil, fmt.Errorf("node %d has empty drive_id", key.nodeID)
 	}
 
+	if key.chunkIndex < 0 || key.chunkIndex > (math.MaxInt64-store.ChunkSize)/store.ChunkSize {
+		return nil, fmt.Errorf("chunk %d index out of range for node %d: %w", key.chunkIndex, key.nodeID, io.ErrUnexpectedEOF)
+	}
 	chunkStart := key.chunkIndex * store.ChunkSize
-	chunkEnd := min(chunkStart+store.ChunkSize, fresh.Size)
-	if chunkEnd <= chunkStart || chunkEnd-chunkStart != expectedChunkLen {
+	if fresh.Size <= chunkStart {
+		return nil, fmt.Errorf("chunk %d span mismatch for node %d: %w", key.chunkIndex, key.nodeID, io.ErrUnexpectedEOF)
+	}
+	actualChunkLen := min(store.ChunkSize, fresh.Size-chunkStart)
+	chunkEnd := chunkStart + actualChunkLen
+	if actualChunkLen != expectedChunkLen {
 		return nil, fmt.Errorf("chunk %d span mismatch for node %d: %w", key.chunkIndex, key.nodeID, io.ErrUnexpectedEOF)
 	}
 

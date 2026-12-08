@@ -352,7 +352,7 @@ func (d *DriveNode) removeChildErrno(ctx context.Context, name string) syscall.E
 		}
 		return mapStoreErrno(ctx, err)
 	}
-	if !parent.CanEdit || !child.CanEdit || !child.CanTrash || child.IsWorkspaceStub {
+	if !parent.CanEdit || !child.CanEdit || !child.CanTrash {
 		return syscall.EACCES
 	}
 	return syscall.EROFS

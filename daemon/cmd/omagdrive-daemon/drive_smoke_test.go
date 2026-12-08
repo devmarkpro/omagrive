@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -14,10 +13,60 @@ import (
 	"time"
 
 	"github.com/devmarkpro/omagrive/daemon/internal/config"
-	"github.com/devmarkpro/omagrive/daemon/internal/drive"
 	omafs "github.com/devmarkpro/omagrive/daemon/internal/fs"
 	"github.com/devmarkpro/omagrive/daemon/internal/store"
 )
+
+func canonicalPathForCompare(p string) string {
+	absPath, err := filepath.Abs(p)
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	if resolved, err := filepath.EvalSymlinks(absPath); err == nil {
+		return filepath.Clean(resolved)
+	}
+	if parentResolved, err := filepath.EvalSymlinks(filepath.Dir(absPath)); err == nil {
+		return filepath.Clean(filepath.Join(parentResolved, filepath.Base(absPath)))
+	}
+	return filepath.Clean(absPath)
+}
+
+func validateIsolatedTestStateDir(t *testing.T, testStateDir string) string {
+	t.Helper()
+	info, err := os.Lstat(testStateDir)
+	if err != nil {
+		t.Fatalf("stat OMAGDRIVE_TEST_STATE_DIR %q: %v", testStateDir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("OMAGDRIVE_TEST_STATE_DIR must not be a symlink: %q", testStateDir)
+	}
+	if !info.IsDir() {
+		t.Fatalf("OMAGDRIVE_TEST_STATE_DIR must be a directory: %q", testStateDir)
+	}
+	absTestState, err := filepath.Abs(testStateDir)
+	if err != nil {
+		t.Fatalf("Abs(OMAGDRIVE_TEST_STATE_DIR): %v", err)
+	}
+	canonTestState, err := filepath.EvalSymlinks(absTestState)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(OMAGDRIVE_TEST_STATE_DIR): %v", err)
+	}
+
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatalf("UserHomeDir: %v", err)
+	}
+	forbidden := []string{filepath.Join(homeDir, ".local", "state", "omagdrive")}
+	if xdgState := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdgState != "" {
+		forbidden = append(forbidden, filepath.Join(xdgState, "omagdrive"))
+	}
+	for _, realRaw := range forbidden {
+		if canonTestState == canonicalPathForCompare(realRaw) {
+			t.Fatalf("OMAGDRIVE_TEST_STATE_DIR must not point at real state directory %q", realRaw)
+		}
+	}
+	return canonTestState
+}
 
 func TestDriveReadOnlySmoke(t *testing.T) {
 	rootFolderID := strings.TrimSpace(os.Getenv("OMAGDRIVE_TEST_ROOT_FOLDER_ID"))
@@ -26,18 +75,7 @@ func TestDriveReadOnlySmoke(t *testing.T) {
 		t.Skip("set OMAGDRIVE_TEST_ROOT_FOLDER_ID and isolated OMAGDRIVE_TEST_STATE_DIR to run real-Drive smoke test")
 	}
 
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		t.Fatalf("UserHomeDir: %v", err)
-	}
-	realStateDir := filepath.Clean(filepath.Join(homeDir, ".local", "state", "omagdrive"))
-	absTestState, err := filepath.Abs(testStateDir)
-	if err != nil {
-		t.Fatalf("Abs(OMAGDRIVE_TEST_STATE_DIR): %v", err)
-	}
-	if absTestState == realStateDir {
-		t.Fatalf("OMAGDRIVE_TEST_STATE_DIR must not point at real state directory %q", realStateDir)
-	}
+	canonTestState := validateIsolatedTestStateDir(t, testStateDir)
 	if _, err := os.Stat("/dev/fuse"); err != nil {
 		t.Fatalf("/dev/fuse required for drive smoke test: %v", err)
 	}
@@ -46,7 +84,7 @@ func TestDriveReadOnlySmoke(t *testing.T) {
 	}
 
 	base := t.TempDir()
-	t.Setenv("OMAGDRIVE_STATE_DIR", absTestState)
+	t.Setenv("OMAGDRIVE_STATE_DIR", canonTestState)
 	t.Setenv("OMAGDRIVE_CONFIG_DIR", filepath.Join(base, "config"))
 	t.Setenv("OMAGDRIVE_DATA_DIR", filepath.Join(base, "data"))
 	t.Setenv("OMAGDRIVE_RUNTIME_DIR", filepath.Join(base, "runtime"))
@@ -65,54 +103,33 @@ func TestDriveReadOnlySmoke(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 110*time.Second)
 	defer cancel()
 
-	mountedCh := make(chan string, 1)
-	type crawlOutcome struct {
-		res drive.CrawlResult
-		err error
-	}
-	crawlCh := make(chan crawlOutcome, 1)
-
-	hooks := &daemonHooks{
-		onMounted:          func(mnt string) { mountedCh <- mnt },
-		onInitialCrawlDone: func(res drive.CrawlResult, err error) { crawlCh <- crawlOutcome{res: res, err: err} },
-	}
-
-	var stdout, stderr bytes.Buffer
-	exitCh := make(chan int, 1)
-	go func() {
-		exitCh <- run(ctx, nil, &stdout, &stderr, hooks)
-	}()
+	h, mountedCh, crawlCh := startTestDaemon(t, ctx, cancel, paths.MountDir, &daemonHooks{})
 
 	select {
 	case <-mountedCh:
-	case code := <-exitCh:
-		t.Fatalf("daemon exited early (%d): %s", code, stderr.String())
+	case <-h.done:
+		t.Fatalf("daemon exited early (%d): %s", h.code, h.stderr.String())
 	case <-time.After(15 * time.Second):
-		cancel()
 		t.Fatal("timed out waiting for FUSE mount")
 	}
 
 	select {
 	case out := <-crawlCh:
 		if out.err != nil {
-			cancel()
 			t.Fatalf("InitialCrawl failed: %v", out.err)
 		}
 		t.Logf("InitialCrawl inserted %d items (discarded %d)", out.res.Inserted, out.res.DiscardedOrphans)
 	case <-time.After(90 * time.Second):
-		cancel()
 		t.Fatal("timed out waiting for InitialCrawl")
 	}
 
 	targetDir, err := resolveMountFolderPath(ctx, paths, tok.AccountID, rootFolderID)
 	if err != nil {
-		cancel()
 		t.Fatalf("resolveMountFolderPath(%q): %v", rootFolderID, err)
 	}
 
 	entries, err := os.ReadDir(targetDir)
 	if err != nil {
-		cancel()
 		t.Fatalf("ReadDir(%q): %v", targetDir, err)
 	}
 	t.Logf("Listed %d entries under %q", len(entries), targetDir)
@@ -128,7 +145,6 @@ func TestDriveReadOnlySmoke(t *testing.T) {
 			if !readStub {
 				data, rErr := os.ReadFile(fullPath)
 				if rErr != nil || len(data) == 0 {
-					cancel()
 					t.Fatalf("ReadFile stub %s: (%d bytes, %v)", de.Name(), len(data), rErr)
 				}
 				readStub = true
@@ -137,14 +153,12 @@ func TestDriveReadOnlySmoke(t *testing.T) {
 			if !readRegular {
 				fh, oErr := os.Open(fullPath)
 				if oErr != nil {
-					cancel()
 					t.Fatalf("Open %s: %v", de.Name(), oErr)
 				}
 				var buf [4096]byte
 				_, rErr := fh.Read(buf[:])
 				_ = fh.Close()
 				if rErr != nil && !errors.Is(rErr, io.EOF) {
-					cancel()
 					t.Fatalf("Read %s: %v", de.Name(), rErr)
 				}
 				readRegular = true
@@ -155,10 +169,7 @@ func TestDriveReadOnlySmoke(t *testing.T) {
 		}
 	}
 
-	cancel()
-	if code := <-exitCh; code != 0 {
-		t.Fatalf("daemon exit code = %d, stderr=%s", code, stderr.String())
-	}
+	h.waitCleanExit(t, cancel, paths.MountDir)
 	if mounted, mErr := omafs.IsOmaGDriveMount(paths.MountDir); mErr != nil || mounted {
 		t.Fatalf("mount remained active after smoke test: (%v, %v)", mounted, mErr)
 	}

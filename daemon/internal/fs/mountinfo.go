@@ -100,8 +100,8 @@ func ParseMountinfo(r io.Reader) ([]MountEntry, error) {
 		}
 		fields := strings.Fields(line)
 		sepIdx := -1
-		for i, f := range fields {
-			if f == "-" {
+		for i := 6; i < len(fields); i++ {
+			if fields[i] == "-" {
 				sepIdx = i
 				break
 			}
@@ -247,6 +247,9 @@ func unmountStaleWith(ctx context.Context, mountpoint string, deps unmountDeps) 
 	cleanPath, err := filepath.Abs(trimmed)
 	if err != nil {
 		return false, fmt.Errorf("resolve mountpoint %q: %w", mountpoint, err)
+	}
+	if info, err := os.Lstat(cleanPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("refusing symlink mountpoint %s", cleanPath)
 	}
 
 	isOurs, err := deps.isOmaGDriveMount(cleanPath)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -78,6 +79,26 @@ func deterministicBytes(seed byte, start, length int64) []byte {
 		out[i] = byte((int64(seed) + start + i) % 251)
 	}
 	return out
+}
+
+func waitForFlightWaiters(t *testing.T, f *Fetcher, key chunkKey, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	var got int
+	for time.Now().Before(deadline) {
+		f.mu.Lock()
+		if fl := f.flights[key]; fl != nil {
+			got = fl.waiters
+		} else {
+			got = 0
+		}
+		f.mu.Unlock()
+		if got == want {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for flight %+v waiters = %d (last got %d)", key, want, got)
 }
 
 func TestNewFetcherAndReadAtGuards(t *testing.T) {
@@ -169,7 +190,7 @@ func TestFetcher_SingleFlightCoalescing(t *testing.T) {
 	}
 
 	close(startBar)
-	time.Sleep(30 * time.Millisecond)
+	waitForFlightWaiters(t, f, chunkKey{nodeID: node.NodeID, chunkIndex: 0}, readers)
 	close(gate)
 	wg.Wait()
 	close(errs)
@@ -228,7 +249,7 @@ func TestFetcher_WaiterCancellationSemantics(t *testing.T) {
 			}
 			res2 <- err
 		}()
-		time.Sleep(25 * time.Millisecond)
+		waitForFlightWaiters(t, f, chunkKey{nodeID: node.NodeID, chunkIndex: 0}, 2)
 
 		cancel1()
 		if err1 := <-res1; !errors.Is(err1, syscall.EINTR) {
@@ -528,5 +549,92 @@ func TestFetcher_CloseWaitsForCanceledFlights(t *testing.T) {
 	f.Close()
 	if _, err := f.ReadAt(context.Background(), node, make([]byte, 64), 0); !errors.Is(err, syscall.EIO) {
 		t.Fatalf("post-Close ReadAt err = %v, want EIO", err)
+	}
+}
+
+func TestFetcher_WaiterZeroCancelDoesNotPoisonNextReader(t *testing.T) {
+	flight1Started := make(chan struct{})
+	flight1SawCancel := make(chan struct{})
+	releaseFlight1 := make(chan struct{})
+	var calls atomic.Int32
+
+	dl := stubRangeDownloader(func(ctx context.Context, _ string, start, end int64) ([]byte, error) {
+		if calls.Add(1) == 1 {
+			close(flight1Started)
+			<-ctx.Done()
+			close(flight1SawCancel)
+			<-releaseFlight1
+			return nil, ctx.Err()
+		}
+		return deterministicBytes(9, start, end-start+1), nil
+	})
+
+	st, _, f := setupFetcherEnv(t, dl, 2)
+	node := seedRemoteFile(t, st, "drv-nopoison", "nopoison.bin", 64*1024, true, true)
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	res1 := make(chan error, 1)
+	go func() {
+		_, err := f.ReadAt(ctx1, node, make([]byte, 128), 0)
+		res1 <- err
+	}()
+
+	<-flight1Started
+	cancel1()
+	<-flight1SawCancel
+	if err1 := <-res1; !errors.Is(err1, syscall.EINTR) {
+		close(releaseFlight1)
+		t.Fatalf("canceled waiter 1 err = %v, want EINTR", err1)
+	}
+
+	// Waiter 2 arrives while flight 1 is still exiting DownloadRange:
+	// waiter 2 must not receive EIO from flight 1 and must cleanly download.
+	buf2 := make([]byte, 128)
+	n2, err2 := f.ReadAt(context.Background(), node, buf2, 64)
+	close(releaseFlight1)
+	if err2 != nil || n2 != len(buf2) {
+		t.Fatalf("waiter 2 ReadAt = (%d, %v), want (128, nil)", n2, err2)
+	}
+	if !bytes.Equal(buf2, deterministicBytes(9, 64, 128)) {
+		t.Fatal("waiter 2 payload mismatch")
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("DownloadRange calls = %d, want 2", got)
+	}
+}
+
+func TestFetcher_PartialErrorTouchesAccessAndBounds(t *testing.T) {
+	const totalSize = store.ChunkSize + 512
+	dl := stubRangeDownloader(func(_ context.Context, _ string, start, end int64) ([]byte, error) {
+		if start == 0 {
+			return deterministicBytes(11, start, end-start+1), nil
+		}
+		return nil, drive.ErrOffline
+	})
+
+	st, _, f := setupFetcherEnv(t, dl, 2)
+	node := seedRemoteFile(t, st, "drv-partial", "partial.bin", totalSize, true, true)
+
+	buf := make([]byte, 256)
+	n, err := f.ReadAt(context.Background(), node, buf, store.ChunkSize-64)
+	if !errors.Is(err, syscall.EIO) || n != 64 {
+		t.Fatalf("partial ReadAt = (%d, %v), want (64, EIO)", n, err)
+	}
+	if err := st.FlushAccessTimes(context.Background()); err != nil {
+		t.Fatalf("FlushAccessTimes: %v", err)
+	}
+	updated, err := st.GetNode(context.Background(), node.NodeID)
+	if err != nil {
+		t.Fatalf("GetNode: %v", err)
+	}
+	if updated.LastAccessed <= 0 {
+		t.Fatalf("LastAccessed = %d, want > 0 after partial read", updated.LastAccessed)
+	}
+
+	// Huge node near MaxInt64 rejects overflowed chunk boundary cleanly without wrapping.
+	hugeNode := node
+	hugeNode.Size = math.MaxInt64
+	if _, bErr := f.ReadAt(context.Background(), hugeNode, make([]byte, 16), math.MaxInt64-16); !errors.Is(bErr, syscall.EINVAL) {
+		t.Fatalf("near-MaxInt64 ReadAt err = %v, want EINVAL", bErr)
 	}
 }

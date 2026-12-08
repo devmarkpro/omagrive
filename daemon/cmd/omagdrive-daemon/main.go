@@ -281,6 +281,7 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 
 	syncState, err := st.GetSyncState(ctx)
 	if err != nil {
+		closeFetcher()
 		shutdownCtx, shutdownCancel := newShutdownContext()
 		defer shutdownCancel()
 		_ = mountedFS.Unmount(shutdownCtx)
@@ -288,6 +289,7 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 	}
 
 	crawlCtx, cancelCrawl := context.WithCancel(ctx)
+	defer cancelCrawl()
 	var crawlWG sync.WaitGroup
 	if syncState.StartPageToken == "" {
 		crawlWG.Add(1)

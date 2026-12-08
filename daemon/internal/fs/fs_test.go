@@ -46,6 +46,35 @@ func TestParseMountinfoAndFindMount(t *testing.T) {
 	if _, foundMissing, err := findMountIn(strings.NewReader(sample), "/nonexistent/mount"); err != nil || foundMissing {
 		t.Fatalf("missing mount = (%v, %v)", foundMissing, err)
 	}
+
+	// Root "/", trailing slash, and symlinked parent fallback cases.
+	rootEntry, foundRoot, err := findMountIn(strings.NewReader(sample), "/")
+	if err != nil || !foundRoot || rootEntry.FSType != "ext4" {
+		t.Fatalf("root lookup = (%+v, %v, %v)", rootEntry, foundRoot, err)
+	}
+	trailingEntry, foundTrailing, err := findMountIn(strings.NewReader(sample), "/home/user/My Drive\tDir/")
+	if err != nil || !foundTrailing || trailingEntry.FSType != "fuse.omagdrive" {
+		t.Fatalf("trailing slash lookup = (%+v, %v, %v)", trailingEntry, foundTrailing, err)
+	}
+
+	parentBase := t.TempDir()
+	realParent := filepath.Join(parentBase, "real")
+	if err := os.Mkdir(realParent, 0o755); err != nil {
+		t.Fatalf("Mkdir realParent: %v", err)
+	}
+	symParent := filepath.Join(parentBase, "sym")
+	if err := os.Symlink(realParent, symParent); err != nil {
+		t.Fatalf("Symlink parent: %v", err)
+	}
+	canonParent, err := filepath.EvalSymlinks(realParent)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(realParent): %v", err)
+	}
+	symLine := "201 28 0:50 / " + filepath.Join(canonParent, "mnt") + " rw - fuse.omagdrive omagdrive rw\n"
+	symFoundEntry, symFound, err := findMountIn(strings.NewReader(symLine), filepath.Join(symParent, "mnt"))
+	if err != nil || !symFound || symFoundEntry.FSType != "fuse.omagdrive" {
+		t.Fatalf("symlinked parent fallback = (%+v, %v, %v)", symFoundEntry, symFound, err)
+	}
 }
 
 func TestFindFusermount3(t *testing.T) {
@@ -96,6 +125,30 @@ func TestUnmountStaleGuards(t *testing.T) {
 	if _, err := UnmountStale(context.Background(), "  "); err == nil {
 		t.Fatal("expected error for empty mountpoint")
 	}
+
+	t.Run("refuses_direct_symlink", func(t *testing.T) {
+		base := t.TempDir()
+		target := filepath.Join(base, "real")
+		link := filepath.Join(base, "link")
+		if err := os.Mkdir(target, 0o755); err != nil {
+			t.Fatalf("Mkdir: %v", err)
+		}
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+		var ran bool
+		unmounted, err := unmountStaleWith(context.Background(), link, unmountDeps{
+			isOmaGDriveMount: func(string) (bool, error) { return true, nil },
+			findFusermount3:  func() (string, error) { return "/usr/bin/fusermount3", nil },
+			runCmd: func(context.Context, string, ...string) error {
+				ran = true
+				return nil
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "symlink") || unmounted || ran {
+			t.Fatalf("symlink unmountStale = (%v, %v, ran=%v), want symlink error", unmounted, err, ran)
+		}
+	})
 
 	t.Run("never_touches_non_omagdrive_mount", func(t *testing.T) {
 		var ran bool
@@ -198,6 +251,60 @@ func TestEnsureMountpointEmpty(t *testing.T) {
 	if err := EnsureMountpointEmpty(ctx, regFile); !errors.Is(err, ErrInvalidMountpoint) {
 		t.Fatalf("regular file err = %v, want ErrInvalidMountpoint", err)
 	}
+
+	t.Run("enotconn_stale_recovery_and_busy_mount", func(t *testing.T) {
+		emptyDir := filepath.Join(base, "recovered")
+		if err := os.Mkdir(emptyDir, 0o750); err != nil {
+			t.Fatalf("Mkdir emptyDir: %v", err)
+		}
+		dirInfo, err := os.Lstat(emptyDir)
+		if err != nil {
+			t.Fatalf("Lstat emptyDir: %v", err)
+		}
+
+		// ENOTCONN recovered via UnmountStale -> empty dir succeeds.
+		calls := 0
+		err = ensureMountpointEmptyWith(ctx, emptyDir, ensureMountDeps{
+			lstat: func(string) (os.FileInfo, error) {
+				calls++
+				if calls == 1 {
+					return nil, syscall.ENOTCONN
+				}
+				return dirInfo, nil
+			},
+			mkdirAll:     os.MkdirAll,
+			unmountStale: func(context.Context, string) (bool, error) { return true, nil },
+			findMount:    func(string) (MountEntry, bool, error) { return MountEntry{}, false, nil },
+			readDir:      os.ReadDir,
+		})
+		if err != nil {
+			t.Fatalf("ENOTCONN recovery err = %v, want nil", err)
+		}
+
+		// ENOTCONN on non-OmaGDrive mount is rejected.
+		err = ensureMountpointEmptyWith(ctx, emptyDir, ensureMountDeps{
+			lstat:        func(string) (os.FileInfo, error) { return nil, syscall.ENOTCONN },
+			mkdirAll:     os.MkdirAll,
+			unmountStale: func(context.Context, string) (bool, error) { return false, nil },
+			findMount:    func(string) (MountEntry, bool, error) { return MountEntry{}, false, nil },
+			readDir:      os.ReadDir,
+		})
+		if !errors.Is(err, ErrInvalidMountpoint) {
+			t.Fatalf("ENOTCONN foreign mount err = %v, want ErrInvalidMountpoint", err)
+		}
+
+		// Active mount on mountpoint returns ErrMountpointBusy.
+		err = ensureMountpointEmptyWith(ctx, emptyDir, ensureMountDeps{
+			lstat:        os.Lstat,
+			mkdirAll:     os.MkdirAll,
+			unmountStale: UnmountStale,
+			findMount:    func(string) (MountEntry, bool, error) { return MountEntry{FSType: "fuse.omagdrive"}, true, nil },
+			readDir:      os.ReadDir,
+		})
+		if !errors.Is(err, ErrMountpointBusy) {
+			t.Fatalf("busy mount err = %v, want ErrMountpointBusy", err)
+		}
+	})
 }
 
 func TestFillAttrAndWriteErrno(t *testing.T) {

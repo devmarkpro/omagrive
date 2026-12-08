@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -21,6 +22,10 @@ import (
 	"github.com/devmarkpro/omagrive/daemon/internal/fetch"
 	"github.com/devmarkpro/omagrive/daemon/internal/store"
 )
+
+func newTestShutdownContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), 5*time.Second)
+}
 
 type fakeRangeFunc func(ctx context.Context, driveID string, start, end int64) ([]byte, error)
 
@@ -81,7 +86,7 @@ func mountTestFS(t *testing.T, mnt string, st *store.Store, reader ContentReader
 		t.Skipf("live FUSE Mount unavailable: %v", err)
 	}
 	t.Cleanup(func() {
-		uCtx, uCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		uCtx, uCancel := newTestShutdownContext()
 		defer uCancel()
 		if uErr := mfs.Unmount(uCtx); uErr != nil {
 			if bin, bErr := FindFusermount3(); bErr == nil {
@@ -145,15 +150,12 @@ func TestFUSE_BrowseAndStubAttrs(t *testing.T) {
 	requireFUSE(t)
 	_, _, st, blobs := setupFuseStorage(t)
 
-	var dlCalls int
-	var mu sync.Mutex
+	var dlCalls atomic.Int32
 	f, err := fetch.NewFetcher(fetch.Options{
 		Store: st,
 		Blobs: blobs,
 		Downloader: fakeRangeFunc(func(context.Context, string, int64, int64) ([]byte, error) {
-			mu.Lock()
-			dlCalls++
-			mu.Unlock()
+			dlCalls.Add(1)
 			return nil, errors.New("browse must not download")
 		}),
 	})
@@ -166,6 +168,7 @@ func TestFUSE_BrowseAndStubAttrs(t *testing.T) {
 	roDir := insertNode(t, st, store.RootNodeID, "drv-rodir", "ReadOnly", "", "application/vnd.google-apps.folder", 0, true, false, false, true, false, "", "")
 	editFile := insertNode(t, st, dir.NodeID, "drv-edit", "large.bin", "", "application/octet-stream", 9*1024*1024+1, false, false, true, true, true, "", "")
 	roFile := insertNode(t, st, dir.NodeID, "drv-ro", "locked.txt", "", "text/plain", 1000, false, false, false, true, false, "", "")
+	zeroFile := insertNode(t, st, dir.NodeID, "drv-zero", "empty.txt", "", "text/plain", 0, false, false, true, true, true, "", "")
 
 	gdocPayload := buildStubPayload(t, "https://docs.google.com/document/d/doc-1/edit", "doc-1", "application/vnd.google-apps.document")
 	gsheetPayload := buildStubPayload(t, "https://docs.google.com/spreadsheets/d/sheet-1/edit", "sheet-1", "application/vnd.google-apps.spreadsheet")
@@ -199,6 +202,14 @@ func TestFUSE_BrowseAndStubAttrs(t *testing.T) {
 	if stRO.Ino != uint64(roFile.NodeID) || stRO.Mode&0o777 != 0o444 {
 		t.Fatalf("locked.txt stat = %+v, want ino=%d mode=0444", stRO, roFile.NodeID)
 	}
+	zeroPath := filepath.Join(mnt, "Projects", "empty.txt")
+	stZero := statMountEntry(t, zeroPath)
+	if stZero.Ino != uint64(zeroFile.NodeID) || stZero.Size != 0 || stZero.Blocks != 0 || stZero.Mode&0o777 != 0o644 {
+		t.Fatalf("empty.txt stat = %+v, want ino=%d size=0 blocks=0 mode=0644", stZero, zeroFile.NodeID)
+	}
+	if zeroData, zErr := os.ReadFile(zeroPath); zErr != nil || len(zeroData) != 0 {
+		t.Fatalf("ReadFile(empty.txt) = (%d bytes, %v), want (0, nil)", len(zeroData), zErr)
+	}
 	stRODir := statMountEntry(t, filepath.Join(mnt, "ReadOnly"))
 	if stRODir.Ino != uint64(roDir.NodeID) || stRODir.Mode&0o777 != 0o555 {
 		t.Fatalf("ReadOnly stat = %+v, want ino=%d mode=0555", stRODir, roDir.NodeID)
@@ -224,8 +235,8 @@ func TestFUSE_BrowseAndStubAttrs(t *testing.T) {
 			t.Fatalf("ReadFile(%s) = (%q, %v), want %q", sc.name, got, rErr, sc.want)
 		}
 	}
-	if dlCalls != 0 {
-		t.Fatalf("unexpected DownloadRange calls during browse/stub reads: %d", dlCalls)
+	if gotCalls := dlCalls.Load(); gotCalls != 0 {
+		t.Fatalf("unexpected DownloadRange calls during browse/stub/zero reads: %d", gotCalls)
 	}
 }
 
@@ -338,6 +349,7 @@ func TestFUSE_ReadOnlyErrnos(t *testing.T) {
 		{"chmod_editable", func() error { return os.Chmod(filepath.Join(mnt, "edit.txt"), 0o600) }, syscall.EROFS},
 		{"truncate_ro", func() error { return os.Truncate(filepath.Join(mnt, "ro.txt"), 0) }, syscall.EACCES},
 		{"unlink_editable", func() error { return os.Remove(filepath.Join(mnt, "edit.txt")) }, syscall.EROFS},
+		{"unlink_stub", func() error { return os.Remove(filepath.Join(mnt, "Doc.gdoc")) }, syscall.EROFS},
 		{"unlink_ro", func() error { return os.Remove(filepath.Join(mnt, "ro.txt")) }, syscall.EACCES},
 		{"mkdir", func() error { return os.Mkdir(filepath.Join(mnt, "newdir"), 0o755) }, syscall.EROFS},
 		{"rename", func() error { return os.Rename(filepath.Join(mnt, "edit.txt"), filepath.Join(mnt, "moved.txt")) }, syscall.EROFS},
@@ -388,6 +400,11 @@ func TestFUSE_OfflineEIOAndRebootRemount(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Mount 1: %v", err)
 	}
+	t.Cleanup(func() {
+		uCtx, uCancel := newTestShutdownContext()
+		defer uCancel()
+		_ = mfs1.Unmount(uCtx)
+	})
 
 	got1, err := os.ReadFile(filepath.Join(mnt, "Docs", "cached.txt"))
 	if err != nil || string(got1) != payload {
@@ -475,7 +492,7 @@ func TestFUSE_BusyLazyUnmount(t *testing.T) {
 	}
 
 	// Unmount must complete promptly via lazy fusermount3 -u -z while openFile stays open.
-	uCtx, uCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	uCtx, uCancel := newTestShutdownContext()
 	defer uCancel()
 	start := time.Now()
 	if err := mfs.Unmount(uCtx); err != nil {

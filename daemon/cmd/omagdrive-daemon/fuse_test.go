@@ -69,6 +69,68 @@ func seedAuthenticatedAccount(t *testing.T, paths config.Paths, accountID, email
 	}
 }
 
+type daemonCrawlOutcome struct {
+	res drive.CrawlResult
+	err error
+}
+
+type testDaemonHandle struct {
+	done   chan struct{}
+	code   int
+	stdout bytes.Buffer
+	stderr bytes.Buffer
+}
+
+func newTestShutdownContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), 5*time.Second)
+}
+
+func startTestDaemon(t *testing.T, ctx context.Context, cancel context.CancelFunc, mountDir string, hooks *daemonHooks) (*testDaemonHandle, <-chan string, <-chan daemonCrawlOutcome) {
+	t.Helper()
+	mountedCh := make(chan string, 1)
+	crawlCh := make(chan daemonCrawlOutcome, 1)
+	wrappedHooks := *hooks
+	wrappedHooks.onMounted = func(mnt string) {
+		mountedCh <- mnt
+	}
+	wrappedHooks.onInitialCrawlDone = func(res drive.CrawlResult, err error) {
+		crawlCh <- daemonCrawlOutcome{res: res, err: err}
+	}
+
+	h := &testDaemonHandle{done: make(chan struct{})}
+	go func() {
+		defer close(h.done)
+		h.code = run(ctx, nil, &h.stdout, &h.stderr, &wrappedHooks)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-h.done:
+		case <-time.After(5 * time.Second):
+		}
+		uCtx, uCancel := newTestShutdownContext()
+		defer uCancel()
+		_, _ = omafs.UnmountStale(uCtx, mountDir)
+	})
+	return h, mountedCh, crawlCh
+}
+
+func (h *testDaemonHandle) waitCleanExit(t *testing.T, cancel context.CancelFunc, mountDir string) {
+	t.Helper()
+	cancel()
+	select {
+	case <-h.done:
+		if h.code != 0 {
+			t.Fatalf("daemon exit code = %d, stderr=%s", h.code, h.stderr.String())
+		}
+	case <-time.After(10 * time.Second):
+		uCtx, uCancel := newTestShutdownContext()
+		defer uCancel()
+		_, _ = omafs.UnmountStale(uCtx, mountDir)
+		t.Fatal("timed out waiting for daemon shutdown")
+	}
+}
+
 func TestFUSE_DaemonLifecycle(t *testing.T) {
 	requireDaemonFUSE(t)
 	paths := isolateDaemonEnv(t)
@@ -143,13 +205,6 @@ func TestFUSE_DaemonLifecycle(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		mountedCh := make(chan string, 1)
-		type crawlOutcome struct {
-			res drive.CrawlResult
-			err error
-		}
-		crawlCh := make(chan crawlOutcome, 1)
-
 		hooks := &daemonHooks{
 			endpoint: oauth2.Endpoint{
 				AuthURL:  "https://accounts.google.com/o/oauth2/v2/auth",
@@ -158,29 +213,17 @@ func TestFUSE_DaemonLifecycle(t *testing.T) {
 			driveEndpoint:     mockDrive.URL,
 			httpClient:        httpClient,
 			accessFlushPeriod: 50 * time.Millisecond,
-			onMounted: func(mnt string) {
-				mountedCh <- mnt
-			},
-			onInitialCrawlDone: func(res drive.CrawlResult, err error) {
-				crawlCh <- crawlOutcome{res: res, err: err}
-			},
 		}
-
-		var stdout, stderr bytes.Buffer
-		exitCh := make(chan int, 1)
-		go func() {
-			exitCh <- run(ctx, nil, &stdout, &stderr, hooks)
-		}()
+		h, mountedCh, crawlCh := startTestDaemon(t, ctx, cancel, paths.MountDir, hooks)
 
 		select {
 		case mnt := <-mountedCh:
 			if mnt != paths.MountDir {
 				t.Fatalf("mounted at %q, want %q", mnt, paths.MountDir)
 			}
-		case code := <-exitCh:
-			t.Fatalf("daemon exited early (%d): %s", code, stderr.String())
+		case <-h.done:
+			t.Fatalf("daemon exited early (%d): %s", h.code, h.stderr.String())
 		case <-time.After(10 * time.Second):
-			cancel()
 			t.Fatal("timed out waiting for daemon mount")
 		}
 
@@ -191,37 +234,24 @@ func TestFUSE_DaemonLifecycle(t *testing.T) {
 					t.Fatalf("initial crawl = (%+v, %v), want Inserted=3", out.res, out.err)
 				}
 			case <-time.After(10 * time.Second):
-				cancel()
 				t.Fatal("timed out waiting for initial background crawl")
 			}
 		}
 
 		if mounted, err := omafs.IsOmaGDriveMount(paths.MountDir); err != nil || !mounted {
-			cancel()
 			t.Fatalf("IsOmaGDriveMount = (%v, %v), want true", mounted, err)
 		}
 
 		gotHello, err := os.ReadFile(filepath.Join(paths.MountDir, "Docs", "hello.txt"))
 		if err != nil || string(gotHello) != helloPayload {
-			cancel()
 			t.Fatalf("read hello.txt = (%q, %v)", gotHello, err)
 		}
 		gotStub, err := os.ReadFile(filepath.Join(paths.MountDir, "Plan.gdoc"))
 		if err != nil || !strings.Contains(string(gotStub), "https://docs.google.com/document/d/drv-plan-doc/edit") {
-			cancel()
 			t.Fatalf("read Plan.gdoc = (%q, %v)", gotStub, err)
 		}
 
-		cancel()
-		select {
-		case code := <-exitCh:
-			if code != 0 {
-				t.Fatalf("daemon exit code = %d, stderr=%s", code, stderr.String())
-			}
-		case <-time.After(10 * time.Second):
-			_, _ = omafs.UnmountStale(context.Background(), paths.MountDir)
-			t.Fatal("timed out waiting for daemon shutdown")
-		}
+		h.waitCleanExit(t, cancel, paths.MountDir)
 
 		if mounted, err := omafs.IsOmaGDriveMount(paths.MountDir); err != nil || mounted {
 			t.Fatalf("mount still active after shutdown: (%v, %v)", mounted, err)

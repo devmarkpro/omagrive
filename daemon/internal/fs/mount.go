@@ -66,10 +66,32 @@ func newFlushContext() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), 5*time.Second)
 }
 
+type ensureMountDeps struct {
+	lstat        func(string) (os.FileInfo, error)
+	mkdirAll     func(string, os.FileMode) error
+	unmountStale func(context.Context, string) (bool, error)
+	findMount    func(string) (MountEntry, bool, error)
+	readDir      func(string) ([]os.DirEntry, error)
+}
+
+func defaultEnsureMountDeps() ensureMountDeps {
+	return ensureMountDeps{
+		lstat:        os.Lstat,
+		mkdirAll:     os.MkdirAll,
+		unmountStale: UnmountStale,
+		findMount:    FindMount,
+		readDir:      os.ReadDir,
+	}
+}
+
 // EnsureMountpointEmpty creates mountpoint if absent, lazily detaches stale
 // broken fuse.omagdrive mounts (ENOTCONN), and refuses non-empty directories,
 // symlinks, non-directories, or paths already mounted.
 func EnsureMountpointEmpty(ctx context.Context, mountpoint string) error {
+	return ensureMountpointEmptyWith(ctx, mountpoint, defaultEnsureMountDeps())
+}
+
+func ensureMountpointEmptyWith(ctx context.Context, mountpoint string, deps ensureMountDeps) error {
 	if ctx == nil {
 		return errors.New("ensure mountpoint empty: context must not be nil")
 	}
@@ -82,28 +104,31 @@ func EnsureMountpointEmpty(ctx context.Context, mountpoint string) error {
 		return fmt.Errorf("resolve mountpoint %q: %w", mountpoint, err)
 	}
 
-	info, err := os.Lstat(cleanPath)
+	info, err := deps.lstat(cleanPath)
 	if err != nil {
 		switch {
 		case errors.Is(err, os.ErrNotExist):
-			if mkErr := os.MkdirAll(cleanPath, 0o750); mkErr != nil {
+			if mkErr := deps.mkdirAll(cleanPath, 0o750); mkErr != nil {
 				return fmt.Errorf("create mountpoint %q: %w", cleanPath, mkErr)
 			}
-			return nil
+			info, err = deps.lstat(cleanPath)
+			if err != nil {
+				return fmt.Errorf("lstat created mountpoint %q: %w", cleanPath, err)
+			}
 		case errors.Is(err, syscall.ENOTCONN):
-			unmounted, uErr := UnmountStale(ctx, cleanPath)
+			unmounted, uErr := deps.unmountStale(ctx, cleanPath)
 			if uErr != nil {
 				return fmt.Errorf("recover stale mountpoint %q: %w", cleanPath, uErr)
 			}
 			if !unmounted {
 				return fmt.Errorf("%w: %s is in ENOTCONN state and is not a %s mount", ErrInvalidMountpoint, cleanPath, omaGDriveFSType)
 			}
-			info, err = os.Lstat(cleanPath)
+			info, err = deps.lstat(cleanPath)
 			if errors.Is(err, os.ErrNotExist) {
-				if mkErr := os.MkdirAll(cleanPath, 0o750); mkErr != nil {
+				if mkErr := deps.mkdirAll(cleanPath, 0o750); mkErr != nil {
 					return fmt.Errorf("create mountpoint %q after stale unmount: %w", cleanPath, mkErr)
 				}
-				return nil
+				info, err = deps.lstat(cleanPath)
 			}
 			if err != nil {
 				return fmt.Errorf("lstat mountpoint %q after stale unmount: %w", cleanPath, err)
@@ -119,13 +144,13 @@ func EnsureMountpointEmpty(ctx context.Context, mountpoint string) error {
 	if !info.IsDir() {
 		return fmt.Errorf("%w: %s is not a directory", ErrInvalidMountpoint, cleanPath)
 	}
-	if entry, mounted, mErr := FindMount(cleanPath); mErr != nil {
+	if entry, mounted, mErr := deps.findMount(cleanPath); mErr != nil {
 		return fmt.Errorf("check existing mounts at %q: %w", cleanPath, mErr)
 	} else if mounted {
 		return fmt.Errorf("%w: %s (fstype=%s)", ErrMountpointBusy, cleanPath, entry.FSType)
 	}
 
-	entries, err := os.ReadDir(cleanPath)
+	entries, err := deps.readDir(cleanPath)
 	if err != nil {
 		return fmt.Errorf("read mountpoint %q: %w", cleanPath, err)
 	}
