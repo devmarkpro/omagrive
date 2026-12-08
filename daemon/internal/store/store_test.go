@@ -1560,3 +1560,153 @@ func TestINV_STORE_02_UpdateSyncStateMonotonicOverwrite(t *testing.T) {
 		t.Fatalf("StateGen after jump = %d, want %d", updated2.StateGen, updated1.StateGen+1)
 	}
 }
+
+func TestINV_STORE_02_SetRootDriveIDAndUpsertGuard(t *testing.T) {
+	ctx := context.Background()
+	st, dbPath := openTestStore(t)
+
+	// Empty and whitespace-only root Drive IDs must be rejected.
+	for _, bad := range []string{"", "   ", "\t\n"} {
+		if err := st.SetRootDriveID(ctx, bad); err == nil {
+			t.Fatalf("SetRootDriveID(%q) unexpectedly succeeded", bad)
+		}
+	}
+
+	initialState, err := st.GetSyncState(ctx)
+	if err != nil {
+		t.Fatalf("GetSyncState: %v", err)
+	}
+
+	// Bind root Drive ID (with surrounding whitespace trimmed cleanly).
+	const rootDriveID = "0AJRootDrive123"
+	if err := st.SetRootDriveID(ctx, " "+rootDriveID+" "); err != nil {
+		t.Fatalf("SetRootDriveID initial bind: %v", err)
+	}
+
+	rootNode, err := st.GetNode(ctx, RootNodeID)
+	if err != nil {
+		t.Fatalf("GetNode(RootNodeID): %v", err)
+	}
+	if rootNode.DriveID == nil || *rootNode.DriveID != rootDriveID {
+		t.Fatalf("root DriveID = %v, want %q", rootNode.DriveID, rootDriveID)
+	}
+	if rootNode.ParentID != nil || !rootNode.IsDir || rootNode.LocalName != "" {
+		t.Fatalf("root properties mutated unexpectedly: %+v", rootNode)
+	}
+
+	boundState, err := st.GetSyncState(ctx)
+	if err != nil {
+		t.Fatalf("GetSyncState after bind: %v", err)
+	}
+	if boundState.RootDriveID != rootDriveID {
+		t.Fatalf("sync_state.RootDriveID = %q, want %q", boundState.RootDriveID, rootDriveID)
+	}
+	if boundState.StateGen != initialState.StateGen+1 {
+		t.Fatalf("StateGen = %d, want %d", boundState.StateGen, initialState.StateGen+1)
+	}
+
+	// Idempotent re-bind with the same root Drive ID succeeds.
+	if err := st.SetRootDriveID(ctx, rootDriveID); err != nil {
+		t.Fatalf("SetRootDriveID idempotent re-bind: %v", err)
+	}
+
+	// Conflicting root Drive ID must be rejected without mutating existing binding.
+	if err := st.SetRootDriveID(ctx, "0AJDifferentRoot999"); err == nil {
+		t.Fatal("SetRootDriveID unexpectedly overwrote existing root binding")
+	}
+
+	// UpsertNode targeting root's DriveID must fail without modifying node_id = 1.
+	if _, err := st.UpsertNode(ctx, Node{
+		ParentID:  intPtr(RootNodeID),
+		DriveID:   strPtr(rootDriveID),
+		DriveName: "HijackedRoot",
+		IsDir:     true,
+	}); err == nil {
+		t.Fatal("UpsertNode unexpectedly allowed overwriting root node")
+	}
+
+	// Also verify UpsertNode rejects root_drive_id even if only sync_state recorded it.
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	st2, _ := openTestStore(t)
+	if _, err := st2.UpdateSyncState(ctx, func(ss *SyncState) error {
+		ss.RootDriveID = "sync-only-root"
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateSyncState: %v", err)
+	}
+	if err := st2.SetRootDriveID(ctx, "other-root"); err == nil {
+		t.Fatal("SetRootDriveID allowed conflicting sync_state.root_drive_id")
+	}
+	if _, err := st2.UpsertNode(ctx, Node{
+		ParentID:  intPtr(RootNodeID),
+		DriveID:   strPtr("sync-only-root"),
+		DriveName: "My Drive",
+		IsDir:     true,
+	}); err == nil {
+		t.Fatal("UpsertNode allowed inserting sync_state.root_drive_id")
+	}
+
+	// Confirm original DB persisted root binding across reopen.
+	reopened, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	persistedRoot, err := reopened.GetByDriveID(ctx, rootDriveID)
+	if err != nil {
+		t.Fatalf("GetByDriveID(rootDriveID): %v", err)
+	}
+	if persistedRoot.NodeID != RootNodeID || persistedRoot.ParentID != nil {
+		t.Fatalf("reopened root mismatch: %+v", persistedRoot)
+	}
+}
+
+func TestINV_STORE_02_MigrateV1ToV2AndShortcutTargetID(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "migrate.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open initial: %v", err)
+	}
+	if _, err := st.Writer().ExecContext(ctx, `ALTER TABLE nodes DROP COLUMN shortcut_target_id`); err != nil {
+		t.Fatalf("drop column to simulate v1: %v", err)
+	}
+	if _, err := st.Writer().ExecContext(ctx, `PRAGMA user_version = 1`); err != nil {
+		t.Fatalf("set user_version=1: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close simulated v1: %v", err)
+	}
+
+	upgraded, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open upgrade v1->v2: %v", err)
+	}
+	defer func() { _ = upgraded.Close() }()
+
+	var ver int
+	if err := upgraded.Reader().QueryRowContext(ctx, `PRAGMA user_version`).Scan(&ver); err != nil {
+		t.Fatalf("read user_version: %v", err)
+	}
+	if ver != SchemaVersion {
+		t.Fatalf("upgraded user_version = %d, want %d", ver, SchemaVersion)
+	}
+
+	sc, err := upgraded.UpsertNode(ctx, Node{
+		ParentID:         intPtr(RootNodeID),
+		DriveID:          strPtr("shortcut-v2"),
+		DriveName:        "FolderLink",
+		MimeType:         "application/vnd.google-apps.shortcut",
+		IsWorkspaceStub:  true,
+		WebViewLink:      "https://drive.google.com/open?id=target-folder-xyz",
+		ShortcutTargetID: "target-folder-xyz",
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode shortcut: %v", err)
+	}
+	if sc.ShortcutTargetID != "target-folder-xyz" {
+		t.Fatalf("ShortcutTargetID = %q, want target-folder-xyz", sc.ShortcutTargetID)
+	}
+}

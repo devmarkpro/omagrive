@@ -17,7 +17,7 @@ import (
 
 const (
 	// SchemaVersion is the PRAGMA user_version managed by Store migrations.
-	SchemaVersion = 1
+	SchemaVersion = 2
 	// RootNodeID is the reserved FUSE inode / SQLite node_id for My Drive root.
 	RootNodeID int64 = 1
 )
@@ -46,6 +46,7 @@ type Node struct {
 	IsDir            bool
 	IsWorkspaceStub  bool
 	WebViewLink      string
+	ShortcutTargetID string
 	DirectPin        bool
 	Dirty            bool
 	Generation       int64
@@ -307,77 +308,89 @@ func migrate(ctx context.Context, writer *sql.DB) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	stmts := []string{
-		`CREATE TABLE nodes (
-			node_id INTEGER PRIMARY KEY AUTOINCREMENT,
-			parent_id INTEGER REFERENCES nodes(node_id),
-			drive_id TEXT UNIQUE,
-			drive_name TEXT NOT NULL,
-			local_name TEXT NOT NULL,
-			mime_type TEXT NOT NULL DEFAULT '',
-			size INTEGER NOT NULL DEFAULT 0,
-			mtime INTEGER NOT NULL DEFAULT 0,
-			can_edit INTEGER NOT NULL DEFAULT 1,
-			can_download INTEGER NOT NULL DEFAULT 1,
-			can_trash INTEGER NOT NULL DEFAULT 1,
-			base_revision_id TEXT NOT NULL DEFAULT '',
-			base_md5 TEXT NOT NULL DEFAULT '',
-			remote_revision_id TEXT NOT NULL DEFAULT '',
-			remote_md5 TEXT NOT NULL DEFAULT '',
-			remote_changed INTEGER NOT NULL DEFAULT 0,
-			is_dir INTEGER NOT NULL DEFAULT 0,
-			is_workspace_stub INTEGER NOT NULL DEFAULT 0,
-			web_view_link TEXT NOT NULL DEFAULT '',
-			direct_pin INTEGER NOT NULL DEFAULT 0,
-			dirty INTEGER NOT NULL DEFAULT 0,
-			generation INTEGER NOT NULL DEFAULT 1,
-			trashed INTEGER NOT NULL DEFAULT 0,
-			last_accessed INTEGER NOT NULL DEFAULT 0,
-			CHECK ((node_id = 1 AND parent_id IS NULL) OR (node_id > 1 AND parent_id IS NOT NULL))
-		)`,
-		`INSERT INTO nodes (
-			node_id, parent_id, drive_id, drive_name, local_name, mime_type,
-			can_edit, can_download, can_trash, is_dir, generation
-		) VALUES (1, NULL, NULL, '', '', 'application/vnd.google-apps.folder', 1, 1, 0, 1, 1)`,
-		`CREATE UNIQUE INDEX idx_nodes_parent_local_name_active
-			ON nodes(parent_id, local_name)
-			WHERE trashed = 0 AND parent_id IS NOT NULL`,
-		`CREATE INDEX idx_nodes_last_accessed ON nodes(last_accessed)`,
-		`CREATE INDEX idx_nodes_parent_id ON nodes(parent_id)`,
-		`CREATE INDEX idx_nodes_direct_pin ON nodes(direct_pin) WHERE direct_pin = 1`,
-		`CREATE TABLE chunks (
-			node_id INTEGER NOT NULL REFERENCES nodes(node_id) ON DELETE CASCADE,
-			chunk_index INTEGER NOT NULL,
-			byte_len INTEGER NOT NULL DEFAULT 0 CHECK (byte_len > 0 AND byte_len <= 4194304),
-			last_accessed INTEGER NOT NULL DEFAULT 0,
-			PRIMARY KEY (node_id, chunk_index)
-		)`,
-		`CREATE INDEX idx_chunks_last_accessed ON chunks(last_accessed)`,
-		`CREATE TABLE upload_queue (
-			op_id INTEGER PRIMARY KEY AUTOINCREMENT,
-			op_type TEXT NOT NULL CHECK (op_type IN ('create', 'update', 'rename', 'move', 'trash', 'utimens')),
-			node_id INTEGER REFERENCES nodes(node_id) ON DELETE SET NULL,
-			target_drive_id TEXT,
-			resumable_uri TEXT NOT NULL DEFAULT '',
-			op_generation INTEGER NOT NULL DEFAULT 0,
-			payload_json TEXT NOT NULL DEFAULT '{}',
-			created_at INTEGER NOT NULL,
-			retry_after INTEGER NOT NULL DEFAULT 0,
-			attempts INTEGER NOT NULL DEFAULT 0,
-			last_error TEXT NOT NULL DEFAULT ''
-		)`,
-		`CREATE INDEX idx_upload_queue_node_id ON upload_queue(node_id)`,
-		`CREATE TABLE sync_state (
-			id INTEGER PRIMARY KEY CHECK (id = 1),
-			root_drive_id TEXT NOT NULL DEFAULT '',
-			start_page_token TEXT NOT NULL DEFAULT '',
-			paused INTEGER NOT NULL DEFAULT 0,
-			auth_error INTEGER NOT NULL DEFAULT 0,
-			low_disk INTEGER NOT NULL DEFAULT 0,
-			state_gen INTEGER NOT NULL DEFAULT 1
-		)`,
-		`INSERT INTO sync_state (id) VALUES (1)`,
-		fmt.Sprintf(`PRAGMA user_version = %d`, SchemaVersion),
+	var stmts []string
+	switch userVersion {
+	case 0:
+		stmts = []string{
+			`CREATE TABLE nodes (
+				node_id INTEGER PRIMARY KEY AUTOINCREMENT,
+				parent_id INTEGER REFERENCES nodes(node_id),
+				drive_id TEXT UNIQUE,
+				drive_name TEXT NOT NULL,
+				local_name TEXT NOT NULL,
+				mime_type TEXT NOT NULL DEFAULT '',
+				size INTEGER NOT NULL DEFAULT 0,
+				mtime INTEGER NOT NULL DEFAULT 0,
+				can_edit INTEGER NOT NULL DEFAULT 1,
+				can_download INTEGER NOT NULL DEFAULT 1,
+				can_trash INTEGER NOT NULL DEFAULT 1,
+				base_revision_id TEXT NOT NULL DEFAULT '',
+				base_md5 TEXT NOT NULL DEFAULT '',
+				remote_revision_id TEXT NOT NULL DEFAULT '',
+				remote_md5 TEXT NOT NULL DEFAULT '',
+				remote_changed INTEGER NOT NULL DEFAULT 0,
+				is_dir INTEGER NOT NULL DEFAULT 0,
+				is_workspace_stub INTEGER NOT NULL DEFAULT 0,
+				web_view_link TEXT NOT NULL DEFAULT '',
+				shortcut_target_id TEXT NOT NULL DEFAULT '',
+				direct_pin INTEGER NOT NULL DEFAULT 0,
+				dirty INTEGER NOT NULL DEFAULT 0,
+				generation INTEGER NOT NULL DEFAULT 1,
+				trashed INTEGER NOT NULL DEFAULT 0,
+				last_accessed INTEGER NOT NULL DEFAULT 0,
+				CHECK ((node_id = 1 AND parent_id IS NULL) OR (node_id > 1 AND parent_id IS NOT NULL))
+			)`,
+			`INSERT INTO nodes (
+				node_id, parent_id, drive_id, drive_name, local_name, mime_type,
+				can_edit, can_download, can_trash, is_dir, generation
+			) VALUES (1, NULL, NULL, '', '', 'application/vnd.google-apps.folder', 1, 1, 0, 1, 1)`,
+			`CREATE UNIQUE INDEX idx_nodes_parent_local_name_active
+				ON nodes(parent_id, local_name)
+				WHERE trashed = 0 AND parent_id IS NOT NULL`,
+			`CREATE INDEX idx_nodes_last_accessed ON nodes(last_accessed)`,
+			`CREATE INDEX idx_nodes_parent_id ON nodes(parent_id)`,
+			`CREATE INDEX idx_nodes_direct_pin ON nodes(direct_pin) WHERE direct_pin = 1`,
+			`CREATE TABLE chunks (
+				node_id INTEGER NOT NULL REFERENCES nodes(node_id) ON DELETE CASCADE,
+				chunk_index INTEGER NOT NULL,
+				byte_len INTEGER NOT NULL DEFAULT 0 CHECK (byte_len > 0 AND byte_len <= 4194304),
+				last_accessed INTEGER NOT NULL DEFAULT 0,
+				PRIMARY KEY (node_id, chunk_index)
+			)`,
+			`CREATE INDEX idx_chunks_last_accessed ON chunks(last_accessed)`,
+			`CREATE TABLE upload_queue (
+				op_id INTEGER PRIMARY KEY AUTOINCREMENT,
+				op_type TEXT NOT NULL CHECK (op_type IN ('create', 'update', 'rename', 'move', 'trash', 'utimens')),
+				node_id INTEGER REFERENCES nodes(node_id) ON DELETE SET NULL,
+				target_drive_id TEXT,
+				resumable_uri TEXT NOT NULL DEFAULT '',
+				op_generation INTEGER NOT NULL DEFAULT 0,
+				payload_json TEXT NOT NULL DEFAULT '{}',
+				created_at INTEGER NOT NULL,
+				retry_after INTEGER NOT NULL DEFAULT 0,
+				attempts INTEGER NOT NULL DEFAULT 0,
+				last_error TEXT NOT NULL DEFAULT ''
+			)`,
+			`CREATE INDEX idx_upload_queue_node_id ON upload_queue(node_id)`,
+			`CREATE TABLE sync_state (
+				id INTEGER PRIMARY KEY CHECK (id = 1),
+				root_drive_id TEXT NOT NULL DEFAULT '',
+				start_page_token TEXT NOT NULL DEFAULT '',
+				paused INTEGER NOT NULL DEFAULT 0,
+				auth_error INTEGER NOT NULL DEFAULT 0,
+				low_disk INTEGER NOT NULL DEFAULT 0,
+				state_gen INTEGER NOT NULL DEFAULT 1
+			)`,
+			`INSERT INTO sync_state (id) VALUES (1)`,
+			fmt.Sprintf(`PRAGMA user_version = %d`, SchemaVersion),
+		}
+	case 1:
+		stmts = []string{
+			`ALTER TABLE nodes ADD COLUMN shortcut_target_id TEXT NOT NULL DEFAULT ''`,
+			fmt.Sprintf(`PRAGMA user_version = %d`, SchemaVersion),
+		}
+	default:
+		return fmt.Errorf("unsupported database schema version %d", userVersion)
 	}
 
 	for _, stmt := range stmts {
@@ -515,7 +528,7 @@ const nodeSelectColumns = `
 	node_id, parent_id, drive_id, drive_name, local_name, mime_type,
 	size, mtime, can_edit, can_download, can_trash,
 	base_revision_id, base_md5, remote_revision_id, remote_md5, remote_changed,
-	is_dir, is_workspace_stub, web_view_link, direct_pin, dirty,
+	is_dir, is_workspace_stub, web_view_link, shortcut_target_id, direct_pin, dirty,
 	generation, trashed, last_accessed`
 
 type rowScanner interface {
@@ -541,7 +554,7 @@ func scanNode(row rowScanner) (Node, error) {
 		&n.NodeID, &parentID, &driveID, &n.DriveName, &n.LocalName, &n.MimeType,
 		&n.Size, &n.MTime, &canEdit, &canDownload, &canTrash,
 		&n.BaseRevisionID, &n.BaseMD5, &n.RemoteRevisionID, &n.RemoteMD5, &remoteChanged,
-		&isDir, &isStub, &n.WebViewLink, &directPin, &dirty,
+		&isDir, &isStub, &n.WebViewLink, &n.ShortcutTargetID, &directPin, &dirty,
 		&n.Generation, &trashed, &n.LastAccessed,
 	)
 	if err != nil {
@@ -682,13 +695,13 @@ func (s *Store) InsertLocalNode(ctx context.Context, n Node) (Node, error) {
 			parent_id, drive_id, drive_name, local_name, mime_type,
 			size, mtime, can_edit, can_download, can_trash,
 			base_revision_id, base_md5, remote_revision_id, remote_md5, remote_changed,
-			is_dir, is_workspace_stub, web_view_link, direct_pin, dirty,
+			is_dir, is_workspace_stub, web_view_link, shortcut_target_id, direct_pin, dirty,
 			generation, trashed, last_accessed
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		*n.ParentID, driveID, n.DriveName, n.LocalName, n.MimeType,
 		n.Size, n.MTime, boolToInt(n.CanEdit), boolToInt(n.CanDownload), boolToInt(n.CanTrash),
 		n.BaseRevisionID, n.BaseMD5, n.RemoteRevisionID, n.RemoteMD5, boolToInt(n.RemoteChanged),
-		boolToInt(n.IsDir), boolToInt(n.IsWorkspaceStub), n.WebViewLink, boolToInt(n.DirectPin), boolToInt(n.Dirty),
+		boolToInt(n.IsDir), boolToInt(n.IsWorkspaceStub), n.WebViewLink, n.ShortcutTargetID, boolToInt(n.DirectPin), boolToInt(n.Dirty),
 		n.Generation, boolToInt(n.Trashed), n.LastAccessed,
 	)
 	if err != nil {
@@ -741,8 +754,18 @@ func (s *Store) UpsertNode(ctx context.Context, n Node) (Node, error) {
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return Node{}, fmt.Errorf("lookup drive_id %q: %w", *n.DriveID, err)
 	}
+	if err == nil && existing.NodeID == RootNodeID {
+		return Node{}, fmt.Errorf("UpsertNode cannot modify root node_id %d (drive_id %q); bind root exclusively via SetRootDriveID", RootNodeID, *n.DriveID)
+	}
 
 	if errors.Is(err, sql.ErrNoRows) {
+		var syncRootDriveID string
+		if rootErr := tx.QueryRowContext(ctx, `SELECT root_drive_id FROM sync_state WHERE id = 1`).Scan(&syncRootDriveID); rootErr != nil && !errors.Is(rootErr, sql.ErrNoRows) {
+			return Node{}, fmt.Errorf("check sync_state root_drive_id: %w", rootErr)
+		}
+		if syncRootDriveID != "" && syncRootDriveID == *n.DriveID {
+			return Node{}, fmt.Errorf("UpsertNode cannot insert node for root drive_id %q; bind root exclusively via SetRootDriveID", *n.DriveID)
+		}
 		if pErr := ensureDirParentTx(ctx, tx, *n.ParentID); pErr != nil {
 			return Node{}, pErr
 		}
@@ -760,13 +783,13 @@ func (s *Store) UpsertNode(ctx context.Context, n Node) (Node, error) {
 				parent_id, drive_id, drive_name, local_name, mime_type,
 				size, mtime, can_edit, can_download, can_trash,
 				base_revision_id, base_md5, remote_revision_id, remote_md5, remote_changed,
-				is_dir, is_workspace_stub, web_view_link, direct_pin, dirty,
+				is_dir, is_workspace_stub, web_view_link, shortcut_target_id, direct_pin, dirty,
 				generation, trashed, last_accessed
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			*n.ParentID, *n.DriveID, n.DriveName, localName, n.MimeType,
 			n.Size, n.MTime, boolToInt(n.CanEdit), boolToInt(n.CanDownload), boolToInt(n.CanTrash),
 			n.BaseRevisionID, n.BaseMD5, n.RemoteRevisionID, n.RemoteMD5, boolToInt(n.RemoteChanged),
-			boolToInt(n.IsDir), boolToInt(n.IsWorkspaceStub), n.WebViewLink, boolToInt(n.DirectPin), boolToInt(n.Dirty),
+			boolToInt(n.IsDir), boolToInt(n.IsWorkspaceStub), n.WebViewLink, n.ShortcutTargetID, boolToInt(n.DirectPin), boolToInt(n.Dirty),
 			gen, boolToInt(n.Trashed), n.LastAccessed,
 		)
 		if insErr != nil {
@@ -912,13 +935,13 @@ func (s *Store) UpsertNode(ctx context.Context, n Node) (Node, error) {
 			size = ?, mtime = ?, can_edit = ?, can_download = ?, can_trash = ?,
 			base_revision_id = ?, base_md5 = ?, remote_revision_id = ?, remote_md5 = ?,
 			remote_changed = ?, is_dir = ?, is_workspace_stub = ?, web_view_link = ?,
-			trashed = ?
+			shortcut_target_id = ?, trashed = ?
 		WHERE node_id = ?`,
 		*n.ParentID, n.DriveName, localName, n.MimeType,
 		n.Size, n.MTime, boolToInt(n.CanEdit), boolToInt(n.CanDownload), boolToInt(n.CanTrash),
 		baseRev, baseMD5, n.RemoteRevisionID, n.RemoteMD5,
 		boolToInt(n.RemoteChanged), boolToInt(n.IsDir), boolToInt(n.IsWorkspaceStub), n.WebViewLink,
-		boolToInt(n.Trashed), existing.NodeID,
+		n.ShortcutTargetID, boolToInt(n.Trashed), existing.NodeID,
 	)
 	if updErr != nil {
 		return Node{}, fmt.Errorf("update drive node %q: %w", *n.DriveID, updErr)
@@ -1005,6 +1028,60 @@ func (s *Store) UpdateSyncState(ctx context.Context, fn func(*SyncState) error) 
 		return SyncState{}, fmt.Errorf("commit sync_state: %w", err)
 	}
 	return st, nil
+}
+
+// SetRootDriveID binds the reserved My Drive root row (node_id = 1) and
+// sync_state.root_drive_id to rootDriveID inside a single writer transaction.
+// Re-binding with the same ID is idempotent; empty/whitespace IDs and attempts
+// to overwrite a different existing root Drive ID are rejected.
+func (s *Store) SetRootDriveID(ctx context.Context, rootDriveID string) error {
+	id := strings.TrimSpace(rootDriveID)
+	if id == "" {
+		return errors.New("SetRootDriveID requires non-empty rootDriveID")
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin SetRootDriveID tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var existingDriveID sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT drive_id FROM nodes WHERE node_id = ?`, RootNodeID).Scan(&existingDriveID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: root node_id %d: %w", ErrNotFound, RootNodeID, sql.ErrNoRows)
+		}
+		return fmt.Errorf("read root drive_id: %w", err)
+	}
+	if existingDriveID.Valid && existingDriveID.String != "" && existingDriveID.String != id {
+		return fmt.Errorf("root node already bound to drive_id %q (cannot rebind to %q)", existingDriveID.String, id)
+	}
+
+	var existingSyncRoot string
+	if err := tx.QueryRowContext(ctx, `SELECT root_drive_id FROM sync_state WHERE id = 1`).Scan(&existingSyncRoot); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: sync_state missing: %w", ErrNotFound, sql.ErrNoRows)
+		}
+		return fmt.Errorf("read sync_state root_drive_id: %w", err)
+	}
+	if existingSyncRoot != "" && existingSyncRoot != id {
+		return fmt.Errorf("sync_state already bound to root_drive_id %q (cannot rebind to %q)", existingSyncRoot, id)
+	}
+
+	if _, err := tx.ExecContext(ctx, `UPDATE nodes SET drive_id = ? WHERE node_id = ?`, id, RootNodeID); err != nil {
+		return fmt.Errorf("update root node drive_id: %w", err)
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE sync_state SET root_drive_id = ?, state_gen = state_gen + 1 WHERE id = 1`,
+		id,
+	); err != nil {
+		return fmt.Errorf("update sync_state root_drive_id: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit SetRootDriveID: %w", err)
+	}
+	return nil
 }
 
 func scanSyncState(ctx context.Context, q queryRunner) (SyncState, error) {
