@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -22,17 +23,23 @@ import (
 	"github.com/devmarkpro/omagrive/daemon/internal/auth"
 	"github.com/devmarkpro/omagrive/daemon/internal/config"
 	"github.com/devmarkpro/omagrive/daemon/internal/drive"
+	"github.com/devmarkpro/omagrive/daemon/internal/fetch"
+	omafs "github.com/devmarkpro/omagrive/daemon/internal/fs"
+	"github.com/devmarkpro/omagrive/daemon/internal/store"
 	"github.com/devmarkpro/omagrive/daemon/internal/version"
 )
 
 const maxCredentialsFileBytes int64 = 1 << 20 // 1 MiB
 
 type daemonHooks struct {
-	endpoint      oauth2.Endpoint
-	driveEndpoint string
-	httpClient    *http.Client
-	browserOpener auth.BrowserOpener
-	timeout       time.Duration
+	endpoint           oauth2.Endpoint
+	driveEndpoint      string
+	httpClient         *http.Client
+	browserOpener      auth.BrowserOpener
+	timeout            time.Duration
+	accessFlushPeriod  time.Duration
+	onMounted          func(mountpoint string)
+	onInitialCrawlDone func(drive.CrawlResult, error)
 }
 
 func main() {
@@ -50,7 +57,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, hooks *da
 		stderr = io.Discard
 	}
 	if ctx == nil {
-		ctx = context.Background()
+		_, _ = fmt.Fprintln(stderr, "omagdrive-daemon: context must not be nil")
+		return 1
 	}
 
 	fs := flag.NewFlagSet("omagdrive-daemon", flag.ContinueOnError)
@@ -103,8 +111,210 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, hooks *da
 		return 0
 	}
 
-	_, _ = fmt.Fprintln(stderr, "omagdrive-daemon: FUSE mount and background sync land in M1.3; use --login for OAuth2 sign-in or --version")
-	return 1
+	if err := runDaemon(ctx, cfgMgr, logger, hooks); err != nil {
+		logger.Error("omagdrive daemon exited with error", "error", err)
+		_, _ = fmt.Fprintf(stderr, "omagdrive-daemon: %s\n", config.RedactString(err.Error()))
+		return 1
+	}
+	return 0
+}
+
+func newShutdownContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), 20*time.Second)
+}
+
+func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger, hooks *daemonHooks) error {
+	if ctx == nil {
+		return errors.New("daemon: context must not be nil")
+	}
+
+	creds, err := cfgMgr.LoadCredentials()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return errors.New("not signed in to Google Drive; run: omagdrive-daemon --login --credentials-file <path>")
+		}
+		return fmt.Errorf("load OAuth credentials: %s", scrubErr(err))
+	}
+	if strings.TrimSpace(creds.ClientID) == "" || strings.TrimSpace(creds.ClientSecret) == "" {
+		return errors.New("stored OAuth credentials are incomplete; run: omagdrive-daemon --login --credentials-file <path>")
+	}
+
+	tok, err := cfgMgr.LoadToken()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return errors.New("no Google Drive OAuth token found; run: omagdrive-daemon --login")
+		}
+		return fmt.Errorf("load OAuth token: %s", scrubErr(err, creds.ClientSecret))
+	}
+
+	cfg, err := cfgMgr.LoadConfig()
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+	accountID := strings.TrimSpace(cfg.AccountID)
+	if accountID == "" {
+		accountID = strings.TrimSpace(tok.AccountID)
+	}
+	if err := config.ValidateAccountID(accountID); err != nil {
+		return fmt.Errorf("missing or invalid account_id (run omagdrive-daemon --login): %w", err)
+	}
+
+	paths := cfgMgr.Paths()
+	accountDir, err := paths.AccountDataDir(accountID)
+	if err != nil {
+		return err
+	}
+	if _, err := ensureSecureStateDir(accountDir); err != nil {
+		return fmt.Errorf("prepare account data directory: %w", err)
+	}
+	dbPath, err := paths.IndexDBPath(accountID)
+	if err != nil {
+		return err
+	}
+	blobsDir, err := paths.BlobsDir(accountID)
+	if err != nil {
+		return err
+	}
+
+	st, err := store.Open(dbPath)
+	if err != nil {
+		return fmt.Errorf("open index database: %w", err)
+	}
+	closedStore := false
+	closeStore := func() error {
+		if closedStore {
+			return nil
+		}
+		closedStore = true
+		return st.Close()
+	}
+	defer func() {
+		if !closedStore {
+			_ = st.Close()
+		}
+	}()
+
+	blobs, err := store.NewBlobStore(blobsDir, st)
+	if err != nil {
+		return fmt.Errorf("initialize blob store: %w", err)
+	}
+	if err := blobs.Reconcile(ctx); err != nil {
+		return fmt.Errorf("reconcile blob store: %w", err)
+	}
+
+	var (
+		endpoint           oauth2.Endpoint
+		driveEndpoint      string
+		httpClient         *http.Client
+		accessFlushPeriod  time.Duration
+		onMounted          func(string)
+		onInitialCrawlDone func(drive.CrawlResult, error)
+	)
+	if hooks != nil {
+		endpoint = hooks.endpoint
+		driveEndpoint = hooks.driveEndpoint
+		httpClient = hooks.httpClient
+		accessFlushPeriod = hooks.accessFlushPeriod
+		onMounted = hooks.onMounted
+		onInitialCrawlDone = hooks.onInitialCrawlDone
+	}
+
+	pts, err := auth.NewPersistentTokenSource(auth.TokenSourceOptions{
+		ConfigManager: cfgMgr,
+		Endpoint:      endpoint,
+		HTTPClient:    httpClient,
+		Logger:        logger,
+		OnAuthError: func(authErr error) {
+			logger.Warn("google drive authentication requires re-login", "error", scrubErr(authErr, creds.ClientSecret, tok.AccessToken, tok.RefreshToken))
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("initialize token source: %s", scrubErr(err, creds.ClientSecret, tok.AccessToken, tok.RefreshToken))
+	}
+
+	var baseRT http.RoundTripper
+	if httpClient != nil {
+		baseRT = httpClient.Transport
+	}
+	driveHTTP := drive.NewHTTPClient(pts, baseRT)
+	cl, err := drive.NewClient(ctx, drive.ClientOptions{
+		HTTPClient: driveHTTP,
+		Endpoint:   driveEndpoint,
+		Logger:     logger,
+	})
+	if err != nil {
+		return fmt.Errorf("initialize drive client: %s", scrubErr(err, creds.ClientSecret, tok.AccessToken, tok.RefreshToken))
+	}
+
+	fetcher, err := fetch.NewFetcher(fetch.Options{
+		Store:      st,
+		Blobs:      blobs,
+		Downloader: cl,
+		Logger:     logger,
+	})
+	if err != nil {
+		return fmt.Errorf("initialize chunk fetcher: %w", err)
+	}
+	closedFetcher := false
+	closeFetcher := func() {
+		if !closedFetcher {
+			closedFetcher = true
+			fetcher.Close()
+		}
+	}
+	defer closeFetcher()
+
+	mountedFS, err := omafs.Mount(ctx, omafs.MountOptions{
+		Mountpoint:          paths.MountDir,
+		Store:               st,
+		Reader:              fetcher,
+		AccessFlushInterval: accessFlushPeriod,
+		Logger:              logger,
+	})
+	if err != nil {
+		return fmt.Errorf("mount Google Drive: %w", err)
+	}
+	logger.Info("mounted Google Drive", "mountpoint", mountedFS.Mountpoint(), "account_id", accountID)
+	if onMounted != nil {
+		onMounted(mountedFS.Mountpoint())
+	}
+
+	syncState, err := st.GetSyncState(ctx)
+	if err != nil {
+		shutdownCtx, shutdownCancel := newShutdownContext()
+		defer shutdownCancel()
+		_ = mountedFS.Unmount(shutdownCtx)
+		return fmt.Errorf("read sync state: %w", err)
+	}
+
+	crawlCtx, cancelCrawl := context.WithCancel(ctx)
+	var crawlWG sync.WaitGroup
+	if syncState.StartPageToken == "" {
+		crawlWG.Add(1)
+		go func() {
+			defer crawlWG.Done()
+			res, crawlErr := drive.InitialCrawl(crawlCtx, cl, st)
+			if crawlErr != nil && crawlCtx.Err() == nil {
+				logger.Warn("initial drive crawl failed", "error", scrubErr(crawlErr, creds.ClientSecret, tok.AccessToken, tok.RefreshToken))
+			} else if crawlErr == nil {
+				logger.Info("initial drive crawl completed", "inserted", res.Inserted, "discarded_orphans", res.DiscardedOrphans)
+			}
+			if onInitialCrawlDone != nil {
+				onInitialCrawlDone(res, crawlErr)
+			}
+		}()
+	}
+
+	<-ctx.Done()
+	cancelCrawl()
+	crawlWG.Wait()
+	closeFetcher()
+
+	shutdownCtx, shutdownCancel := newShutdownContext()
+	defer shutdownCancel()
+	unmountErr := mountedFS.Unmount(shutdownCtx)
+	closeErr := closeStore()
+	return errors.Join(unmountErr, closeErr)
 }
 
 func runLogin(

@@ -484,3 +484,52 @@ func TestDaemonLogin_CrossProcessFlockSerializesConcurrentLogins(t *testing.T) {
 		t.Fatalf("expected .login.lock file in StateDir: %v", err)
 	}
 }
+
+func TestDaemonRunMissingAuthAndNilContext(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	var nilCtx context.Context
+	if code := run(nilCtx, nil, &stdout, &stderr, nil); code != 1 {
+		t.Fatalf("run(nil ctx) code = %d, want 1", code)
+	}
+
+	t.Run("missing_credentials_prompts_login", func(t *testing.T) {
+		isolateDaemonEnv(t)
+		stdout.Reset()
+		stderr.Reset()
+		if code := run(context.Background(), nil, &stdout, &stderr, nil); code != 1 || !strings.Contains(stderr.String(), "--login --credentials-file") {
+			t.Fatalf("missing creds = (code=%d, stderr=%q)", code, stderr.String())
+		}
+	})
+
+	t.Run("missing_token_prompts_login", func(t *testing.T) {
+		paths := isolateDaemonEnv(t)
+		mgr := config.NewManager(paths)
+		if err := mgr.SaveCredentials(config.Credentials{ClientID: "cid", ClientSecret: "GOCSPX-missing-tok"}); err != nil {
+			t.Fatalf("SaveCredentials: %v", err)
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := run(context.Background(), nil, &stdout, &stderr, nil); code != 1 || !strings.Contains(stderr.String(), "--login") {
+			t.Fatalf("missing token = (code=%d, stderr=%q)", code, stderr.String())
+		}
+		if strings.Contains(stderr.String(), "GOCSPX-missing-tok") {
+			t.Fatalf("stderr leaked client_secret: %s", stderr.String())
+		}
+	})
+
+	t.Run("missing_account_id_prompts_login", func(t *testing.T) {
+		paths := isolateDaemonEnv(t)
+		mgr := config.NewManager(paths)
+		if err := mgr.SaveCredentials(config.Credentials{ClientID: "cid", ClientSecret: "GOCSPX-no-acct"}); err != nil {
+			t.Fatalf("SaveCredentials: %v", err)
+		}
+		if err := mgr.SaveToken(config.Token{AccessToken: "ya29.no-acct", TokenType: "Bearer", RefreshToken: "1//no-acct", Expiry: time.Now().Add(time.Hour)}); err != nil {
+			t.Fatalf("SaveToken: %v", err)
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := run(context.Background(), nil, &stdout, &stderr, nil); code != 1 || !strings.Contains(stderr.String(), "account_id") {
+			t.Fatalf("missing account_id = (code=%d, stderr=%q)", code, stderr.String())
+		}
+	})
+}

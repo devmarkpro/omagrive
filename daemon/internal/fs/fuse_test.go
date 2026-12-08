@@ -1,0 +1,496 @@
+//go:build fuse
+
+package fs
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/devmarkpro/omagrive/daemon/internal/fetch"
+	"github.com/devmarkpro/omagrive/daemon/internal/store"
+)
+
+type fakeRangeFunc func(ctx context.Context, driveID string, start, end int64) ([]byte, error)
+
+func (fn fakeRangeFunc) DownloadRange(ctx context.Context, driveID string, start, end int64) ([]byte, error) {
+	return fn(ctx, driveID, start, end)
+}
+
+func requireFUSE(t *testing.T) {
+	t.Helper()
+	failOrSkip := func(format string, args ...any) {
+		if os.Getenv("OMAGDRIVE_REQUIRE_FUSE") == "1" {
+			t.Fatalf("OMAGDRIVE_REQUIRE_FUSE=1: "+format, args...)
+		}
+		t.Skipf("live FUSE unavailable: "+format, args...)
+	}
+	if _, err := os.Stat("/dev/fuse"); err != nil {
+		failOrSkip("/dev/fuse stat failed: %v", err)
+	}
+	if _, err := FindFusermount3(); err != nil {
+		failOrSkip("fusermount3 unavailable: %v", err)
+	}
+}
+
+func setupFuseStorage(t *testing.T) (dbPath, blobsDir string, st *store.Store, blobs *store.BlobStore) {
+	t.Helper()
+	base := t.TempDir()
+	dbPath = filepath.Join(base, "index.db")
+	blobsDir = filepath.Join(base, "blobs")
+	var err error
+	st, err = store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	blobs, err = store.NewBlobStore(blobsDir, st)
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("NewBlobStore: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return dbPath, blobsDir, st, blobs
+}
+
+func mountTestFS(t *testing.T, mnt string, st *store.Store, reader ContentReader) *MountedFS {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	mfs, err := Mount(ctx, MountOptions{
+		Mountpoint:          mnt,
+		Store:               st,
+		Reader:              reader,
+		AccessFlushInterval: 100 * time.Millisecond,
+	})
+	if err != nil {
+		if os.Getenv("OMAGDRIVE_REQUIRE_FUSE") == "1" {
+			t.Fatalf("OMAGDRIVE_REQUIRE_FUSE=1: Mount(%s): %v", mnt, err)
+		}
+		t.Skipf("live FUSE Mount unavailable: %v", err)
+	}
+	t.Cleanup(func() {
+		uCtx, uCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer uCancel()
+		if uErr := mfs.Unmount(uCtx); uErr != nil {
+			if bin, bErr := FindFusermount3(); bErr == nil {
+				_ = exec.CommandContext(uCtx, bin, "-u", "-z", "--", mnt).Run()
+			}
+		}
+	})
+	return mfs
+}
+
+func buildStubPayload(t *testing.T, rawURL, docID, mimeType string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	err := enc.Encode(struct {
+		URL      string `json:"url"`
+		DocID    string `json:"doc_id"`
+		MimeType string `json:"mime_type"`
+	}{URL: rawURL, DocID: docID, MimeType: mimeType})
+	if err != nil {
+		t.Fatalf("encode stub: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func insertNode(t *testing.T, st *store.Store, parentID int64, driveID, driveName, localName, mime string, size int64, isDir, isStub, canEdit, canDownload, canTrash bool, webURL, targetID string) store.Node {
+	t.Helper()
+	n, err := st.UpsertNode(context.Background(), store.Node{
+		ParentID:         &parentID,
+		DriveID:          &driveID,
+		DriveName:        driveName,
+		LocalName:        localName,
+		MimeType:         mime,
+		Size:             size,
+		MTime:            1700000010_000000000,
+		CanEdit:          canEdit,
+		CanDownload:      canDownload,
+		CanTrash:         canTrash,
+		IsDir:            isDir,
+		IsWorkspaceStub:  isStub,
+		WebViewLink:      webURL,
+		ShortcutTargetID: targetID,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode(%q): %v", driveName, err)
+	}
+	return n
+}
+
+func statMountEntry(t *testing.T, path string) unix.Stat_t {
+	t.Helper()
+	var st unix.Stat_t
+	if err := unix.Stat(path, &st); err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	return st
+}
+
+func TestFUSE_BrowseAndStubAttrs(t *testing.T) {
+	requireFUSE(t)
+	_, _, st, blobs := setupFuseStorage(t)
+
+	var dlCalls int
+	var mu sync.Mutex
+	f, err := fetch.NewFetcher(fetch.Options{
+		Store: st,
+		Blobs: blobs,
+		Downloader: fakeRangeFunc(func(context.Context, string, int64, int64) ([]byte, error) {
+			mu.Lock()
+			dlCalls++
+			mu.Unlock()
+			return nil, errors.New("browse must not download")
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewFetcher: %v", err)
+	}
+	t.Cleanup(f.Close)
+
+	dir := insertNode(t, st, store.RootNodeID, "drv-dir", "Projects", "", "application/vnd.google-apps.folder", 0, true, false, true, true, true, "", "")
+	roDir := insertNode(t, st, store.RootNodeID, "drv-rodir", "ReadOnly", "", "application/vnd.google-apps.folder", 0, true, false, false, true, false, "", "")
+	editFile := insertNode(t, st, dir.NodeID, "drv-edit", "large.bin", "", "application/octet-stream", 9*1024*1024+1, false, false, true, true, true, "", "")
+	roFile := insertNode(t, st, dir.NodeID, "drv-ro", "locked.txt", "", "text/plain", 1000, false, false, false, true, false, "", "")
+
+	gdocPayload := buildStubPayload(t, "https://docs.google.com/document/d/doc-1/edit", "doc-1", "application/vnd.google-apps.document")
+	gsheetPayload := buildStubPayload(t, "https://docs.google.com/spreadsheets/d/sheet-1/edit", "sheet-1", "application/vnd.google-apps.spreadsheet")
+	gslidesPayload := buildStubPayload(t, "https://docs.google.com/presentation/d/slide-1/edit", "slide-1", "application/vnd.google-apps.presentation")
+	glinkPayload := buildStubPayload(t, "https://drive.google.com/open?id=target-9", "target-9", "application/vnd.google-apps.shortcut")
+
+	insertNode(t, st, store.RootNodeID, "doc-1", "Spec", "", "application/vnd.google-apps.document", int64(len(gdocPayload)), false, true, true, false, true, "https://docs.google.com/document/d/doc-1/edit", "")
+	insertNode(t, st, store.RootNodeID, "sheet-1", "Budget", "", "application/vnd.google-apps.spreadsheet", int64(len(gsheetPayload)), false, true, true, true, true, "https://docs.google.com/spreadsheets/d/sheet-1/edit", "")
+	insertNode(t, st, store.RootNodeID, "slide-1", "Deck", "", "application/vnd.google-apps.presentation", int64(len(gslidesPayload)), false, true, true, true, true, "https://docs.google.com/presentation/d/slide-1/edit", "")
+	insertNode(t, st, store.RootNodeID, "short-1", "FolderLink", "", "application/vnd.google-apps.shortcut", int64(len(glinkPayload)), false, true, true, true, true, "https://drive.google.com/open?id=target-9", "target-9")
+
+	mnt := t.TempDir()
+	mountTestFS(t, mnt, st, f)
+
+	if ok, mErr := IsOmaGDriveMount(mnt); mErr != nil || !ok {
+		t.Fatalf("IsOmaGDriveMount(%s) = (%v, %v)", mnt, ok, mErr)
+	}
+
+	rootEntries, err := os.ReadDir(mnt)
+	if err != nil || len(rootEntries) != 6 {
+		t.Fatalf("ReadDir root = (%d entries, %v), want 6", len(rootEntries), err)
+	}
+
+	stEdit := statMountEntry(t, filepath.Join(mnt, "Projects", "large.bin"))
+	wantBlocks := uint64((editFile.Size + 511) / 512)
+	if stEdit.Ino != uint64(editFile.NodeID) || stEdit.Size != editFile.Size || uint64(stEdit.Blocks) != wantBlocks || stEdit.Mode&0o777 != 0o644 {
+		t.Fatalf("large.bin stat = %+v (want ino=%d size=%d blocks=%d mode=0644)", stEdit, editFile.NodeID, editFile.Size, wantBlocks)
+	}
+
+	stRO := statMountEntry(t, filepath.Join(mnt, "Projects", "locked.txt"))
+	if stRO.Ino != uint64(roFile.NodeID) || stRO.Mode&0o777 != 0o444 {
+		t.Fatalf("locked.txt stat = %+v, want ino=%d mode=0444", stRO, roFile.NodeID)
+	}
+	stRODir := statMountEntry(t, filepath.Join(mnt, "ReadOnly"))
+	if stRODir.Ino != uint64(roDir.NodeID) || stRODir.Mode&0o777 != 0o555 {
+		t.Fatalf("ReadOnly stat = %+v, want ino=%d mode=0555", stRODir, roDir.NodeID)
+	}
+
+	stubChecks := []struct {
+		name string
+		want []byte
+	}{
+		{"Spec.gdoc", gdocPayload},
+		{"Budget.gsheet", gsheetPayload},
+		{"Deck.gslides", gslidesPayload},
+		{"FolderLink.glink", glinkPayload},
+	}
+	for _, sc := range stubChecks {
+		p := filepath.Join(mnt, sc.name)
+		stStub := statMountEntry(t, p)
+		if stStub.Mode&0o777 != 0o444 || stStub.Size != int64(len(sc.want)) {
+			t.Fatalf("%s stat mode=%o size=%d, want 0444/%d", sc.name, stStub.Mode&0o777, stStub.Size, len(sc.want))
+		}
+		got, rErr := os.ReadFile(p)
+		if rErr != nil || !bytes.Equal(got, sc.want) {
+			t.Fatalf("ReadFile(%s) = (%q, %v), want %q", sc.name, got, rErr, sc.want)
+		}
+	}
+	if dlCalls != 0 {
+		t.Fatalf("unexpected DownloadRange calls during browse/stub reads: %d", dlCalls)
+	}
+}
+
+func TestFUSE_StreamingChunksAndMmap(t *testing.T) {
+	requireFUSE(t)
+	_, _, st, blobs := setupFuseStorage(t)
+
+	const fileSize = 5*1024*1024 + 123
+	var mu sync.Mutex
+	downloads := make(map[string][]string)
+
+	dl := fakeRangeFunc(func(_ context.Context, driveID string, start, end int64) ([]byte, error) {
+		mu.Lock()
+		downloads[driveID] = append(downloads[driveID], driveID)
+		mu.Unlock()
+		out := make([]byte, end-start+1)
+		for i := range out {
+			out[i] = byte((start + int64(i) + 19) % 251)
+		}
+		return out, nil
+	})
+
+	f, err := fetch.NewFetcher(fetch.Options{Store: st, Blobs: blobs, Downloader: dl})
+	if err != nil {
+		t.Fatalf("NewFetcher: %v", err)
+	}
+	t.Cleanup(f.Close)
+
+	target := insertNode(t, st, store.RootNodeID, "drv-stream", "stream.bin", "", "application/octet-stream", fileSize, false, false, true, true, true, "", "")
+	insertNode(t, st, store.RootNodeID, "drv-sibling", "sibling.bin", "", "application/octet-stream", 8*1024*1024, false, false, true, true, true, "", "")
+
+	mnt := t.TempDir()
+	mountTestFS(t, mnt, st, f)
+
+	fh, err := os.Open(filepath.Join(mnt, "stream.bin"))
+	if err != nil {
+		t.Fatalf("open stream.bin: %v", err)
+	}
+	defer func() { _ = fh.Close() }()
+
+	crossOff := store.ChunkSize - 64
+	got := make([]byte, 192)
+	n, err := fh.ReadAt(got, crossOff)
+	if err != nil || n != len(got) {
+		t.Fatalf("ReadAt cross-boundary = (%d, %v)", n, err)
+	}
+	for i, b := range got {
+		want := byte((crossOff + int64(i) + 19) % 251)
+		if b != want {
+			t.Fatalf("cross-boundary byte %d = %d, want %d", i, b, want)
+		}
+	}
+
+	mapped, err := unix.Mmap(int(fh.Fd()), 0, 4096, unix.PROT_READ, unix.MAP_SHARED)
+	if err != nil {
+		t.Fatalf("unix.Mmap: %v", err)
+	}
+	for i := 0; i < 64; i++ {
+		if mapped[i] != byte((int64(i)+19)%251) {
+			_ = unix.Munmap(mapped)
+			t.Fatalf("mmap byte %d mismatch", i)
+		}
+	}
+	if err := unix.Munmap(mapped); err != nil {
+		t.Fatalf("unix.Munmap: %v", err)
+	}
+
+	mu.Lock()
+	targetHits := len(downloads["drv-stream"])
+	siblingHits := len(downloads["drv-sibling"])
+	mu.Unlock()
+	if targetHits != 2 || siblingHits != 0 {
+		t.Fatalf("downloads target=%d sibling=%d, want 2 and 0", targetHits, siblingHits)
+	}
+	allocBytes, err := blobs.AllocatedBytes(target.NodeID)
+	if err != nil || allocBytes <= 0 {
+		t.Fatalf("AllocatedBytes = (%d, %v), want > 0", allocBytes, err)
+	}
+}
+
+func TestFUSE_ReadOnlyErrnos(t *testing.T) {
+	requireFUSE(t)
+	_, _, st, blobs := setupFuseStorage(t)
+
+	f, err := fetch.NewFetcher(fetch.Options{Store: st, Blobs: blobs})
+	if err != nil {
+		t.Fatalf("NewFetcher: %v", err)
+	}
+	t.Cleanup(f.Close)
+
+	insertNode(t, st, store.RootNodeID, "drv-ed", "edit.txt", "", "text/plain", 12, false, false, true, true, true, "", "")
+	insertNode(t, st, store.RootNodeID, "drv-ro", "ro.txt", "", "text/plain", 12, false, false, false, true, false, "", "")
+	stubBytes := buildStubPayload(t, "https://docs.google.com/document/d/doc-ro/edit", "doc-ro", "application/vnd.google-apps.document")
+	insertNode(t, st, store.RootNodeID, "doc-ro", "Doc", "", "application/vnd.google-apps.document", int64(len(stubBytes)), false, true, true, true, true, "https://docs.google.com/document/d/doc-ro/edit", "")
+
+	mnt := t.TempDir()
+	mountTestFS(t, mnt, st, f)
+
+	errnoChecks := []struct {
+		name string
+		fn   func() error
+		want syscall.Errno
+	}{
+		{"open_editable_wronly", func() error { _, e := os.OpenFile(filepath.Join(mnt, "edit.txt"), os.O_WRONLY, 0); return e }, syscall.EROFS},
+		{"open_ro_wronly", func() error { _, e := os.OpenFile(filepath.Join(mnt, "ro.txt"), os.O_WRONLY, 0); return e }, syscall.EACCES},
+		{"open_stub_trunc", func() error {
+			_, e := os.OpenFile(filepath.Join(mnt, "Doc.gdoc"), os.O_RDWR|os.O_TRUNC, 0)
+			return e
+		}, syscall.EACCES},
+		{"chmod_editable", func() error { return os.Chmod(filepath.Join(mnt, "edit.txt"), 0o600) }, syscall.EROFS},
+		{"truncate_ro", func() error { return os.Truncate(filepath.Join(mnt, "ro.txt"), 0) }, syscall.EACCES},
+		{"unlink_editable", func() error { return os.Remove(filepath.Join(mnt, "edit.txt")) }, syscall.EROFS},
+		{"unlink_ro", func() error { return os.Remove(filepath.Join(mnt, "ro.txt")) }, syscall.EACCES},
+		{"mkdir", func() error { return os.Mkdir(filepath.Join(mnt, "newdir"), 0o755) }, syscall.EROFS},
+		{"rename", func() error { return os.Rename(filepath.Join(mnt, "edit.txt"), filepath.Join(mnt, "moved.txt")) }, syscall.EROFS},
+		{"symlink", func() error { return os.Symlink("edit.txt", filepath.Join(mnt, "sym")) }, syscall.EPERM},
+		{"hardlink", func() error { return os.Link(filepath.Join(mnt, "edit.txt"), filepath.Join(mnt, "hard")) }, syscall.EPERM},
+		{"getxattr", func() error { _, e := unix.Getxattr(filepath.Join(mnt, "edit.txt"), "user.test", nil); return e }, syscall.ENOTSUP},
+		{"setxattr", func() error {
+			return unix.Setxattr(filepath.Join(mnt, "edit.txt"), "user.test", []byte("1"), 0)
+		}, syscall.ENOTSUP},
+	}
+
+	for _, tc := range errnoChecks {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.fn()
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("%s err = %v, want %v", tc.name, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestFUSE_OfflineEIOAndRebootRemount(t *testing.T) {
+	requireFUSE(t)
+	dbPath, blobsDir, st1, blobs1 := setupFuseStorage(t)
+
+	const payload = "cached-across-reboot-payload"
+	onlineDL := fakeRangeFunc(func(_ context.Context, driveID string, _, _ int64) ([]byte, error) {
+		if driveID == "drv-cached" {
+			return []byte(payload), nil
+		}
+		return nil, syscall.EIO
+	})
+	f1, err := fetch.NewFetcher(fetch.Options{Store: st1, Blobs: blobs1, Downloader: onlineDL})
+	if err != nil {
+		t.Fatalf("NewFetcher 1: %v", err)
+	}
+
+	dir := insertNode(t, st1, store.RootNodeID, "drv-docs", "Docs", "", "application/vnd.google-apps.folder", 0, true, false, true, true, true, "", "")
+	insertNode(t, st1, dir.NodeID, "drv-cached", "cached.txt", "", "text/plain", int64(len(payload)), false, false, true, true, true, "", "")
+	insertNode(t, st1, dir.NodeID, "drv-uncached", "uncached.bin", "", "application/octet-stream", 65536, false, false, true, true, true, "", "")
+	stubBytes := buildStubPayload(t, "https://docs.google.com/document/d/doc-off/edit", "doc-off", "application/vnd.google-apps.document")
+	insertNode(t, st1, dir.NodeID, "doc-off", "Notes", "", "application/vnd.google-apps.document", int64(len(stubBytes)), false, true, true, true, true, "https://docs.google.com/document/d/doc-off/edit", "")
+
+	mnt := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	mfs1, err := Mount(ctx, MountOptions{Mountpoint: mnt, Store: st1, Reader: f1})
+	if err != nil {
+		t.Fatalf("Mount 1: %v", err)
+	}
+
+	got1, err := os.ReadFile(filepath.Join(mnt, "Docs", "cached.txt"))
+	if err != nil || string(got1) != payload {
+		t.Fatalf("initial cached read = (%q, %v)", got1, err)
+	}
+	if err := mfs1.Unmount(ctx); err != nil {
+		t.Fatalf("Unmount 1: %v", err)
+	}
+	f1.Close()
+	if err := st1.Close(); err != nil {
+		t.Fatalf("st1.Close: %v", err)
+	}
+
+	// Simulate reboot: reopen Store + BlobStore with offline Fetcher (nil Downloader).
+	st2, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	t.Cleanup(func() { _ = st2.Close() })
+	blobs2, err := store.NewBlobStore(blobsDir, st2)
+	if err != nil {
+		t.Fatalf("reopen BlobStore: %v", err)
+	}
+	if err := blobs2.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	f2, err := fetch.NewFetcher(fetch.Options{Store: st2, Blobs: blobs2, Downloader: nil})
+	if err != nil {
+		t.Fatalf("NewFetcher 2: %v", err)
+	}
+	t.Cleanup(f2.Close)
+
+	mountTestFS(t, mnt, st2, f2)
+
+	entries, err := os.ReadDir(filepath.Join(mnt, "Docs"))
+	if err != nil || len(entries) != 3 {
+		t.Fatalf("offline ReadDir Docs = (%d, %v), want 3", len(entries), err)
+	}
+	gotCached, err := os.ReadFile(filepath.Join(mnt, "Docs", "cached.txt"))
+	if err != nil || string(gotCached) != payload {
+		t.Fatalf("offline cached read = (%q, %v)", gotCached, err)
+	}
+	gotStub, err := os.ReadFile(filepath.Join(mnt, "Docs", "Notes.gdoc"))
+	if err != nil || !bytes.Equal(gotStub, stubBytes) {
+		t.Fatalf("offline stub read = (%q, %v)", gotStub, err)
+	}
+
+	start := time.Now()
+	_, uncachedErr := os.ReadFile(filepath.Join(mnt, "Docs", "uncached.bin"))
+	elapsed := time.Since(start)
+	if !errors.Is(uncachedErr, syscall.EIO) {
+		t.Fatalf("offline uncached read err = %v, want EIO", uncachedErr)
+	}
+	if elapsed >= time.Second {
+		t.Fatalf("offline uncached read took %v, expected prompt EIO", elapsed)
+	}
+}
+
+func TestFUSE_BusyLazyUnmount(t *testing.T) {
+	requireFUSE(t)
+	_, _, st, blobs := setupFuseStorage(t)
+
+	dl := fakeRangeFunc(func(_ context.Context, _ string, _, _ int64) ([]byte, error) {
+		return []byte("busy-open-handle-bytes"), nil
+	})
+	f, err := fetch.NewFetcher(fetch.Options{Store: st, Blobs: blobs, Downloader: dl})
+	if err != nil {
+		t.Fatalf("NewFetcher: %v", err)
+	}
+	t.Cleanup(f.Close)
+
+	insertNode(t, st, store.RootNodeID, "drv-busy", "busy.txt", "", "text/plain", 22, false, false, true, true, true, "", "")
+
+	mnt := t.TempDir()
+	mfs := mountTestFS(t, mnt, st, f)
+
+	openFile, err := os.Open(filepath.Join(mnt, "busy.txt"))
+	if err != nil {
+		t.Fatalf("open busy.txt: %v", err)
+	}
+	var one [1]byte
+	if _, err := io.ReadFull(openFile, one[:]); err != nil {
+		_ = openFile.Close()
+		t.Fatalf("read busy.txt: %v", err)
+	}
+
+	// Unmount must complete promptly via lazy fusermount3 -u -z while openFile stays open.
+	uCtx, uCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer uCancel()
+	start := time.Now()
+	if err := mfs.Unmount(uCtx); err != nil {
+		_ = openFile.Close()
+		t.Fatalf("Unmount with busy open fd failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 5*time.Second {
+		_ = openFile.Close()
+		t.Fatalf("busy lazy Unmount took too long: %v", elapsed)
+	}
+	if mounted, mErr := IsOmaGDriveMount(mnt); mErr != nil || mounted {
+		_ = openFile.Close()
+		t.Fatalf("mountpoint still listed in mountinfo after lazy unmount: (%v, %v)", mounted, mErr)
+	}
+	if err := openFile.Close(); err != nil {
+		t.Fatalf("close held fd after lazy unmount: %v", err)
+	}
+}

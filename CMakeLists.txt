@@ -86,6 +86,12 @@ add_test(NAME go_fuse_tests
 )
 set_tests_properties(go_fuse_tests PROPERTIES LABELS "fuse")
 
+add_test(NAME go_drive_smoke_tests
+  COMMAND "${GO_EXECUTABLE}" test "${OMAGDRIVE_GO_MOD_FLAG}" -tags=fuse,drive -count=1 -timeout=120s -run TestDrive ./cmd/omagdrive-daemon
+  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/daemon"
+)
+set_tests_properties(go_drive_smoke_tests PROPERTIES LABELS "drive")
+
 # Configure with `-DCMAKE_INSTALL_PREFIX="$HOME/.local"` before building and
 # installing (`cmake -B build -DCMAKE_INSTALL_PREFIX="$HOME/.local" && cmake --build build && cmake --install build`)
 # so configured absolute paths in `.desktop` (and M4 Folio/systemd assets) stay
