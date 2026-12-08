@@ -196,7 +196,11 @@ func TestLocalBlobSymlinkAndPermissionRejection(t *testing.T) {
 	if err := bs.SetLocalBlobMTime(ctx, fileNode.NodeID, 200); !errors.Is(err, ErrBlobSymlink) {
 		t.Fatalf("SetLocalBlobMTime symlink err = %v, want ErrBlobSymlink", err)
 	}
-	if _, _, err := bs.OpenLocalBlobForUpload(ctx, fileNode.NodeID, 1, fileNode.Generation); !errors.Is(err, ErrBlobSymlink) {
+	symOpID, err := st.EnqueueOrCoalesceContentUpload(ctx, fileNode.NodeID, 0)
+	if err != nil {
+		t.Fatalf("EnqueueOrCoalesceContentUpload symlink node: %v", err)
+	}
+	if _, _, err := bs.OpenLocalBlobForUpload(ctx, fileNode.NodeID, symOpID, fileNode.Generation); !errors.Is(err, ErrBlobSymlink) {
 		t.Fatalf("OpenLocalBlobForUpload symlink err = %v, want ErrBlobSymlink", err)
 	}
 
@@ -456,9 +460,18 @@ func TestLocalBlobZeroCopyTruncateJournalWALAndSnapshots(t *testing.T) {
 		t.Fatalf("WriteLocalAt seed: %v", err)
 	}
 	rbPath, _ := bs.blobPath(rbNode.NodeID)
-	t.Cleanup(func() { _ = os.Chmod(rbPath, 0o600) })
+	t.Cleanup(func() {
+		bs.SetReplayUndoErrForTest(nil)
+		bs.SetOpenUndoJournalErrForTest(nil)
+		bs.SetCheckpointWALErrForTest(nil)
+	})
+	bs.SetReplayUndoErrForTest(func(id int64) error {
+		if id == rbNode.NodeID {
+			return errors.New("injected undo replay failure")
+		}
+		return nil
+	})
 	bs.faultBeforeLocalBlobCommit = func(int64) error {
-		_ = os.Chmod(rbPath, 0o000) // Force immediate undo replay failure
 		return errors.New("db commit failed")
 	}
 	if _, _, err := bs.WriteLocalAt(ctx, rbNode.NodeID, []byte("XX"), 0, 2000); err == nil {
@@ -471,9 +484,7 @@ func TestLocalBlobZeroCopyTruncateJournalWALAndSnapshots(t *testing.T) {
 	if _, _, err := bs.WriteLocalAt(ctx, rbNode.NodeID, []byte("YY"), 0, 3000); err == nil {
 		t.Fatal("expected next write to fail while unresolved journal replay fails")
 	}
-	if err := os.Chmod(rbPath, 0o600); err != nil {
-		t.Fatalf("restore blob perms: %v", err)
-	}
+	bs.SetReplayUndoErrForTest(nil)
 	if _, _, err := bs.WriteLocalAt(ctx, rbNode.NodeID, []byte("ABC"), 0, 4000); err != nil {
 		t.Fatalf("WriteLocalAt after unblocking unresolved journal: %v", err)
 	}
@@ -541,22 +552,24 @@ func TestLocalBlobZeroCopyTruncateJournalWALAndSnapshots(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("seed io journal: %v", err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(ioJPath, 0o600) })
-	if err := os.Chmod(ioJPath, 0o000); err != nil {
-		t.Fatalf("chmod 0000 ioJPath: %v", err)
-	}
+	bs.SetOpenUndoJournalErrForTest(func(jPath string) error {
+		if jPath == ioJPath {
+			return syscall.EIO
+		}
+		return nil
+	})
 	if err := bs.Reconcile(ctx); err == nil {
 		t.Fatal("expected Reconcile error on unreadable journal")
 	}
 	if _, err := os.Lstat(ioJPath); err != nil {
 		t.Fatalf("expected unreadable journal preserved on I/O error: %v", err)
 	}
-	_ = os.Chmod(ioJPath, 0o600)
+	bs.SetOpenUndoJournalErrForTest(nil)
 	if err := os.WriteFile(filepath.Join(bs.journalsDir(), "99999.undo"), []byte("short"), 0o600); err != nil {
 		t.Fatalf("write truncated journal: %v", err)
 	}
 	if err := bs.Reconcile(ctx); err != nil {
-		t.Fatalf("Reconcile cleanup after restoring journal perms: %v", err)
+		t.Fatalf("Reconcile cleanup after clearing open journal fault: %v", err)
 	}
 	if entries, _ := os.ReadDir(bs.journalsDir()); len(entries) != 0 {
 		t.Fatalf("expected .journals clean, got %d entries", len(entries))
@@ -716,5 +729,130 @@ func TestOpenLocalBlobForUploadConcurrentWithReconcile(t *testing.T) {
 	close(errCh)
 	for workerErr := range errCh {
 		t.Fatalf("concurrent worker error: %v", workerErr)
+	}
+}
+
+func assertZeroUploadSnapshots(t *testing.T, bs *BlobStore) {
+	t.Helper()
+	entries, err := os.ReadDir(bs.uploadSnapshotsDir())
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReadDir upload snapshots: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected 0 files in .upload-snapshots/, got %d", len(entries))
+	}
+}
+
+func TestOpenLocalBlobForUploadDeletedAndSupersededNoLeak(t *testing.T) {
+	ctx := context.Background()
+	st, bs, _ := openTestBlobStore(t)
+
+	node, err := st.CreateLocalNode(ctx, RootNodeID, "noleak.bin", false, 1000, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode: %v", err)
+	}
+	_, cur, err := bs.WriteLocalAt(ctx, node.NodeID, []byte("snapshot-payload"), 0, 2000)
+	if err != nil {
+		t.Fatalf("WriteLocalAt: %v", err)
+	}
+
+	// 1. Deleted op returns ErrNotFound without creating any snapshot file.
+	op1, err := st.EnqueueOrCoalesceContentUpload(ctx, node.NodeID, 0)
+	if err != nil {
+		t.Fatalf("enqueue op1: %v", err)
+	}
+	if err := st.CompleteUploadOp(ctx, op1); err != nil {
+		t.Fatalf("CompleteUploadOp op1: %v", err)
+	}
+	if _, _, err := bs.OpenLocalBlobForUpload(ctx, node.NodeID, op1, cur.Generation); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deleted op OpenLocalBlobForUpload err = %v, want ErrNotFound", err)
+	}
+	assertZeroUploadSnapshots(t, bs)
+
+	// 2. Superseded op_generation in upload_queue returns ErrStaleNodeVersion without creating any file.
+	op2, err := st.EnqueueOrCoalesceContentUpload(ctx, node.NodeID, 0)
+	if err != nil {
+		t.Fatalf("enqueue op2: %v", err)
+	}
+	if _, err := st.writer.ExecContext(ctx, `UPDATE upload_queue SET op_generation = ? WHERE op_id = ?`, cur.Generation+1, op2); err != nil {
+		t.Fatalf("bump op2 generation: %v", err)
+	}
+	if _, _, err := bs.OpenLocalBlobForUpload(ctx, node.NodeID, op2, cur.Generation); !errors.Is(err, ErrStaleNodeVersion) {
+		t.Fatalf("superseded op OpenLocalBlobForUpload err = %v, want ErrStaleNodeVersion", err)
+	}
+	assertZeroUploadSnapshots(t, bs)
+
+	// 3. Op deleted concurrently after publish and before post-acquire verification cleans up immediately.
+	op3, err := st.EnqueueOrCoalesceContentUpload(ctx, node.NodeID, 0)
+	if err != nil {
+		t.Fatalf("enqueue op3: %v", err)
+	}
+	deletedMidOpen := false
+	bs.onSyncDir = func(dir string) {
+		if !deletedMidOpen && dir == bs.uploadSnapshotsDir() {
+			deletedMidOpen = true
+			_, _ = st.writer.ExecContext(ctx, `DELETE FROM upload_queue WHERE op_id = ?`, op3)
+		}
+	}
+	t.Cleanup(func() { bs.onSyncDir = nil })
+	if _, _, err := bs.OpenLocalBlobForUpload(ctx, node.NodeID, op3, cur.Generation); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("concurrently deleted op OpenLocalBlobForUpload err = %v, want ErrNotFound", err)
+	}
+	bs.onSyncDir = nil
+	if !deletedMidOpen {
+		t.Fatal("expected onSyncDir hook to trigger mid-publish deletion")
+	}
+	assertZeroUploadSnapshots(t, bs)
+}
+
+func TestSyncLocalBlobCompletesPendingWALJournalBarrier(t *testing.T) {
+	ctx := context.Background()
+	st, bs, _ := openTestBlobStore(t)
+	t.Cleanup(func() { bs.SetCheckpointWALErrForTest(nil) })
+
+	node, err := st.CreateLocalNode(ctx, RootNodeID, "fsync-barrier.bin", false, 1000, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode: %v", err)
+	}
+	if _, _, err := bs.WriteLocalAt(ctx, node.NodeID, bytes.Repeat([]byte("A"), 16*1024), 0, 2000); err != nil {
+		t.Fatalf("WriteLocalAt: %v", err)
+	}
+
+	cpErr := errors.New("injected wal checkpoint failure")
+	bs.SetCheckpointWALErrForTest(func() error { return cpErr })
+
+	if _, err := bs.TruncateLocal(ctx, node.NodeID, 0, 3000); err != nil {
+		t.Fatalf("TruncateLocal(0) with checkpoint fault: %v", err)
+	}
+	jPath := bs.undoJournalPath(node.NodeID)
+	origPath := bs.undoOrigPath(node.NodeID)
+	if _, err := os.Stat(jPath); err != nil {
+		t.Fatalf("expected .undo journal retained after checkpoint fault: %v", err)
+	}
+	if _, err := os.Stat(origPath); err != nil {
+		t.Fatalf("expected .orig backup retained after checkpoint fault: %v", err)
+	}
+
+	// SyncLocalBlob must fail and keep .undo/.orig intact while WAL checkpoint barrier fails.
+	if err := bs.SyncLocalBlob(ctx, node.NodeID); !errors.Is(err, cpErr) {
+		t.Fatalf("SyncLocalBlob during checkpoint fault err = %v, want %v", err, cpErr)
+	}
+	if _, err := os.Stat(jPath); err != nil {
+		t.Fatalf("expected .undo journal kept when SyncLocalBlob barrier fails: %v", err)
+	}
+	if _, err := os.Stat(origPath); err != nil {
+		t.Fatalf("expected .orig backup kept when SyncLocalBlob barrier fails: %v", err)
+	}
+
+	// Clearing the fault lets SyncLocalBlob complete the WAL barrier and clean .undo/.orig.
+	bs.SetCheckpointWALErrForTest(nil)
+	if err := bs.SyncLocalBlob(ctx, node.NodeID); err != nil {
+		t.Fatalf("SyncLocalBlob after clearing checkpoint fault: %v", err)
+	}
+	if _, err := os.Stat(jPath); !os.IsNotExist(err) {
+		t.Fatalf("expected .undo journal removed after SyncLocalBlob barrier success, err=%v", err)
+	}
+	if _, err := os.Stat(origPath); !os.IsNotExist(err) {
+		t.Fatalf("expected .orig backup removed after SyncLocalBlob barrier success, err=%v", err)
 	}
 }

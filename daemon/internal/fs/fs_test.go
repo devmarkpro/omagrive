@@ -788,6 +788,39 @@ func (a *atomicUploadNotifier) Notify() {
 	}
 }
 
+func seedFailedReleaseEnqueueRetry(
+	t *testing.T,
+	ctx context.Context,
+	st *store.Store,
+	blobs *store.BlobStore,
+	state *mountState,
+	name string,
+) (*DriveNode, store.Node) {
+	t.Helper()
+	node, err := st.CreateLocalNode(ctx, store.RootNodeID, name, false, 100, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode %s: %v", name, err)
+	}
+	if err := blobs.CreateEmptyDirtyBlob(ctx, node.NodeID); err != nil {
+		t.Fatalf("CreateEmptyDirtyBlob %s: %v", name, err)
+	}
+	d := newDriveNode(node.NodeID, state)
+	fh, _, errno := d.Open(ctx, syscall.O_WRONLY)
+	if errno != 0 {
+		t.Fatalf("Open O_WRONLY %s = %v", name, errno)
+	}
+	if _, errno := d.Write(ctx, fh, []byte("payload"), 0); errno != 0 {
+		t.Fatalf("Write %s = %v", name, errno)
+	}
+	if _, err := st.Writer().ExecContext(ctx, `CREATE TRIGGER fail_enqueue BEFORE INSERT ON upload_queue BEGIN SELECT RAISE(ABORT, 'transient busy'); END`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+	if errno := d.Release(ctx, fh); errno != 0 {
+		t.Fatalf("Release %s = %v", name, errno)
+	}
+	return d, node
+}
+
 func TestFSReleaseEnqueueRetryRecoversWithoutSecondWrite(t *testing.T) {
 	ctx := context.Background()
 	st, blobs, state := setupWritableUnitHarness(t, nil, nil, nil)
@@ -796,30 +829,7 @@ func TestFSReleaseEnqueueRetryRecoversWithoutSecondWrite(t *testing.T) {
 	state.enqueueRetryInterval = 15 * time.Millisecond
 	t.Cleanup(state.stop)
 
-	node, err := st.CreateLocalNode(ctx, store.RootNodeID, "retry-rel.txt", false, 100, false)
-	if err != nil {
-		t.Fatalf("CreateLocalNode: %v", err)
-	}
-	if err := blobs.CreateEmptyDirtyBlob(ctx, node.NodeID); err != nil {
-		t.Fatalf("CreateEmptyDirtyBlob: %v", err)
-	}
-
-	d := newDriveNode(node.NodeID, state)
-	fh, _, errno := d.Open(ctx, syscall.O_WRONLY)
-	if errno != 0 {
-		t.Fatalf("Open O_WRONLY = %v", errno)
-	}
-	if _, errno := d.Write(ctx, fh, []byte("payload"), 0); errno != 0 {
-		t.Fatalf("Write = %v", errno)
-	}
-
-	// Inject a transient enqueue failure during Release.
-	if _, err := st.Writer().ExecContext(ctx, `CREATE TRIGGER fail_enqueue BEFORE INSERT ON upload_queue BEGIN SELECT RAISE(ABORT, 'transient busy'); END`); err != nil {
-		t.Fatalf("create trigger: %v", err)
-	}
-	if errno := d.Release(ctx, fh); errno != 0 {
-		t.Fatalf("Release = %v", errno)
-	}
+	d, node := seedFailedReleaseEnqueueRetry(t, ctx, st, blobs, state, "retry-rel.txt")
 	if an.count.Load() != 0 || !state.hasPendingRetryNodes() {
 		t.Fatalf("expected failed enqueue retained for background retry: notif=%d pendingRetry=%v", an.count.Load(), state.hasPendingRetryNodes())
 	}
@@ -855,5 +865,70 @@ func TestFSReleaseEnqueueRetryRecoversWithoutSecondWrite(t *testing.T) {
 	_, blobMTime, exists, err := blobs.StatLocalBlob(node.NodeID)
 	if err != nil || !exists || blobMTime != 4242_000_000_000 {
 		t.Fatalf("StatLocalBlob after Setattr(mtime) = (mtime=%d exists=%v err=%v)", blobMTime, exists, err)
+	}
+}
+
+func TestMountedFSUnmountStopsRetryOnlyAfterSuccess(t *testing.T) {
+	ctx := context.Background()
+	st, blobs, state := setupWritableUnitHarness(t, nil, nil, nil)
+	an := &atomicUploadNotifier{ch: make(chan struct{}, 4)}
+	state.notifier = an
+	state.enqueueRetryInterval = 15 * time.Millisecond
+	t.Cleanup(state.stop)
+
+	_, _ = seedFailedReleaseEnqueueRetry(t, ctx, st, blobs, state, "unmount-retry.txt")
+
+	flushDone := make(chan struct{})
+	close(flushDone)
+	var unmountCalls atomic.Int32
+	m := &MountedFS{
+		mountpoint: t.TempDir(),
+		store:      st,
+		state:      state,
+		flushStop:  make(chan struct{}),
+		flushDone:  flushDone,
+		unmountFn: func(context.Context, string, *fuse.Server) error {
+			if unmountCalls.Add(1) == 1 {
+				return errors.New("simulated unmount failure")
+			}
+			return nil
+		},
+	}
+
+	if err := m.Unmount(ctx); err == nil {
+		t.Fatal("expected first Unmount to fail")
+	}
+	state.retryMu.Lock()
+	stoppedAfterFail := state.retryStopped
+	state.retryMu.Unlock()
+	if stoppedAfterFail {
+		t.Fatal("mountState retry worker stopped despite failed Unmount")
+	}
+
+	// Unblock enqueue and verify retry worker stayed active and recovered the pending dirty node.
+	if _, err := st.Writer().ExecContext(ctx, `DROP TRIGGER fail_enqueue`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+	select {
+	case <-an.ch:
+	case <-time.After(time.Second):
+		t.Fatalf("retry worker did not recover pending dirty node after failed Unmount (notif=%d)", an.count.Load())
+	}
+	if n, err := st.CountPendingUploads(ctx); err != nil || n != 1 || state.hasPendingRetryNodes() {
+		t.Fatalf("post-recovery queue=(%d, %v) pendingRetry=%v, want (1, nil, false)", n, err, state.hasPendingRetryNodes())
+	}
+
+	// Second Unmount succeeds and stops the retry worker cleanly.
+	if err := m.Unmount(ctx); err != nil {
+		t.Fatalf("second Unmount = %v, want nil", err)
+	}
+	state.retryMu.Lock()
+	stoppedAfterOK := state.retryStopped
+	state.retryMu.Unlock()
+	if !stoppedAfterOK {
+		t.Fatal("mountState retry worker not stopped after successful Unmount")
+	}
+	if err := m.Unmount(ctx); err != nil || unmountCalls.Load() != 2 {
+		t.Fatalf("idempotent third Unmount = (%v, calls=%d), want (nil, 2)", err, unmountCalls.Load())
 	}
 }

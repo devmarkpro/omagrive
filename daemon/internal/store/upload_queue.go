@@ -262,7 +262,7 @@ func (s *Store) EnqueueOrCoalesceContentUpload(ctx context.Context, nodeID int64
 
 	rows, err := tx.QueryContext(
 		ctx,
-		`SELECT op_id, op_type, resumable_uri, op_generation
+		`SELECT op_id, op_type, resumable_uri, op_generation, payload_json
 		FROM upload_queue
 		WHERE node_id = ? AND op_type IN ('create', 'update', 'utimens')
 		ORDER BY op_id DESC`,
@@ -272,22 +272,29 @@ func (s *Store) EnqueueOrCoalesceContentUpload(ctx context.Context, nodeID int64
 		return 0, fmt.Errorf("query existing upload ops for node %d: %w", nodeID, err)
 	}
 	preservedURI := ""
+	preservedPayload := "{}"
 	for rows.Next() {
 		var (
-			curOpID int64
-			curType string
-			curURI  string
-			curGen  int64
+			curOpID    int64
+			curType    string
+			curURI     string
+			curGen     int64
+			curPayload string
 		)
-		if scanErr := rows.Scan(&curOpID, &curType, &curURI, &curGen); scanErr != nil {
+		if scanErr := rows.Scan(&curOpID, &curType, &curURI, &curGen, &curPayload); scanErr != nil {
 			_ = rows.Close()
 			return 0, fmt.Errorf("scan existing upload op for node %d: %w", nodeID, scanErr)
 		}
 		if curType == UploadOpCreate || curType == UploadOpUpdate {
 			superseded = append(superseded, uploadSnapKey{opID: curOpID, gen: curGen})
 		}
-		if preservedURI == "" && curType == opType && curGen == node.Generation && curURI != "" {
-			preservedURI = curURI
+		if curType == opType && curGen == node.Generation {
+			if preservedURI == "" && curURI != "" {
+				preservedURI = curURI
+			}
+			if preservedPayload == "{}" && strings.TrimSpace(curPayload) != "" && strings.TrimSpace(curPayload) != "{}" {
+				preservedPayload = curPayload
+			}
 		}
 	}
 	if rowsErr := rows.Err(); rowsErr != nil {
@@ -318,7 +325,7 @@ func (s *Store) EnqueueOrCoalesceContentUpload(ctx context.Context, nodeID int64
 		NodeID:       &nid,
 		ResumableURI: preservedURI,
 		OpGeneration: node.Generation,
-		PayloadJSON:  "{}",
+		PayloadJSON:  preservedPayload,
 		CreatedAt:    nowNano,
 		RetryAfter:   retryAfter,
 	})
@@ -640,7 +647,7 @@ func resetOrDeleteSupersededUploadOpTx(ctx context.Context, tx *sql.Tx, nodeID, 
 	res, updErr := tx.ExecContext(
 		ctx,
 		`UPDATE upload_queue
-		SET resumable_uri = '', op_generation = ?, attempts = 0, last_error = '', retry_after = ?
+		SET resumable_uri = '', payload_json = '{}', op_generation = ?, attempts = 0, last_error = '', retry_after = ?
 		WHERE op_id = ?`,
 		newGen, nowNano, opID,
 	)
@@ -877,13 +884,15 @@ func (s *Store) ApplyUploadCreateResult(
 }
 
 // ApplyUploadUpdateResult atomically commits a completed "update" upload under
-// pinGate.acquireExclusive. If nodeID is missing/trashed or node.Generation != opGeneration,
-// it leaves dirty=1 intact, clears resumable_uri (or deletes the stale op when a
-// newer create/update op is already queued), and returns stale=true.
+// pinGate.acquireExclusive. If nodeID is missing/trashed, it deletes the stale op.
+// If node.Generation != opGeneration and uploadedDriveID matches node.DriveID, it
+// advances base/remote revision and MD5 (and clears remote_changed) so the newer
+// local generation uploads cleanly against the committed revision without false
+// conflict forks, while preserving dirty=1, size, mtime, generation, and local blob.
 func (s *Store) ApplyUploadUpdateResult(
 	ctx context.Context,
 	nodeID, opID, opGeneration int64,
-	revID, md5Hex string,
+	uploadedDriveID, revID, md5Hex string,
 	size, mtimeNano, uploadedSize, opMTime int64,
 ) (stale bool, err error) {
 	return s.withUploadCommitTx(ctx, "ApplyUploadUpdateResult", func(tx *sql.Tx) (bool, []uploadSnapKey, error) {
@@ -906,6 +915,25 @@ func (s *Store) ApplyUploadUpdateResult(
 
 		nowNano := time.Now().UnixNano()
 		if node.Generation != opGeneration {
+			if uploadedDriveID != "" && node.DriveID != nil && *node.DriveID == uploadedDriveID {
+				if _, updErr := tx.ExecContext(
+					ctx,
+					`UPDATE nodes SET
+						base_revision_id = CASE WHEN ? != '' THEN ? ELSE base_revision_id END,
+						base_md5 = CASE WHEN ? != '' THEN ? ELSE base_md5 END,
+						remote_revision_id = CASE WHEN ? != '' THEN ? ELSE remote_revision_id END,
+						remote_md5 = CASE WHEN ? != '' THEN ? ELSE remote_md5 END,
+						remote_changed = 0
+					WHERE node_id = ?`,
+					revID, revID,
+					md5Hex, md5Hex,
+					revID, revID,
+					md5Hex, md5Hex,
+					nodeID,
+				); updErr != nil {
+					return false, nil, fmt.Errorf("advance base lineage on superseded update node %d: %w", nodeID, updErr)
+				}
+			}
 			keys, resetErr := resetOrDeleteSupersededUploadOpTx(ctx, tx, nodeID, opID, UploadOpUpdate, node.Generation, nowNano)
 			if resetErr != nil {
 				return false, nil, resetErr

@@ -628,6 +628,14 @@ func newStatefulMockDriveTreeServer(t *testing.T, rootID string, items []mockDri
 			isUpdate := driveID != ""
 			if !isUpdate {
 				if reqMeta.ID != "" {
+					if _, exists := st.byID[reqMeta.ID]; exists {
+						st.mu.Unlock()
+						w.WriteHeader(http.StatusConflict)
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"error": map[string]any{"code": 409, "message": "File already exists"},
+						})
+						return
+					}
 					driveID = reqMeta.ID
 				} else {
 					driveID = fmt.Sprintf("drv-up-%d", st.nextID)
@@ -661,6 +669,17 @@ func newStatefulMockDriveTreeServer(t *testing.T, rootID string, items []mockDri
 				st.mu.Unlock()
 				w.WriteHeader(http.StatusPermanentRedirect)
 				return
+			}
+			if !sess.isUpdate {
+				if _, exists := st.byID[sess.driveID]; exists {
+					delete(st.sessions, r.URL.Path)
+					st.mu.Unlock()
+					w.WriteHeader(http.StatusConflict)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"error": map[string]any{"code": 409, "message": "File already exists"},
+					})
+					return
+				}
 			}
 			st.nextRev++
 			sum := md5.Sum(sess.buf) // #nosec G401 -- matches Google Drive v3 md5Checksum

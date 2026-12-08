@@ -23,20 +23,23 @@ import (
 )
 
 type recordedUploadServer struct {
-	mu          sync.Mutex
-	calls       []string
-	uploaded    []byte
-	sessionPath string
-	expireOnce  atomic.Bool
-	returnHost  string
-	doneOnProbe bool
-	force403    string
+	mu            sync.Mutex
+	calls         []string
+	uploaded      []byte
+	sessionPath   string
+	sessionFileID string
+	createdIDs    map[string]bool
+	expireOnce    atomic.Bool
+	returnHost    string
+	doneOnProbe   bool
+	force403      string
 }
 
 func newMockUploadServer(t *testing.T, totalSize int64) (*httptest.Server, *recordedUploadServer) {
 	t.Helper()
 	st := &recordedUploadServer{
 		sessionPath: "/upload/session-1",
+		createdIDs:  make(map[string]bool),
 	}
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -59,6 +62,23 @@ func newMockUploadServer(t *testing.T, totalSize int64) (*httptest.Server, *reco
 
 		// Resumable initiation: POST /upload/drive/v3/files or PATCH /upload/drive/v3/files/<id>
 		if (r.Method == http.MethodPost || r.Method == http.MethodPatch) && strings.HasPrefix(r.URL.Path, "/upload/drive/v3/files") {
+			if r.Method == http.MethodPost {
+				var initMeta map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&initMeta)
+				suppliedID, _ := initMeta["id"].(string)
+				st.mu.Lock()
+				if suppliedID != "" && st.createdIDs[suppliedID] {
+					st.mu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusConflict)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"error": map[string]any{"code": 409, "message": "File already exists"},
+					})
+					return
+				}
+				st.sessionFileID = suppliedID
+				st.mu.Unlock()
+			}
 			loc := srv.URL + st.sessionPath
 			if st.returnHost != "" {
 				loc = st.returnHost + st.sessionPath
@@ -129,6 +149,13 @@ func newMockUploadServer(t *testing.T, totalSize int64) (*httptest.Server, *reco
 				st.uploaded = append(st.uploaded, body...)
 			}
 			uploadedLen := int64(len(st.uploaded))
+			fileID := st.sessionFileID
+			if fileID == "" {
+				fileID = "drv-uploaded-1"
+			}
+			if uploadedLen >= totalSize {
+				st.createdIDs[fileID] = true
+			}
 			st.mu.Unlock()
 
 			if uploadedLen < totalSize {
@@ -139,12 +166,12 @@ func newMockUploadServer(t *testing.T, totalSize int64) (*httptest.Server, *reco
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id":             "drv-uploaded-1",
+				"id":             fileID,
 				"name":           "data.bin",
 				"size":           fmt.Sprintf("%d", uploadedLen),
 				"headRevisionId": "rev-u1",
 				"md5Checksum":    "md5u1",
-				"webViewLink":    "https://drive.google.com/file/d/drv-uploaded-1/view",
+				"webViewLink":    "https://drive.google.com/file/d/" + fileID + "/view",
 			})
 			return
 		}
@@ -235,6 +262,44 @@ func TestResumableCreateZeroBytesAndMultiChunk(t *testing.T) {
 		}
 		if len(st.calls) != 2 {
 			t.Fatalf("calls = %v, want 2 (init + 0-byte PUT)", st.calls)
+		}
+	})
+
+	t.Run("pregenerated_id_and_conflict", func(t *testing.T) {
+		payload := []byte("conflict-id-test")
+		srv, st := newMockUploadServer(t, int64(len(payload)))
+		cl := newTestDriveClient(t, ClientOptions{HTTPClient: srv.Client(), Endpoint: srv.URL})
+
+		for _, badID := range []string{" ", "../escape", "a/b"} {
+			if _, err := cl.CreateFileResumable(ctx, ResumableUploadRequest{
+				PreGeneratedID: badID,
+				Name:           "bad.bin",
+				Content:        bytes.NewReader(payload),
+				Size:           int64(len(payload)),
+			}); err == nil {
+				t.Fatalf("expected invalid PreGeneratedID %q rejected", badID)
+			}
+		}
+		if len(st.calls) != 0 {
+			t.Fatalf("expected 0 HTTP calls for invalid PreGeneratedID, got %v", st.calls)
+		}
+
+		meta, err := cl.CreateFileResumable(ctx, ResumableUploadRequest{
+			PreGeneratedID: "pregen-file-99",
+			Name:           "conflict.bin",
+			Content:        bytes.NewReader(payload),
+			Size:           int64(len(payload)),
+		})
+		if err != nil || meta.ID != "pregen-file-99" {
+			t.Fatalf("CreateFileResumable PreGeneratedID = (%+v, %v)", meta, err)
+		}
+		if _, dupErr := cl.CreateFileResumable(ctx, ResumableUploadRequest{
+			PreGeneratedID: "pregen-file-99",
+			Name:           "conflict.bin",
+			Content:        bytes.NewReader(payload),
+			Size:           int64(len(payload)),
+		}); !errors.Is(dupErr, ErrConflict) {
+			t.Fatalf("duplicate PreGeneratedID err = %v, want ErrConflict", dupErr)
 		}
 	})
 }

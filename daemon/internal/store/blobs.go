@@ -74,6 +74,11 @@ type BlobStore struct {
 	pendingPruneSnaps map[uploadSnapKey]struct{}
 
 	// Test-only hooks for crash-ordering, checkpoint, write-failure, and directory-fsync verification (INV-STORE-01, INV-DATA-04).
+	faultMu                             sync.Mutex
+	faultOpenUndoJournalErr             func(jPath string) error
+	faultReplayUndoErr                  func(nodeID int64) error
+	faultCheckpointWALErr               func() error
+	faultApplyConflictErr               func() error
 	faultBeforeCommit                   func(nodeID, chunkIndex int64) error
 	faultBeforePunchFallocate           func(nodeID, chunkIndex int64) error
 	faultBeforeCleanOverwriteCheckpoint func(nodeID, chunkIndex int64) error
@@ -86,6 +91,38 @@ type BlobStore struct {
 	writeAtFn                           func(f *os.File, data []byte, offset int64) error
 	onSyncDir                           func(dir string)
 	onSyncDirErr                        func(dir string) error
+}
+
+// SetOpenUndoJournalErrForTest registers a thread-safe fault hook invoked inside
+// inspectUndoJournal before opening an undo journal file.
+func (b *BlobStore) SetOpenUndoJournalErrForTest(fn func(jPath string) error) {
+	b.faultMu.Lock()
+	b.faultOpenUndoJournalErr = fn
+	b.faultMu.Unlock()
+}
+
+// SetReplayUndoErrForTest registers a thread-safe fault hook invoked inside
+// replayUndoJournalFile before replaying an undo journal onto the blob.
+func (b *BlobStore) SetReplayUndoErrForTest(fn func(nodeID int64) error) {
+	b.faultMu.Lock()
+	b.faultReplayUndoErr = fn
+	b.faultMu.Unlock()
+}
+
+// SetCheckpointWALErrForTest registers a thread-safe fault hook invoked inside
+// checkpointJournalWALLocked before checkpointing the SQLite WAL for undo journals.
+func (b *BlobStore) SetCheckpointWALErrForTest(fn func() error) {
+	b.faultMu.Lock()
+	b.faultCheckpointWALErr = fn
+	b.faultMu.Unlock()
+}
+
+// SetApplyConflictErrForTest registers a thread-safe fault hook invoked inside
+// ApplyUploadConflictResult before beginning the SQLite commit transaction.
+func (b *BlobStore) SetApplyConflictErrForTest(fn func() error) {
+	b.faultMu.Lock()
+	b.faultApplyConflictErr = fn
+	b.faultMu.Unlock()
 }
 
 // SetWriteFailureHookForTest registers an optional hook invoked inside writeChunk
@@ -923,7 +960,8 @@ func (b *BlobStore) ReadLocalDirtyAt(ctx context.Context, nodeID int64, dst []by
 	return n, nil
 }
 
-// SyncLocalBlob fsyncs an existing regular local blob file under lockNode.
+// SyncLocalBlob fsyncs an existing regular local blob file under lockNode and
+// completes any pending undo-journal WAL durability barrier before returning.
 func (b *BlobStore) SyncLocalBlob(ctx context.Context, nodeID int64) error {
 	if err := validateLocalBlobContext(ctx, nodeID); err != nil {
 		return err
@@ -931,7 +969,20 @@ func (b *BlobStore) SyncLocalBlob(ctx context.Context, nodeID int64) error {
 	unlock := b.lockNode(nodeID)
 	defer unlock()
 
-	return b.syncExistingBlobLocked(nodeID)
+	if err := b.store.pinGate.acquireShared(ctx); err != nil {
+		return err
+	}
+	defer b.store.pinGate.releaseShared()
+
+	if err := b.syncExistingBlobLocked(nodeID); err != nil {
+		return err
+	}
+	if _, lErr := os.Lstat(b.undoJournalPath(nodeID)); lErr == nil {
+		return b.resolveOutstandingUndoJournalLocked(ctx, nodeID)
+	} else if !errors.Is(lErr, os.ErrNotExist) {
+		return fmt.Errorf("lstat undo journal for node %d: %w", nodeID, lErr)
+	}
+	return nil
 }
 
 func (b *BlobStore) syncExistingBlobLocked(nodeID int64) error {
@@ -1140,8 +1191,10 @@ func (b *BlobStore) acquireUploadSnapshot(f *os.File, key uploadSnapKey, snapPat
 	if b.activeSnaps == nil {
 		b.activeSnaps = make(map[uploadSnapKey]int)
 	}
+	if b.activeSnaps[key] == 0 {
+		delete(b.pendingPruneSnaps, key)
+	}
 	b.activeSnaps[key]++
-	delete(b.pendingPruneSnaps, key)
 	b.snapMu.Unlock()
 	return &UploadSnapshot{
 		file:     f,
@@ -1154,7 +1207,10 @@ func (b *BlobStore) acquireUploadSnapshot(f *os.File, key uploadSnapKey, snapPat
 func (b *BlobStore) releaseUploadSnapshot(key uploadSnapKey, snapPath string) {
 	b.reconcileMu.RLock()
 	defer b.reconcileMu.RUnlock()
+	b.releaseUploadSnapshotLocked(key, snapPath)
+}
 
+func (b *BlobStore) releaseUploadSnapshotLocked(key uploadSnapKey, snapPath string) {
 	b.snapMu.Lock()
 	if cur := b.activeSnaps[key]; cur <= 1 {
 		delete(b.activeSnaps, key)
@@ -1227,6 +1283,47 @@ func (b *BlobStore) retireUploadSnapshots(keys []uploadSnapKey) {
 	}
 }
 
+func (b *BlobStore) verifyUploadOpGenerationLocked(ctx context.Context, nodeID, opID, expectedGen int64) error {
+	var rowGen int64
+	err := b.store.writer.QueryRowContext(
+		ctx,
+		`SELECT op_generation FROM upload_queue WHERE op_id = ? AND node_id = ? AND op_type IN ('create', 'update')`,
+		opID, nodeID,
+	).Scan(&rowGen)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: upload op %d for node %d", ErrNotFound, opID, nodeID)
+	}
+	if err != nil {
+		return fmt.Errorf("verify upload op %d for node %d: %w", opID, nodeID, err)
+	}
+	if rowGen != expectedGen {
+		return fmt.Errorf("%w: upload op %d generation %d != expected %d", ErrStaleNodeVersion, opID, rowGen, expectedGen)
+	}
+	return nil
+}
+
+func (b *BlobStore) finishAcquireUploadSnapshotLocked(
+	ctx context.Context,
+	f *os.File,
+	nodeID, opID, expectedGen, size int64,
+	snapPath string,
+) (*UploadSnapshot, int64, error) {
+	key := uploadSnapKey{opID: opID, gen: expectedGen}
+	snap := b.acquireUploadSnapshot(f, key, snapPath)
+	if vErr := b.verifyUploadOpGenerationLocked(ctx, nodeID, opID, expectedGen); vErr != nil {
+		if errors.Is(vErr, ErrNotFound) || errors.Is(vErr, ErrStaleNodeVersion) {
+			b.tryDeferSnapshotPrune(key)
+		}
+		// Close without re-acquiring reconcileMu.RLock because caller holds lockNode.
+		snap.closeOnce.Do(func() {
+			_ = f.Close()
+			b.releaseUploadSnapshotLocked(key, snapPath)
+		})
+		return nil, 0, vErr
+	}
+	return snap, size, nil
+}
+
 // OpenLocalBlobForUpload binds an upload operation (opID, expectedGen) to an
 // immutable snapshot under .upload-snapshots/op-<opID>-g<gen> (CR threads 5, 7)
 // and returns a refcounted UploadSnapshot alongside its verified size.
@@ -1254,16 +1351,18 @@ func (b *BlobStore) OpenLocalBlobForUpload(ctx context.Context, nodeID, opID, ex
 	if node.Generation != expectedGen {
 		return nil, 0, fmt.Errorf("%w: node %d generation %d != op generation %d", ErrStaleNodeVersion, nodeID, node.Generation, expectedGen)
 	}
+	if err := b.verifyUploadOpGenerationLocked(ctx, nodeID, opID, expectedGen); err != nil {
+		return nil, 0, err
+	}
 
 	snapDir := b.uploadSnapshotsDir()
 	if err := ensurePrivateDir(snapDir); err != nil {
 		return nil, 0, err
 	}
 	snapPath := b.uploadSnapshotPath(opID, expectedGen)
-	key := uploadSnapKey{opID: opID, gen: expectedGen}
 	if existing, info, sErr := openBlobFile(snapPath, os.O_RDONLY, 0); sErr == nil {
 		if info.Size() == node.Size {
-			return b.acquireUploadSnapshot(existing, key, snapPath), info.Size(), nil
+			return b.finishAcquireUploadSnapshotLocked(ctx, existing, nodeID, opID, expectedGen, info.Size(), snapPath)
 		}
 		_ = existing.Close()
 		_ = os.Remove(snapPath)
@@ -1312,9 +1411,14 @@ func (b *BlobStore) OpenLocalBlobForUpload(ctx context.Context, nodeID, opID, ex
 
 	snapF, snapInfo, err := openBlobFile(snapPath, os.O_RDONLY, 0)
 	if err != nil {
+		if os.IsNotExist(err) {
+			if vErr := b.verifyUploadOpGenerationLocked(ctx, nodeID, opID, expectedGen); vErr != nil {
+				return nil, 0, vErr
+			}
+		}
 		return nil, 0, fmt.Errorf("reopen upload snapshot for op %d: %w", opID, err)
 	}
-	return b.acquireUploadSnapshot(snapF, key, snapPath), snapInfo.Size(), nil
+	return b.finishAcquireUploadSnapshotLocked(ctx, snapF, nodeID, opID, expectedGen, snapInfo.Size(), snapPath)
 }
 
 // RemoveUploadSnapshots removes inactive snapshot files created for opID and
@@ -1367,6 +1471,7 @@ func (b *BlobStore) ApplyUploadConflictResult(
 	nodeID, opID, opGeneration int64,
 	remoteMeta, conflictMeta RemoteFileMeta,
 	conflictName string,
+	opMTime int64,
 ) (superseded bool, err error) {
 	if err := validateLocalBlobContext(ctx, nodeID); err != nil {
 		return false, err
@@ -1395,6 +1500,15 @@ func (b *BlobStore) ApplyUploadConflictResult(
 
 	if err := b.resolveOutstandingUndoJournalLocked(ctx, nodeID); err != nil {
 		return false, err
+	}
+
+	b.faultMu.Lock()
+	applyFault := b.faultApplyConflictErr
+	b.faultMu.Unlock()
+	if applyFault != nil {
+		if fErr := applyFault(); fErr != nil {
+			return false, fErr
+		}
 	}
 
 	tx, err := b.store.writer.BeginTx(ctx, nil)
@@ -1519,16 +1633,13 @@ func (b *BlobStore) ApplyUploadConflictResult(
 	if cMime == "" {
 		cMime = node.MimeType
 	}
-	cMTime := conflictMeta.ModifiedTimeUnixNano
-	if cMTime <= 0 {
-		cMTime = node.MTime
-	}
-	if _, insErr := insertNodeRowTx(ctx, tx, Node{
+	effectiveConflictMTime, needUtimens := resolveUploadCommitMTime(node.MTime, conflictMeta.ModifiedTimeUnixNano, opMTime)
+	conflictNodeID, insErr := insertNodeRowTx(ctx, tx, Node{
 		ParentID:         &parentID,
 		DriveName:        cDriveName,
 		MimeType:         cMime,
 		Size:             conflictMeta.Size,
-		MTime:            cMTime,
+		MTime:            effectiveConflictMTime,
 		CanEdit:          true,
 		CanDownload:      true,
 		CanTrash:         true,
@@ -1540,8 +1651,22 @@ func (b *BlobStore) ApplyUploadConflictResult(
 		Dirty:            false,
 		Generation:       1,
 		Trashed:          false,
-	}, conflictMeta.ID, uniqueLocal, 1); insErr != nil {
+	}, conflictMeta.ID, uniqueLocal, 1)
+	if insErr != nil {
 		return false, fmt.Errorf("insert conflict fork %q: %w", uniqueLocal, insErr)
+	}
+
+	if needUtimens {
+		cid := conflictNodeID
+		if _, uErr := insertUploadOpTx(ctx, tx, UploadOp{
+			OpType:      UploadOpUtimens,
+			NodeID:      &cid,
+			PayloadJSON: fmt.Sprintf(`{"mtime":%d}`, effectiveConflictMTime),
+			CreatedAt:   nowNano,
+			RetryAfter:  nowNano,
+		}); uErr != nil {
+			return false, uErr
+		}
 	}
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM upload_queue WHERE op_id = ?`, opID); err != nil {
@@ -1683,6 +1808,14 @@ func (b *BlobStore) writeUndoJournalLocked(jPath string, blobFile *os.File, hdr 
 }
 
 func (b *BlobStore) inspectUndoJournal(jPath string, nodeID int64) (hdr undoJournalHeader, shouldResolve, corrupt bool, err error) {
+	b.faultMu.Lock()
+	openFault := b.faultOpenUndoJournalErr
+	b.faultMu.Unlock()
+	if openFault != nil {
+		if fErr := openFault(jPath); fErr != nil {
+			return undoJournalHeader{}, false, false, fmt.Errorf("open undo journal %s: %w", jPath, fErr)
+		}
+	}
 	jf, jInfo, oErr := openBlobFile(jPath, os.O_RDONLY, 0)
 	if oErr != nil {
 		if errors.Is(oErr, os.ErrNotExist) {
@@ -1709,6 +1842,18 @@ func (b *BlobStore) inspectUndoJournal(jPath string, nodeID int64) (hdr undoJour
 	return decoded, true, false, nil
 }
 
+func (b *BlobStore) checkpointJournalWALLocked(ctx context.Context) error {
+	b.faultMu.Lock()
+	cpFault := b.faultCheckpointWALErr
+	b.faultMu.Unlock()
+	if cpFault != nil {
+		if err := cpFault(); err != nil {
+			return err
+		}
+	}
+	return checkpointWALFull(ctx, b.store.writer)
+}
+
 func (b *BlobStore) cleanupJournalFilesLocked(nodeID int64, jPath string) error {
 	origPath := b.undoOrigPath(nodeID)
 	if rmErr := os.Remove(origPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
@@ -1724,7 +1869,7 @@ func (b *BlobStore) cleanupCommittedJournalLocked(ctx context.Context, nodeID in
 	if journalPath == "" {
 		return
 	}
-	if cpErr := checkpointWALFull(ctx, b.store.writer); cpErr != nil {
+	if cpErr := b.checkpointJournalWALLocked(ctx); cpErr != nil {
 		// CR thread 5: keep .undo/.orig intact until WAL checkpoint succeeds.
 		return
 	}
@@ -1769,7 +1914,7 @@ func (b *BlobStore) resolveUndoJournalPathLocked(ctx context.Context, nodeID int
 		if repErr := b.replayUndoJournalFile(jPath, nodeID, hdr); repErr != nil {
 			return false, repErr
 		}
-	} else if cpErr := checkpointWALFull(ctx, b.store.writer); cpErr != nil {
+	} else if cpErr := b.checkpointJournalWALLocked(ctx); cpErr != nil {
 		return false, cpErr
 	}
 
@@ -1804,6 +1949,14 @@ func (b *BlobStore) replayAndRemoveUndoJournalLocked(jPath string, nodeID int64,
 }
 
 func (b *BlobStore) replayUndoJournalFile(jPath string, nodeID int64, hdr undoJournalHeader) error {
+	b.faultMu.Lock()
+	replayFault := b.faultReplayUndoErr
+	b.faultMu.Unlock()
+	if replayFault != nil {
+		if fErr := replayFault(nodeID); fErr != nil {
+			return fmt.Errorf("replay undo journal for node %d: %w", nodeID, fErr)
+		}
+	}
 	blobPath, err := b.blobPath(nodeID)
 	if err != nil {
 		return err

@@ -40,16 +40,17 @@ var (
 // ResumableUploadRequest describes either a new resumable file upload or a
 // content overwrite against an existing Drive file ID.
 type ResumableUploadRequest struct {
-	ParentDriveID string
-	DriveID       string
-	Name          string
-	MimeType      string
-	ModifiedTime  int64
-	Content       io.ReadSeeker
-	Size          int64
-	ExistingURI   string
-	ChunkSize     int64
-	OnURI         func(uri string) error
+	ParentDriveID  string
+	DriveID        string
+	PreGeneratedID string
+	Name           string
+	MimeType       string
+	ModifiedTime   int64
+	Content        io.ReadSeeker
+	Size           int64
+	ExistingURI    string
+	ChunkSize      int64
+	OnURI          func(uri string) error
 }
 
 // MetadataPatch specifies metadata fields to update atomically via files.update (INV-DATA-01).
@@ -311,6 +312,13 @@ func (c *Client) CreateFileResumable(ctx context.Context, req ResumableUploadReq
 	meta := map[string]any{
 		"name":    req.Name,
 		"parents": []string{parent},
+	}
+	if req.PreGeneratedID != "" {
+		cleanPregenID, err := validateDriveIDArg("create file resumable", req.PreGeneratedID)
+		if err != nil {
+			return FileMeta{}, err
+		}
+		meta["id"] = cleanPregenID
 	}
 	if req.MimeType != "" {
 		meta["mimeType"] = req.MimeType

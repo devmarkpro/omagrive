@@ -150,8 +150,11 @@ func TestUploadQueueCoalesceAndParentOrdering(t *testing.T) {
 	if err := st.UpdateUploadResumableURI(ctx, op1, "https://www.googleapis.com/upload/drive/v3/files?upload_id=u1"); err != nil {
 		t.Fatalf("UpdateUploadResumableURI: %v", err)
 	}
+	if err := st.UpdateUploadPayloadJSON(ctx, op1, `{"conflict_id":"c1","conflict_gen":1}`); err != nil {
+		t.Fatalf("UpdateUploadPayloadJSON: %v", err)
+	}
 
-	// Same generation coalesces and keeps resumable URI.
+	// Same generation coalesces and keeps resumable URI and payload_json.
 	op2, err := st.EnqueueOrCoalesceContentUpload(ctx, childFile.NodeID, 0)
 	if err != nil {
 		t.Fatalf("EnqueueOrCoalesceContentUpload op2: %v", err)
@@ -163,11 +166,11 @@ func TestUploadQueueCoalesceAndParentOrdering(t *testing.T) {
 	if len(pending) != 2 {
 		t.Fatalf("pending len = %d, want 2", len(pending))
 	}
-	if pending[1].OpID != op2 || pending[1].ResumableURI == "" {
-		t.Fatalf("expected preserved resumable URI on same generation, got %+v", pending[1])
+	if pending[1].OpID != op2 || pending[1].ResumableURI == "" || pending[1].PayloadJSON != `{"conflict_id":"c1","conflict_gen":1}` {
+		t.Fatalf("expected preserved resumable URI and payload_json on same generation, got %+v", pending[1])
 	}
 
-	// Bump generation and coalesce -> resumable URI must be cleared.
+	// Bump generation and coalesce -> resumable URI and payload_json must be cleared.
 	if _, err := st.writer.ExecContext(ctx, `UPDATE nodes SET generation = generation + 1 WHERE node_id = ?`, childFile.NodeID); err != nil {
 		t.Fatalf("bump gen: %v", err)
 	}
@@ -186,7 +189,7 @@ func TestUploadQueueCoalesceAndParentOrdering(t *testing.T) {
 		t.Fatalf("ready ops = %+v, want only parentDir %d", ready, parentDir.NodeID)
 	}
 
-	// Complete parent folder creation -> child becomes ready with cleared resumable URI.
+	// Complete parent folder creation -> child becomes ready with cleared resumable URI and payload_json.
 	superseded, err := st.ApplyUploadCreateResult(ctx, parentDir.NodeID, ready[0].OpID, parentDir.Generation, "drv-parent", "", "", "https://drive.google.com/parent", 0, 1000, 0, 1000, true)
 	if err != nil || superseded {
 		t.Fatalf("ApplyUploadCreateResult parent: superseded=%v err=%v", superseded, err)
@@ -195,8 +198,8 @@ func TestUploadQueueCoalesceAndParentOrdering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListReadyUploadOps after parent: %v", err)
 	}
-	if len(ready) != 1 || ready[0].OpID != op3 || ready[0].ResumableURI != "" || ready[0].OpType != UploadOpCreate {
-		t.Fatalf("ready child = %+v, want op3 with cleared resumable URI", ready)
+	if len(ready) != 1 || ready[0].OpID != op3 || ready[0].ResumableURI != "" || ready[0].PayloadJSON != "{}" || ready[0].OpType != UploadOpCreate {
+		t.Fatalf("ready child = %+v, want op3 with cleared resumable URI and payload_json", ready)
 	}
 }
 
@@ -238,24 +241,27 @@ func TestApplyUploadResultsAndSupersede(t *testing.T) {
 	if err := st.UpdateUploadResumableURI(ctx, upOp, "https://www.googleapis.com/upload/drive/v3/files/drv-f1?upload_id=abc"); err != nil {
 		t.Fatalf("set resumable URI: %v", err)
 	}
+	if err := st.UpdateUploadPayloadJSON(ctx, upOp, `{"conflict_id":"stale-c","conflict_gen":2}`); err != nil {
+		t.Fatalf("set stale conflict payload: %v", err)
+	}
 	// Concurrent local write increments generation while upload was in flight.
 	if _, err := st.writer.ExecContext(ctx, `UPDATE nodes SET generation = generation + 1 WHERE node_id = ?`, f1.NodeID); err != nil {
 		t.Fatalf("concurrent gen bump: %v", err)
 	}
-	stale, err := st.ApplyUploadUpdateResult(ctx, f1.NodeID, upOp, 2, "rev2", "md5rev2", 4096, 3333, 4096, 2222)
+	stale, err := st.ApplyUploadUpdateResult(ctx, f1.NodeID, upOp, 2, "drv-f1", "rev2", "md5rev2", 4096, 3333, 4096, 2222)
 	if err != nil || !stale {
 		t.Fatalf("ApplyUploadUpdateResult stale=%v err=%v, want stale=true", stale, err)
 	}
 	gotF1 = mustGetNode(t, st, ctx, f1.NodeID)
-	if !gotF1.Dirty || gotF1.Generation != 3 {
-		t.Fatalf("f1 after stale update = %+v, want dirty=true gen=3", gotF1)
+	if !gotF1.Dirty || gotF1.Generation != 3 || gotF1.BaseRevisionID != "rev2" || gotF1.BaseMD5 != "md5rev2" || gotF1.RemoteRevisionID != "rev2" || gotF1.RemoteMD5 != "md5rev2" || gotF1.RemoteChanged {
+		t.Fatalf("f1 after stale update = %+v, want dirty=true gen=3 base/remote=rev2/md5rev2", gotF1)
 	}
 	pending, err := st.ListPendingUploadOps(ctx)
-	if err != nil || len(pending) != 1 || pending[0].OpGeneration != 3 || pending[0].ResumableURI != "" {
-		t.Fatalf("pending after stale update = %+v, want refreshed gen=3 op with cleared URI", pending)
+	if err != nil || len(pending) != 1 || pending[0].OpGeneration != 3 || pending[0].ResumableURI != "" || pending[0].PayloadJSON != "{}" {
+		t.Fatalf("pending after stale update = %+v, want refreshed gen=3 op with cleared URI and payload_json", pending)
 	}
 	// Complete matching generation update.
-	stale, err = st.ApplyUploadUpdateResult(ctx, f1.NodeID, pending[0].OpID, 3, "rev3", "md5rev3", 1024, 4444, 1024, gotF1.MTime)
+	stale, err = st.ApplyUploadUpdateResult(ctx, f1.NodeID, pending[0].OpID, 3, "drv-f1", "rev3", "md5rev3", 1024, 4444, 1024, gotF1.MTime)
 	if err != nil || stale {
 		t.Fatalf("ApplyUploadUpdateResult matching: stale=%v err=%v", stale, err)
 	}

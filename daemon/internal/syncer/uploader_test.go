@@ -1072,3 +1072,225 @@ func TestUploaderRemoteConflictForkAndRefresh(t *testing.T) {
 		t.Fatalf("expected all conflict/trash ops drained, pending=%d err=%v", cnt, err)
 	}
 }
+
+func TestUploaderConflictUtimensSupersededLineageAndIdempotentRecovery(t *testing.T) {
+	ctx := context.Background()
+	curNow := time.Date(2099, 6, 15, 11, 22, 0, 0, time.UTC)
+
+	dw := &mockDriveWriter{}
+	st, blobs, u, _ := setupUploaderHarness(t, dw, func(o *UploaderOptions) {
+		o.Now = func() time.Time { return curNow }
+	})
+	rootID := store.RootNodeID
+
+	// 1. Concurrent utimens(T2) during conflict upload (T1) preserves T2 on conflict copy & queues PATCH.
+	nodeU, err := st.UpsertNode(ctx, store.Node{
+		ParentID: &rootID, DriveID: strPtr("drv-cu"), DriveName: "note.txt", MimeType: "text/plain",
+		BaseRevisionID: "r1", BaseMD5: "m1", RemoteRevisionID: "r1", RemoteMD5: "m1",
+		Size: 4, MTime: 1000, CanEdit: true, CanDownload: true, CanTrash: true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode nodeU: %v", err)
+	}
+	if err := blobs.WriteChunk(ctx, nodeU.NodeID, 0, []byte("seed")); err != nil {
+		t.Fatalf("WriteChunk nodeU: %v", err)
+	}
+	if _, _, err := blobs.WriteLocalAt(ctx, nodeU.NodeID, []byte("local-T1"), 0, 1000); err != nil {
+		t.Fatalf("WriteLocalAt nodeU: %v", err)
+	}
+	if _, err := st.EnqueueOrCoalesceContentUpload(ctx, nodeU.NodeID, 0); err != nil {
+		t.Fatalf("enqueue nodeU: %v", err)
+	}
+	dw.getMetaFn = func(_ context.Context, id string) (drive.FileMeta, error) {
+		if id == "drv-cu" {
+			return drive.FileMeta{ID: id, Name: "note.txt", HeadRevisionID: "r-remote", MD5Checksum: "m-remote", Size: 12, ModifiedTimeUnixNano: 1500}, nil
+		}
+		return drive.FileMeta{ID: id}, nil
+	}
+	const wantMTimeT2 int64 = 99887766
+	dw.createFn = func(opCtx context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error) {
+		if _, uErr := blobs.UpdateNodeMTimeSynced(opCtx, nodeU.NodeID, wantMTimeT2, false); uErr != nil {
+			t.Fatalf("concurrent UpdateNodeMTimeSynced(T2): %v", uErr)
+		}
+		return drive.FileMeta{
+			ID: "drv-cu-fork", Name: req.Name, Size: req.Size,
+			HeadRevisionID: "rc1", MD5Checksum: "mc1", ModifiedTimeUnixNano: 1000,
+		}, nil
+	}
+	var forkPatchMTime int64
+	dw.patchFn = func(_ context.Context, id string, patch drive.MetadataPatch) (drive.FileMeta, error) {
+		if id == "drv-cu-fork" && patch.ModifiedTime != nil {
+			forkPatchMTime = *patch.ModifiedTime
+		}
+		return drive.FileMeta{ID: id}, nil
+	}
+	u.step(ctx) // Runs conflict upload -> queues UploadOpUtimens on conflict copy.
+	forkCopy, err := st.GetByDriveID(ctx, "drv-cu-fork")
+	if err != nil || forkCopy.MTime != wantMTimeT2 {
+		t.Fatalf("expected conflict copy node mtime=%d, got (%+v, %v)", wantMTimeT2, forkCopy, err)
+	}
+	u.step(ctx) // Drains queued UploadOpUtimens for drv-cu-fork.
+	if forkPatchMTime != wantMTimeT2 {
+		t.Fatalf("expected conflict copy Drive utimens PATCH %d, got %d", wantMTimeT2, forkPatchMTime)
+	}
+
+	// 2. Superseded same-lineage update advances base revision/MD5 so G2 uploads to original without self-conflict.
+	nodeL, err := st.UpsertNode(ctx, store.Node{
+		ParentID: &rootID, DriveID: strPtr("drv-lin"), DriveName: "lin.txt",
+		BaseRevisionID: "r1", BaseMD5: "m1", RemoteRevisionID: "r1", RemoteMD5: "m1",
+		Size: 4, MTime: 100, CanEdit: true, CanDownload: true, CanTrash: true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode nodeL: %v", err)
+	}
+	if err := blobs.WriteChunk(ctx, nodeL.NodeID, 0, []byte("seed")); err != nil {
+		t.Fatalf("WriteChunk nodeL: %v", err)
+	}
+	if _, _, err := blobs.WriteLocalAt(ctx, nodeL.NodeID, []byte("GEN1"), 0, 200); err != nil {
+		t.Fatalf("WriteLocalAt GEN1: %v", err)
+	}
+	if _, err := st.EnqueueOrCoalesceContentUpload(ctx, nodeL.NodeID, 0); err != nil {
+		t.Fatalf("enqueue GEN1: %v", err)
+	}
+	remoteHead := "r1"
+	remoteMD5 := "m1"
+	var lineageCreates, lineageUpdates atomic.Int32
+	dw.getMetaFn = func(_ context.Context, id string) (drive.FileMeta, error) {
+		if id == "drv-lin" {
+			return drive.FileMeta{ID: id, Name: "lin.txt", HeadRevisionID: remoteHead, MD5Checksum: remoteMD5, Size: 8}, nil
+		}
+		dw.mu.Lock()
+		m, ok := dw.files[id]
+		dw.mu.Unlock()
+		if ok {
+			return m, nil
+		}
+		return drive.FileMeta{ID: id}, nil
+	}
+	dw.createFn = func(_ context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error) {
+		lineageCreates.Add(1)
+		return drive.FileMeta{ID: "drv-lin-fork", Name: req.Name, Size: req.Size, HeadRevisionID: "rf", MD5Checksum: "mf"}, nil
+	}
+	var linAttempt atomic.Int32
+	dw.updateFn = func(opCtx context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error) {
+		lineageUpdates.Add(1)
+		cur := linAttempt.Add(1)
+		if cur == 1 {
+			if _, _, wErr := blobs.WriteLocalAt(opCtx, nodeL.NodeID, []byte("GEN2-DATA"), 0, 300); wErr != nil {
+				t.Fatalf("concurrent write GEN2: %v", wErr)
+			}
+			remoteHead, remoteMD5 = "r2", "m2"
+			return drive.FileMeta{ID: "drv-lin", Size: req.Size, HeadRevisionID: "r2", MD5Checksum: "m2"}, nil
+		}
+		remoteHead, remoteMD5 = "r3", "m3"
+		return drive.FileMeta{ID: "drv-lin", Size: req.Size, HeadRevisionID: "r3", MD5Checksum: "m3"}, nil
+	}
+	u.step(ctx) // Attempt 1 superseded by GEN2 -> advances base_revision_id=r2, base_md5=m2 while keeping GEN2 dirty.
+	midL, _ := st.GetNode(ctx, nodeL.NodeID)
+	if !midL.Dirty || midL.BaseRevisionID != "r2" || midL.BaseMD5 != "m2" || midL.Size != int64(len("GEN2-DATA")) {
+		t.Fatalf("expected superseded GEN2 base advanced to (r2, m2) with local edit kept, got %+v", midL)
+	}
+	u.step(ctx) // GEN2 compares r2 vs r2 -> normal update to r3 without conflict fork.
+	afterL, _ := st.GetNode(ctx, nodeL.NodeID)
+	if afterL.Dirty || afterL.BaseRevisionID != "r3" || lineageCreates.Load() != 0 || lineageUpdates.Load() != 2 {
+		t.Fatalf("expected clean G2 upload after lineage base advance, got node=%+v creates=%d updates=%d", afterL, lineageCreates.Load(), lineageUpdates.Load())
+	}
+	// Subsequent external remote edit (r4 != r3) still triggers INV-DATA-03 conflict fork.
+	if _, _, err := blobs.WriteLocalAt(ctx, nodeL.NodeID, []byte("GEN3-CONFLICT"), 0, 400); err != nil {
+		t.Fatalf("WriteLocalAt GEN3: %v", err)
+	}
+	if _, err := st.EnqueueOrCoalesceContentUpload(ctx, nodeL.NodeID, 0); err != nil {
+		t.Fatalf("enqueue GEN3: %v", err)
+	}
+	remoteHead, remoteMD5 = "r4", "m4"
+	u.step(ctx)
+	if lineageCreates.Load() != 1 {
+		t.Fatalf("expected external edit r4 to trigger INV-DATA-03 conflict fork, got creates=%d", lineageCreates.Load())
+	}
+
+	// 3. Idempotent conflict-copy creation recovers after dropped response (409) AND ApplyUploadConflictResult failure with only 1 Drive create.
+	nodeI, err := st.UpsertNode(ctx, store.Node{
+		ParentID: &rootID, DriveID: strPtr("drv-idem"), DriveName: "idem.txt",
+		BaseRevisionID: "ri-1", BaseMD5: "mi-1", RemoteRevisionID: "ri-1", RemoteMD5: "mi-1",
+		Size: 4, MTime: 100, CanEdit: true, CanDownload: true, CanTrash: true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode nodeI: %v", err)
+	}
+	if err := blobs.WriteChunk(ctx, nodeI.NodeID, 0, []byte("seed")); err != nil {
+		t.Fatalf("WriteChunk nodeI: %v", err)
+	}
+	if _, _, err := blobs.WriteLocalAt(ctx, nodeI.NodeID, []byte("IDEM-LOCAL"), 0, 500); err != nil {
+		t.Fatalf("WriteLocalAt nodeI: %v", err)
+	}
+	idemOpID, err := st.EnqueueOrCoalesceContentUpload(ctx, nodeI.NodeID, 0)
+	if err != nil {
+		t.Fatalf("enqueue nodeI: %v", err)
+	}
+	if err := st.UpdateUploadResumableURI(ctx, idemOpID, "https://upload.example.com/orig-session"); err != nil {
+		t.Fatalf("seed orig resumable_uri: %v", err)
+	}
+	dw.genIDFn = func(context.Context) (string, error) {
+		return "pregen-conflict-1", nil
+	}
+	var conflictCreates atomic.Int32
+	dw.createFn = func(_ context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error) {
+		attempt := conflictCreates.Add(1)
+		if req.PreGeneratedID != "pregen-conflict-1" {
+			t.Fatalf("expected PreGeneratedID=pregen-conflict-1, got %q", req.PreGeneratedID)
+		}
+		if attempt == 1 {
+			if req.OnURI != nil {
+				if uriErr := req.OnURI("https://upload.example.com/conflict-session"); uriErr != nil {
+					t.Fatalf("OnURI conflict session: %v", uriErr)
+				}
+			}
+			dw.rememberMeta(drive.FileMeta{
+				ID: "pregen-conflict-1", Name: req.Name, Size: req.Size,
+				HeadRevisionID: "rc-idem", MD5Checksum: "mc-idem", ModifiedTimeUnixNano: req.ModifiedTime,
+			})
+			return drive.FileMeta{}, errors.New("503 dropped after conflict copy created")
+		}
+		if req.ExistingURI != "https://upload.example.com/conflict-session" {
+			t.Fatalf("expected persisted conflict ExistingURI on retry, got %q", req.ExistingURI)
+		}
+		return drive.FileMeta{}, drive.ErrConflict
+	}
+	dw.getMetaFn = func(_ context.Context, id string) (drive.FileMeta, error) {
+		if id == "drv-idem" {
+			return drive.FileMeta{ID: id, Name: "idem.txt", HeadRevisionID: "ri-remote", MD5Checksum: "mi-remote", Size: 20}, nil
+		}
+		dw.mu.Lock()
+		m, ok := dw.files[id]
+		dw.mu.Unlock()
+		if ok {
+			return m, nil
+		}
+		return drive.FileMeta{}, drive.ErrOffline
+	}
+	u.step(ctx) // Attempt 1: persists pregen-conflict-1 + conflict session URI and fails before response returns.
+	opsMid, _ := st.ListPendingUploadOps(ctx)
+	if len(opsMid) != 1 || opsMid[0].ResumableURI != "https://upload.example.com/orig-session" || !strings.Contains(opsMid[0].PayloadJSON, "pregen-conflict-1") {
+		t.Fatalf("expected original resumable_uri preserved and conflict payload persisted, got %+v", opsMid)
+	}
+
+	// Force ApplyUploadConflictResult to fail once after 409 + GetFileMeta recovers conflictMeta.
+	blobs.SetApplyConflictErrForTest(func() error {
+		blobs.SetApplyConflictErrForTest(nil)
+		return errors.New("transient sqlite error on conflict commit")
+	})
+	curNow = curNow.Add(time.Minute)
+	u.step(ctx) // Attempt 2: hits 409 -> GetFileMeta recovers conflictMeta -> persists ConflictCreatedID -> Apply fails once.
+
+	curNow = curNow.Add(time.Minute)
+	u.step(ctx) // Attempt 3: sees ConflictCreatedID -> GetFileMeta recovers directly without calling CreateFileResumable!
+	if gotCalls := conflictCreates.Load(); gotCalls != 2 {
+		t.Fatalf("expected CreateFileResumable stopped before 3rd attempt (recovered via ConflictCreatedID), calls=%d", gotCalls)
+	}
+	if _, err := st.GetByDriveID(ctx, "pregen-conflict-1"); err != nil {
+		t.Fatalf("expected exactly pregen-conflict-1 committed cleanly, err=%v", err)
+	}
+	if cnt, err := st.CountPendingUploads(ctx); err != nil || cnt != 0 {
+		t.Fatalf("expected all ops drained after idempotent conflict recovery, pending=%d err=%v", cnt, err)
+	}
+}

@@ -77,6 +77,14 @@ type createDirOpPayload struct {
 	PregeneratedID string `json:"pregenerated_id,omitempty"`
 }
 
+type conflictUploadPayload struct {
+	ConflictID           string `json:"conflict_id,omitempty"`
+	ConflictName         string `json:"conflict_name,omitempty"`
+	ConflictResumableURI string `json:"conflict_resumable_uri,omitempty"`
+	ConflictCreatedID    string `json:"conflict_created_id,omitempty"`
+	ConflictGen          int64  `json:"conflict_gen,omitempty"`
+}
+
 type metadataOpPayload struct {
 	Name            *string  `json:"name,omitempty"`
 	AddParents      []string `json:"add_parents,omitempty"`
@@ -448,6 +456,7 @@ func (u *Uploader) persistUploadFailure(ctx context.Context, op store.UploadOp, 
 	defer cancel()
 	if recErr := u.store.RecordUploadFailure(cCtx, op.OpID, retryAt, safeMsg); recErr != nil {
 		if errors.Is(recErr, store.ErrNotFound) {
+			u.cleanupSnapshots(op.OpID)
 			return false, 0, true
 		}
 		recMsg := config.RedactString(recErr.Error())
@@ -608,23 +617,11 @@ func (u *Uploader) processCreateOp(ctx context.Context, op store.UploadOp) error
 		}
 		meta, createErr := u.drive.CreateFolder(ctx, parentDriveID, name, opMTime, pregenID)
 		if createErr != nil {
-			if pregenID != "" && isConflictDriveError(createErr) {
-				existing, getErr := u.drive.GetFileMeta(ctx, pregenID)
-				if getErr != nil {
-					return getErr
-				}
-				if existing.MimeType != drive.MimeTypeFolder || existing.Trashed {
-					return fmt.Errorf("%w: pregenerated folder id %s invalid (mime=%q trashed=%v)", createErr, pregenID, existing.MimeType, existing.Trashed)
-				}
-				if existing.ID == "" {
-					existing.ID = pregenID
-				}
-				meta = existing
-				createErr = nil
+			resolved, resErr := u.reconcilePregeneratedIDConflict(ctx, createErr, pregenID, true)
+			if resErr != nil {
+				return resErr
 			}
-			if createErr != nil {
-				return createErr
-			}
+			meta = resolved
 		}
 		cCtx, cancel := commitResultContext(ctx)
 		defer cancel()
@@ -699,6 +696,60 @@ func toStoreRemoteMeta(m drive.FileMeta) store.RemoteFileMeta {
 	}
 }
 
+func (u *Uploader) reconcilePregeneratedIDConflict(ctx context.Context, createErr error, pregenID string, expectFolder bool) (drive.FileMeta, error) {
+	if pregenID == "" || !isConflictDriveError(createErr) {
+		return drive.FileMeta{}, createErr
+	}
+	existing, getErr := u.drive.GetFileMeta(ctx, pregenID)
+	if getErr != nil {
+		return drive.FileMeta{}, getErr
+	}
+	if expectFolder {
+		if existing.MimeType != drive.MimeTypeFolder || existing.Trashed {
+			return drive.FileMeta{}, fmt.Errorf("%w: pregenerated folder id %s invalid (mime=%q trashed=%v)", createErr, pregenID, existing.MimeType, existing.Trashed)
+		}
+	} else if existing.Trashed || existing.MimeType == drive.MimeTypeFolder {
+		return drive.FileMeta{}, fmt.Errorf("%w: pregenerated conflict id %s invalid (mime=%q trashed=%v)", createErr, pregenID, existing.MimeType, existing.Trashed)
+	}
+	if existing.ID == "" {
+		existing.ID = pregenID
+	}
+	return existing, nil
+}
+
+func (u *Uploader) saveConflictUploadPayload(ctx context.Context, opID int64, payload conflictUploadPayload) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("marshal conflict upload payload for op %d: %w", opID, err)
+	}
+	return u.store.UpdateUploadPayloadJSON(ctx, opID, string(raw))
+}
+
+func (u *Uploader) ensureConflictUploadPayload(ctx context.Context, op store.UploadOp, node store.Node) (conflictUploadPayload, error) {
+	var payload conflictUploadPayload
+	if op.PayloadJSON != "" && op.PayloadJSON != "{}" {
+		if err := json.Unmarshal([]byte(op.PayloadJSON), &payload); err == nil &&
+			payload.ConflictGen == op.OpGeneration &&
+			payload.ConflictName != "" &&
+			(payload.ConflictID != "" || payload.ConflictCreatedID != "" || payload.ConflictResumableURI != "") {
+			return payload, nil
+		}
+	}
+	id, err := u.drive.GenerateFileID(ctx)
+	if err != nil {
+		return conflictUploadPayload{}, err
+	}
+	payload = conflictUploadPayload{
+		ConflictID:   strings.TrimSpace(id),
+		ConflictName: buildConflictFileName(effectiveNodeName(node), u.now()),
+		ConflictGen:  op.OpGeneration,
+	}
+	if err := u.saveConflictUploadPayload(ctx, op.OpID, payload); err != nil {
+		return conflictUploadPayload{}, err
+	}
+	return payload, nil
+}
+
 func (u *Uploader) uploadConflictForkOp(
 	ctx context.Context,
 	op store.UploadOp,
@@ -717,32 +768,91 @@ func (u *Uploader) uploadConflictForkOp(
 	if parentDriveID == "" {
 		return errors.New("conflict parent folder missing remote drive_id")
 	}
-	if _, seekErr := snap.Seek(0, io.SeekStart); seekErr != nil {
-		return fmt.Errorf("seek snapshot for conflict fork on node %d: %w", node.NodeID, seekErr)
-	}
 
-	conflictName := buildConflictFileName(effectiveNodeName(node), u.now())
-	conflictMeta, err := u.drive.CreateFileResumable(ctx, drive.ResumableUploadRequest{
-		ParentDriveID: parentDriveID,
-		Name:          conflictName,
-		MimeType:      node.MimeType,
-		ModifiedTime:  opMTime,
-		Content:       snap,
-		Size:          size,
-	})
-	_ = snap.Close()
+	payload, err := u.ensureConflictUploadPayload(ctx, op, node)
 	if err != nil {
 		return err
 	}
 
+	var conflictMeta drive.FileMeta
+	if payload.ConflictCreatedID != "" {
+		existing, getErr := u.drive.GetFileMeta(ctx, payload.ConflictCreatedID)
+		if getErr != nil {
+			return getErr
+		}
+		if !existing.Trashed && existing.MimeType != drive.MimeTypeFolder {
+			if existing.ID == "" {
+				existing.ID = payload.ConflictCreatedID
+			}
+			conflictMeta = existing
+		} else {
+			payload = conflictUploadPayload{
+				ConflictName: payload.ConflictName,
+				ConflictGen:  op.OpGeneration,
+			}
+			if freshID, idErr := u.drive.GenerateFileID(ctx); idErr == nil {
+				payload.ConflictID = strings.TrimSpace(freshID)
+			} else {
+				return idErr
+			}
+			if saveErr := u.saveConflictUploadPayload(ctx, op.OpID, payload); saveErr != nil {
+				return saveErr
+			}
+		}
+	}
+
+	if conflictMeta.ID == "" {
+		if _, seekErr := snap.Seek(0, io.SeekStart); seekErr != nil {
+			return fmt.Errorf("seek snapshot for conflict fork on node %d: %w", node.NodeID, seekErr)
+		}
+		curURI := payload.ConflictResumableURI
+		conflictMeta, err = u.drive.CreateFileResumable(ctx, drive.ResumableUploadRequest{
+			ParentDriveID:  parentDriveID,
+			PreGeneratedID: payload.ConflictID,
+			Name:           payload.ConflictName,
+			MimeType:       node.MimeType,
+			ModifiedTime:   opMTime,
+			Content:        snap,
+			Size:           size,
+			ExistingURI:    payload.ConflictResumableURI,
+			OnURI: func(uri string) error {
+				if uri == curURI {
+					return nil
+				}
+				next := payload
+				next.ConflictResumableURI = uri
+				if saveErr := u.saveConflictUploadPayload(ctx, op.OpID, next); saveErr != nil {
+					return saveErr
+				}
+				curURI = uri
+				payload.ConflictResumableURI = uri
+				return nil
+			},
+		})
+		if err != nil {
+			resolved, resErr := u.reconcilePregeneratedIDConflict(ctx, err, payload.ConflictID, false)
+			if resErr != nil {
+				return resErr
+			}
+			conflictMeta = resolved
+		}
+	}
+	_ = snap.Close()
+
 	cCtx, cancel := commitResultContext(ctx)
 	defer cancel()
+	if conflictMeta.ID != "" && payload.ConflictCreatedID != conflictMeta.ID {
+		payload.ConflictCreatedID = conflictMeta.ID
+		_ = u.saveConflictUploadPayload(cCtx, op.OpID, payload)
+	}
+
 	superseded, err := u.blobs.ApplyUploadConflictResult(
 		cCtx,
 		node.NodeID, op.OpID, op.OpGeneration,
 		toStoreRemoteMeta(remoteMeta),
 		toStoreRemoteMeta(conflictMeta),
-		conflictName,
+		payload.ConflictName,
+		opMTime,
 	)
 	if err != nil {
 		return err
@@ -827,7 +937,7 @@ func (u *Uploader) uploadContentOp(
 	} else {
 		staleOrSuperseded, err = u.store.ApplyUploadUpdateResult(
 			cCtx, node.NodeID, op.OpID, op.OpGeneration,
-			meta.HeadRevisionID, meta.MD5Checksum, meta.Size, meta.ModifiedTimeUnixNano, size, opMTime,
+			driveID, meta.HeadRevisionID, meta.MD5Checksum, meta.Size, meta.ModifiedTimeUnixNano, size, opMTime,
 		)
 	}
 	if err != nil {
