@@ -194,8 +194,9 @@ type Store struct {
 	flushBeforeGateWaitHook func()
 	closeBeforeWaitHook     func()
 
-	closeMu      sync.Mutex
+	closeGate    chan struct{}
 	closed       bool
+	closeErr     error
 	closeTimeout time.Duration
 }
 
@@ -257,6 +258,8 @@ func Open(dbPath string) (*Store, error) {
 
 	flushGate := make(chan struct{}, 1)
 	flushGate <- struct{}{}
+	closeGate := make(chan struct{}, 1)
+	closeGate <- struct{}{}
 
 	return &Store{
 		writer:        writer,
@@ -264,6 +267,7 @@ func Open(dbPath string) (*Store, error) {
 		flushGate:     flushGate,
 		pendingAccess: make(map[int64]int64),
 		pinGate:       newRWGate(),
+		closeGate:     closeGate,
 		closeTimeout:  5 * time.Second,
 	}, nil
 }
@@ -398,24 +402,34 @@ func (s *Store) Reader() *sql.DB {
 	return s.reader
 }
 
-// Close waits up to closeTimeout for any in-flight access flush, flushes remaining
-// coalesced access times, and closes both reader and writer pools. If waiting for
-// an in-flight flush times out, Close returns an error without closing the pools
-// so a subsequent Close call can retry cleanly.
+// Close waits up to closeTimeout (from entry, including waiting behind another
+// concurrent Close) for any in-flight access flush, flushes remaining coalesced
+// access times, and closes both reader and writer pools. If waiting times out,
+// Close returns an error without closing the pools so a subsequent Close call
+// can retry cleanly; once terminal close runs, subsequent calls return closeErr.
 func (s *Store) Close() error {
-	s.closeMu.Lock()
-	defer s.closeMu.Unlock()
-
-	if s.closed {
-		return nil
-	}
-
 	timeout := s.closeTimeout
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+
+	if s.closeGate != nil {
+		select {
+		case <-s.closeGate:
+		case <-ctx.Done():
+			return fmt.Errorf("store: close timed out: %w", ctx.Err())
+		}
+		defer func() { s.closeGate <- struct{}{} }()
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("store: close timed out: %w", err)
+		}
+	}
+
+	if s.closed {
+		return s.closeErr
+	}
 
 	if s.closeBeforeWaitHook != nil {
 		s.closeBeforeWaitHook()
@@ -432,8 +446,9 @@ func (s *Store) Close() error {
 	flushErr := s.flushAccessTimesLocked(ctx)
 	readerErr := s.reader.Close()
 	writerErr := s.writer.Close()
+	s.closeErr = errors.Join(flushErr, readerErr, writerErr)
 	s.closed = true
-	return errors.Join(flushErr, readerErr, writerErr)
+	return s.closeErr
 }
 
 // LockNode acquires the per-node mutex for nodeID and returns an idempotent

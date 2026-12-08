@@ -950,6 +950,137 @@ func TestINV_STORE_02_CloseWaitsForInFlightFlush(t *testing.T) {
 			t.Fatalf("LastAccessed = %d, want %d", got.LastAccessed, finalTS)
 		}
 	})
+
+	t.Run("concurrent_close_shares_timeout_bound", func(t *testing.T) {
+		ctx := context.Background()
+		st, _ := openTestStore(t)
+
+		node, err := st.UpsertNode(ctx, Node{
+			ParentID:    intPtr(RootNodeID),
+			DriveID:     strPtr("concurrent-close-timeout"),
+			DriveName:   "barrier5.bin",
+			Size:        100,
+			CanEdit:     true,
+			CanDownload: true,
+			CanTrash:    true,
+		})
+		if err != nil {
+			t.Fatalf("UpsertNode: %v", err)
+		}
+
+		const closeTimeout = 100 * time.Millisecond
+		st.closeTimeout = closeTimeout
+		st.TouchAccess(node.NodeID, 1001)
+
+		detached := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		defer releaseOnce.Do(func() { close(release) })
+
+		var once sync.Once
+		st.flushBeforeWriteHook = func(context.Context) error {
+			once.Do(func() {
+				close(detached)
+				<-release
+			})
+			return nil
+		}
+
+		flushErrCh := make(chan error, 1)
+		go func() {
+			flushErrCh <- st.FlushAccessTimes(ctx)
+		}()
+
+		select {
+		case <-detached:
+		case err := <-flushErrCh:
+			t.Fatalf("flush returned before barrier: %v", err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for flush barrier")
+		}
+
+		close1Entered := make(chan struct{})
+		var c1Once sync.Once
+		st.closeBeforeWaitHook = func() {
+			c1Once.Do(func() { close(close1Entered) })
+		}
+
+		close1ErrCh := make(chan error, 1)
+		go func() {
+			close1ErrCh <- st.Close()
+		}()
+
+		select {
+		case <-close1Entered:
+		case err := <-close1ErrCh:
+			t.Fatalf("Close #1 returned before flushGate wait: %v", err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Close #1 to acquire closeGate")
+		}
+
+		start2 := time.Now()
+		close2ErrCh := make(chan error, 1)
+		go func() {
+			close2ErrCh <- st.Close()
+		}()
+
+		select {
+		case err2 := <-close2ErrCh:
+			elapsed2 := time.Since(start2)
+			if !errors.Is(err2, context.DeadlineExceeded) {
+				t.Fatalf("concurrent Close #2 err = %v, want context.DeadlineExceeded", err2)
+			}
+			// Must bound Close #2 from its own entry (not wait closeTimeout for #1 + closeTimeout for #2).
+			if elapsed2 >= 2*closeTimeout {
+				t.Fatalf("concurrent Close #2 took %v (>= 2 * %v)", elapsed2, closeTimeout)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("concurrent Close #2 did not return within bounded timeout")
+		}
+
+		if err1 := <-close1ErrCh; !errors.Is(err1, context.DeadlineExceeded) {
+			t.Fatalf("Close #1 err = %v, want context.DeadlineExceeded", err1)
+		}
+
+		releaseOnce.Do(func() { close(release) })
+		if err := <-flushErrCh; err != nil {
+			t.Fatalf("flush: %v", err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("retry Close after timeouts: %v", err)
+		}
+	})
+
+	t.Run("subsequent_close_returns_recorded_terminal_error", func(t *testing.T) {
+		ctx := context.Background()
+		st, _ := openTestStore(t)
+
+		node, err := st.UpsertNode(ctx, Node{
+			ParentID:    intPtr(RootNodeID),
+			DriveID:     strPtr("terminal-close-err"),
+			DriveName:   "barrier6.bin",
+			Size:        100,
+			CanEdit:     true,
+			CanDownload: true,
+			CanTrash:    true,
+		})
+		if err != nil {
+			t.Fatalf("UpsertNode: %v", err)
+		}
+
+		st.TouchAccess(node.NodeID, 555)
+		simulatedErr := errors.New("terminal flush failure on close")
+		st.flushBeforeWriteHook = func(context.Context) error {
+			return simulatedErr
+		}
+
+		if err1 := st.Close(); !errors.Is(err1, simulatedErr) {
+			t.Fatalf("first Close err = %v, want %v", err1, simulatedErr)
+		}
+		if err2 := st.Close(); !errors.Is(err2, simulatedErr) {
+			t.Fatalf("second Close err = %v, want cached terminal %v", err2, simulatedErr)
+		}
+	})
 }
 
 func TestINV_STORE_02_ConcurrentFlushAccessAndClose(t *testing.T) {
