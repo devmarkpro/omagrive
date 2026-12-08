@@ -7,8 +7,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/hanwen/go-fuse/v2/fuse"
 
@@ -418,5 +420,440 @@ func TestSplitUnixNanoAndFillAttrPre1970(t *testing.T) {
 				t.Fatalf("fillAttr pre-1970 mismatch: got (%d.%d), want (%d.%d)", attr.Mtime, attr.Mtimensec, tc.wantSec, tc.wantNsec)
 			}
 		})
+	}
+}
+
+type stubWriteHydrator struct {
+	calls int
+	fn    func(ctx context.Context, node store.Node) error
+}
+
+func (s *stubWriteHydrator) HydrateForWrite(ctx context.Context, node store.Node) error {
+	s.calls++
+	if s.fn != nil {
+		return s.fn(ctx, node)
+	}
+	return nil
+}
+
+type stubUploadNotifier struct {
+	count int
+}
+
+func (s *stubUploadNotifier) Notify() { s.count++ }
+
+func TestWriteErrnoNameValidationAndSpikeS04Open(t *testing.T) {
+	ctx := context.Background()
+
+	// Validate POSIX name boundaries.
+	if got := validateFSPOSIXName("ok-file.txt"); got != 0 {
+		t.Fatalf("valid name got errno %v", got)
+	}
+	if got := validateFSPOSIXName(strings.Repeat("a", store.MaxPOSIXNameBytes+1)); got != syscall.ENAMETOOLONG {
+		t.Fatalf("long name got %v, want ENAMETOOLONG", got)
+	}
+	for _, bad := range []string{"", ".", "..", "a/b", "x\x00y"} {
+		if got := validateFSPOSIXName(bad); got != syscall.EINVAL {
+			t.Fatalf("bad name %q got %v, want EINVAL", bad, got)
+		}
+	}
+
+	// Validate errno mapping.
+	errCases := []struct {
+		err  error
+		want syscall.Errno
+	}{
+		{store.ErrAlreadyExists, syscall.EEXIST},
+		{store.ErrNotDir, syscall.ENOTDIR},
+		{store.ErrIsDir, syscall.EISDIR},
+		{store.ErrPermission, syscall.EACCES},
+		{store.ErrNotFound, syscall.ENOENT},
+		{store.ErrNotEmpty, syscall.ENOTEMPTY},
+		{store.ErrIncompleteHydration, syscall.EIO},
+		{store.ErrBlobSymlink, syscall.EIO},
+		{syscall.ENOSPC, syscall.ENOSPC},
+		{syscall.EROFS, syscall.EROFS},
+	}
+	for _, tc := range errCases {
+		if got := mapWriteErrno(ctx, tc.err); got != tc.want {
+			t.Fatalf("mapWriteErrno(%v) = %v, want %v", tc.err, got, tc.want)
+		}
+	}
+
+	// Unit test Spike S04 & hydration gate on DriveNode directly.
+	baseDir := t.TempDir()
+	st, stErr := store.Open(filepath.Join(baseDir, "index.db"))
+	blobs, blobErr := store.NewBlobStore(filepath.Join(baseDir, "blobs"), st)
+	if stErr != nil || blobErr != nil {
+		t.Fatalf("open test storage: store=%v blobs=%v", stErr, blobErr)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	drvID := "drv-s04"
+	rootID := store.RootNodeID
+	cleanNode, err := st.UpsertNode(ctx, store.Node{
+		ParentID:    &rootID,
+		DriveID:     &drvID,
+		DriveName:   "probe.txt",
+		Size:        12,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+		MTime:       1000,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+
+	hyd := &stubWriteHydrator{fn: func(ctx context.Context, node store.Node) error {
+		return blobs.WriteChunk(ctx, node.NodeID, 0, []byte("0123456789ab"))
+	}}
+	notif := &stubUploadNotifier{}
+	state := newMountState(MountOptions{
+		Store:          st,
+		Blobs:          blobs,
+		Hydrator:       hyd,
+		UploadNotifier: notif,
+		UploadDebounce: -1,
+	}, nil)
+	d := newDriveNode(cleanNode.NodeID, state)
+
+	// Open(O_WRONLY) without O_TRUNC must NOT hydrate, dirty, or enqueue on Release.
+	fh, flags, errno := d.Open(ctx, syscall.O_WRONLY)
+	if errno != 0 || flags != 0 {
+		t.Fatalf("Open(O_WRONLY) = (%v, %d, %v)", fh, flags, errno)
+	}
+	if hyd.calls != 0 || notif.count != 0 {
+		t.Fatalf("Spike S04 violated on Open: hyd=%d notif=%d", hyd.calls, notif.count)
+	}
+	if errno := d.Release(ctx, fh); errno != 0 {
+		t.Fatalf("Release err = %v", errno)
+	}
+	afterProbe, _ := st.GetNode(ctx, cleanNode.NodeID)
+	if afterProbe.Dirty || notif.count != 0 {
+		t.Fatalf("Spike S04 violated after Release: dirty=%v notif=%d", afterProbe.Dirty, notif.count)
+	}
+
+	// Partial Write triggers HydrateForWrite once, writes, and overlays Getattr (INV-STORE-03).
+	fh2, _, errno := d.Open(ctx, syscall.O_WRONLY)
+	if errno != 0 {
+		t.Fatalf("second Open(O_WRONLY) errno = %v", errno)
+	}
+	if written, wErrno := d.Write(ctx, fh2, []byte("XY"), 2); wErrno != 0 || written != 2 {
+		t.Fatalf("Write = (%d, %v)", written, wErrno)
+	}
+	if hyd.calls != 1 {
+		t.Fatalf("HydrateForWrite calls = %d, want 1", hyd.calls)
+	}
+	var attrOut fuse.AttrOut
+	if gErrno := d.Getattr(ctx, fh2, &attrOut); gErrno != 0 || attrOut.Size != 12 || attrOut.Blocks != 1 {
+		t.Fatalf("Getattr live = (%v, size=%d blocks=%d)", gErrno, attrOut.Size, attrOut.Blocks)
+	}
+	_ = d.Release(ctx, fh2)
+	if notif.count != 1 {
+		t.Fatalf("UploadNotifier count after Release = %d, want 1", notif.count)
+	}
+
+	// Blobs == nil keeps mount strictly EROFS.
+	roNode := newDriveNode(cleanNode.NodeID, newMountState(MountOptions{Store: st}, nil))
+	if _, _, roErrno := roNode.Open(ctx, syscall.O_WRONLY); roErrno != syscall.EROFS {
+		t.Fatalf("RO Open(O_WRONLY) = %v, want EROFS", roErrno)
+	}
+}
+
+type stubHandleTracker struct {
+	active map[int64]int
+	opens  map[int64]int
+}
+
+func newStubHandleTracker() *stubHandleTracker {
+	return &stubHandleTracker{active: make(map[int64]int), opens: make(map[int64]int)}
+}
+
+func (s *stubHandleTracker) OnOpen(id int64) {
+	s.active[id]++
+	s.opens[id]++
+}
+
+func (s *stubHandleTracker) OnRelease(id int64) {
+	if s.active[id] > 0 {
+		s.active[id]--
+	}
+}
+
+func setupWritableUnitHarness(
+	t *testing.T, hyd *stubWriteHydrator, notif *stubUploadNotifier, tracker OpenHandleTracker,
+) (*store.Store, *store.BlobStore, *mountState) {
+	t.Helper()
+	dir := t.TempDir()
+	st, stErr := store.Open(filepath.Join(dir, "index.db"))
+	if stErr == nil {
+		t.Cleanup(func() { _ = st.Close() })
+	}
+	blobs, blobErr := store.NewBlobStore(filepath.Join(dir, "blobs"), st)
+	if stErr != nil || blobErr != nil {
+		t.Fatalf("setupWritableUnitHarness storage err: store=%v blobs=%v", stErr, blobErr)
+	}
+	return st, blobs, newMountState(MountOptions{
+		Store:          st,
+		Blobs:          blobs,
+		Hydrator:       hyd,
+		HandleTracker:  tracker,
+		UploadNotifier: notif,
+		UploadDebounce: -1,
+	}, nil)
+}
+
+func insertCleanWritableDriveFile(t *testing.T, st *store.Store, name, driveID string, size, mtime int64) store.Node {
+	t.Helper()
+	rootID := store.RootNodeID
+	n, err := st.UpsertNode(context.Background(), store.Node{
+		ParentID:    &rootID,
+		DriveID:     &driveID,
+		DriveName:   name,
+		Size:        size,
+		MTime:       mtime,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode %s: %v", name, err)
+	}
+	return n
+}
+
+func TestFSReviewProbeAttrsMultiHandleSetattrAndEvictorProtection(t *testing.T) {
+	ctx := context.Background()
+	hyd := &stubWriteHydrator{}
+	notif := &stubUploadNotifier{}
+	tracker := newStubHandleTracker()
+	st, blobs, state := setupWritableUnitHarness(t, hyd, notif, tracker)
+
+	// (a) Open O_WRONLY probe on partially cached clean Drive file preserves Drive size & mtime.
+	const driveMTime = int64(5_000_000_000)
+	probeFile := insertCleanWritableDriveFile(t, st, "partial.bin", "drv-partial", 12, driveMTime)
+	if err := blobs.WriteChunk(ctx, probeFile.NodeID, 0, []byte("0123")); err != nil {
+		t.Fatalf("WriteChunk partial: %v", err)
+	}
+	hyd.fn = func(ctx context.Context, node store.Node) error {
+		return blobs.WriteChunk(ctx, node.NodeID, 0, []byte("0123456789ab"))
+	}
+	dProbe := newDriveNode(probeFile.NodeID, state)
+	fhProbe, _, errno := dProbe.Open(ctx, syscall.O_WRONLY)
+	if errno != 0 {
+		t.Fatalf("Open O_WRONLY partial = %v", errno)
+	}
+	var out fuse.AttrOut
+	if errno := dProbe.Getattr(ctx, fhProbe, &out); errno != 0 {
+		t.Fatalf("Getattr(fhProbe) = %v", errno)
+	}
+	if out.Size != 12 || out.Mtime != 5 || out.Mtimensec != 0 {
+		t.Fatalf("probe Getattr leaked partial local attr: size=%d mtime=%d.%d", out.Size, out.Mtime, out.Mtimensec)
+	}
+
+	// (b) Closed dirty edit on Drive file reflects local size & updated mtime.
+	if _, errno := dProbe.Write(ctx, fhProbe, []byte("XYZ"), 12); errno != 0 {
+		t.Fatalf("Write extend dirty = %v", errno)
+	}
+	if errno := dProbe.Release(ctx, fhProbe); errno != 0 {
+		t.Fatalf("Release probe = %v", errno)
+	}
+	if errno := dProbe.Getattr(ctx, nil, &out); errno != 0 {
+		t.Fatalf("Getattr(nil) closed dirty = %v", errno)
+	}
+	if out.Size != 15 || out.Mtime <= 5 {
+		t.Fatalf("closed dirty Getattr = (size=%d, mtime=%d), want (15, >5)", out.Size, out.Mtime)
+	}
+
+	// (c) Setattr(mtime) on RootNodeID and a folder succeeds.
+	rootNode := newDriveNode(store.RootNodeID, state)
+	var mtimeIn fuse.SetAttrIn
+	mtimeIn.Valid = fuse.FATTR_MTIME
+	mtimeIn.Mtime = 1234
+	if errno := rootNode.Setattr(ctx, nil, &mtimeIn, &out); errno != 0 {
+		t.Fatalf("Setattr(mtime) on RootNodeID = %v", errno)
+	}
+	subDir, err := st.CreateLocalNode(ctx, store.RootNodeID, "sub-dir", true, 1000, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode subDir: %v", err)
+	}
+	dDir := newDriveNode(subDir.NodeID, state)
+	if errno := dDir.Setattr(ctx, nil, &mtimeIn, &out); errno != 0 || out.Mtime != 1234 {
+		t.Fatalf("Setattr(mtime) on dir = (%v, mtime=%d)", errno, out.Mtime)
+	}
+
+	// (d) Setattr(size=0) with fh==nil while O_WRONLY probe handle is open defers upload until Release.
+	truncProbe := insertCleanWritableDriveFile(t, st, "trunc-probe.txt", "drv-tp", 10, driveMTime)
+	dTP := newDriveNode(truncProbe.NodeID, state)
+	fhTP, _, errno := dTP.Open(ctx, syscall.O_WRONLY)
+	if errno != 0 {
+		t.Fatalf("Open O_WRONLY truncProbe = %v", errno)
+	}
+	notifBefore := notif.count
+	var sizeZeroIn fuse.SetAttrIn
+	sizeZeroIn.Valid = fuse.FATTR_SIZE
+	sizeZeroIn.Size = 0
+	if errno := dTP.Setattr(ctx, nil, &sizeZeroIn, &out); errno != 0 {
+		t.Fatalf("Setattr(size=0) under probe = %v", errno)
+	}
+	if notif.count != notifBefore {
+		t.Fatalf("expected deferred upload under open probe, notif jumped %d -> %d", notifBefore, notif.count)
+	}
+	if errno := dTP.Release(ctx, fhTP); errno != 0 {
+		t.Fatalf("Release fhTP = %v", errno)
+	}
+	if notif.count != notifBefore+1 {
+		t.Fatalf("expected upload scheduled on probe Release, notif=%d want %d", notif.count, notifBefore+1)
+	}
+
+	// (e) Two concurrent write handles: openWriteCounts drains to 0 cleanly and upload schedules ONLY on final close.
+	multi := insertCleanWritableDriveFile(t, st, "multi.txt", "drv-multi", 5, driveMTime)
+	if err := blobs.WriteChunk(ctx, multi.NodeID, 0, []byte("hello")); err != nil {
+		t.Fatalf("WriteChunk multi: %v", err)
+	}
+	dMulti := newDriveNode(multi.NodeID, state)
+	fh1, _, errno := dMulti.Open(ctx, syscall.O_WRONLY)
+	if errno != 0 {
+		t.Fatalf("Open fh1 = %v", errno)
+	}
+	fh2, _, errno := dMulti.Open(ctx, syscall.O_WRONLY)
+	if errno != 0 {
+		t.Fatalf("Open fh2 = %v", errno)
+	}
+	if _, errno := dMulti.Write(ctx, fh1, []byte("!"), 5); errno != 0 {
+		t.Fatalf("Write fh1 = %v", errno)
+	}
+	notifBefore = notif.count
+	if errno := dMulti.Release(ctx, fh1); errno != 0 {
+		t.Fatalf("Release fh1 = %v", errno)
+	}
+	state.openWriteMu.Lock()
+	midCount := state.openWriteCounts[multi.NodeID]
+	state.openWriteMu.Unlock()
+	if midCount != 1 || notif.count != notifBefore {
+		t.Fatalf("after first close: openWriteCount=%d notif=%d, want (1, %d)", midCount, notif.count, notifBefore)
+	}
+	if errno := dMulti.Release(ctx, fh2); errno != 0 {
+		t.Fatalf("Release fh2 = %v", errno)
+	}
+	state.openWriteMu.Lock()
+	finalCount, hasEntry := state.openWriteCounts[multi.NodeID]
+	state.openWriteMu.Unlock()
+	if hasEntry || finalCount != 0 || notif.count != notifBefore+1 {
+		t.Fatalf("after final close: openWriteCount=(%d,%v) notif=%d, want (0,false,%d)", finalCount, hasEntry, notif.count, notifBefore+1)
+	}
+
+	// (f) Setattr(size>0) with fh==nil protects node via HandleTracker across hydration and retries transient states.
+	retryFile := insertCleanWritableDriveFile(t, st, "retry-trunc.txt", "drv-rt", 10, driveMTime)
+	hyd.calls = 0
+	hyd.fn = func(ctx context.Context, node store.Node) error {
+		if tracker.active[node.NodeID] < 1 {
+			t.Errorf("HandleTracker not protecting node %d during HydrateForWrite", node.NodeID)
+		}
+		switch hyd.calls {
+		case 1:
+			return store.ErrIncompleteHydration
+		case 2:
+			return store.ErrStaleNodeVersion
+		default:
+			return blobs.WriteChunk(ctx, node.NodeID, 0, []byte("0123456789"))
+		}
+	}
+	dRetry := newDriveNode(retryFile.NodeID, state)
+	var sizeFiveIn fuse.SetAttrIn
+	sizeFiveIn.Valid = fuse.FATTR_SIZE
+	sizeFiveIn.Size = 5
+	if errno := dRetry.Setattr(ctx, nil, &sizeFiveIn, &out); errno != 0 {
+		t.Fatalf("Setattr(size=5) with hydration retries = %v", errno)
+	}
+	if hyd.calls != 3 || out.Size != 5 || tracker.opens[retryFile.NodeID] < 1 || tracker.active[retryFile.NodeID] != 0 {
+		t.Fatalf("unexpected retry/tracker result: calls=%d size=%d opens=%d active=%d",
+			hyd.calls, out.Size, tracker.opens[retryFile.NodeID], tracker.active[retryFile.NodeID])
+	}
+}
+
+type atomicUploadNotifier struct {
+	count atomic.Int32
+	ch    chan struct{}
+}
+
+func (a *atomicUploadNotifier) Notify() {
+	a.count.Add(1)
+	if a.ch != nil {
+		select {
+		case a.ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func TestFSReleaseEnqueueRetryRecoversWithoutSecondWrite(t *testing.T) {
+	ctx := context.Background()
+	st, blobs, state := setupWritableUnitHarness(t, nil, nil, nil)
+	an := &atomicUploadNotifier{ch: make(chan struct{}, 4)}
+	state.notifier = an
+	state.enqueueRetryInterval = 15 * time.Millisecond
+	t.Cleanup(state.stop)
+
+	node, err := st.CreateLocalNode(ctx, store.RootNodeID, "retry-rel.txt", false, 100, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode: %v", err)
+	}
+	if err := blobs.CreateEmptyDirtyBlob(ctx, node.NodeID); err != nil {
+		t.Fatalf("CreateEmptyDirtyBlob: %v", err)
+	}
+
+	d := newDriveNode(node.NodeID, state)
+	fh, _, errno := d.Open(ctx, syscall.O_WRONLY)
+	if errno != 0 {
+		t.Fatalf("Open O_WRONLY = %v", errno)
+	}
+	if _, errno := d.Write(ctx, fh, []byte("payload"), 0); errno != 0 {
+		t.Fatalf("Write = %v", errno)
+	}
+
+	// Inject a transient enqueue failure during Release.
+	if _, err := st.Writer().ExecContext(ctx, `CREATE TRIGGER fail_enqueue BEFORE INSERT ON upload_queue BEGIN SELECT RAISE(ABORT, 'transient busy'); END`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+	if errno := d.Release(ctx, fh); errno != 0 {
+		t.Fatalf("Release = %v", errno)
+	}
+	if an.count.Load() != 0 || !state.hasPendingRetryNodes() {
+		t.Fatalf("expected failed enqueue retained for background retry: notif=%d pendingRetry=%v", an.count.Load(), state.hasPendingRetryNodes())
+	}
+	if n, err := st.CountPendingUploads(ctx); err != nil || n != 0 {
+		t.Fatalf("expected 0 pending uploads while trigger blocks enqueue, got (%d, %v)", n, err)
+	}
+
+	// Remove the transient fault without touching the file again; background retry loop must drain it.
+	if _, err := st.Writer().ExecContext(ctx, `DROP TRIGGER fail_enqueue`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+
+	select {
+	case <-an.ch:
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for background enqueue retry (notif=%d pendingRetry=%v)", an.count.Load(), state.hasPendingRetryNodes())
+	}
+	if an.count.Load() != 1 || state.hasPendingRetryNodes() {
+		t.Fatalf("post-retry state = (notif=%d pendingRetry=%v), want (1, false)", an.count.Load(), state.hasPendingRetryNodes())
+	}
+	if n, err := st.CountPendingUploads(ctx); err != nil || n != 1 {
+		t.Fatalf("CountPendingUploads after retry = (%d, %v), want 1", n, err)
+	}
+
+	// Setattr(mtime) on regular local file updates both SQLite and blob mtime atomically via UpdateNodeMTimeSynced.
+	var mtimeIn fuse.SetAttrIn
+	mtimeIn.Valid = fuse.FATTR_MTIME
+	mtimeIn.Mtime = 4242
+	var out fuse.AttrOut
+	if errno := d.Setattr(ctx, nil, &mtimeIn, &out); errno != 0 || out.Mtime != 4242 {
+		t.Fatalf("Setattr(mtime) = (%v, mtime=%d)", errno, out.Mtime)
+	}
+	_, blobMTime, exists, err := blobs.StatLocalBlob(node.NodeID)
+	if err != nil || !exists || blobMTime != 4242_000_000_000 {
+		t.Fatalf("StatLocalBlob after Setattr(mtime) = (mtime=%d exists=%v err=%v)", blobMTime, exists, err)
 	}
 }

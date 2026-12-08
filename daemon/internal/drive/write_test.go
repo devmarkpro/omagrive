@@ -1,0 +1,558 @@
+package drive
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"google.golang.org/api/googleapi"
+
+	"github.com/devmarkpro/omagrive/daemon/internal/auth"
+)
+
+type recordedUploadServer struct {
+	mu          sync.Mutex
+	calls       []string
+	uploaded    []byte
+	sessionPath string
+	expireOnce  atomic.Bool
+	returnHost  string
+	doneOnProbe bool
+	force403    string
+}
+
+func newMockUploadServer(t *testing.T, totalSize int64) (*httptest.Server, *recordedUploadServer) {
+	t.Helper()
+	st := &recordedUploadServer{
+		sessionPath: "/upload/session-1",
+	}
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		st.mu.Lock()
+		st.calls = append(st.calls, r.Method+" "+r.URL.Path+"?"+r.URL.RawQuery)
+		st.mu.Unlock()
+
+		if st.force403 != "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"code":    403,
+					"message": st.force403,
+					"errors":  []map[string]string{{"reason": st.force403}},
+				},
+			})
+			return
+		}
+
+		// Resumable initiation: POST /upload/drive/v3/files or PATCH /upload/drive/v3/files/<id>
+		if (r.Method == http.MethodPost || r.Method == http.MethodPatch) && strings.HasPrefix(r.URL.Path, "/upload/drive/v3/files") {
+			loc := srv.URL + st.sessionPath
+			if st.returnHost != "" {
+				loc = st.returnHost + st.sessionPath
+			}
+			w.Header().Set("Location", loc)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+
+		if r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/upload/session") {
+			if st.expireOnce.Swap(false) {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			cr := r.Header.Get("Content-Range")
+			if strings.HasPrefix(cr, "bytes */") {
+				if st.doneOnProbe {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"id":             "drv-resumed",
+						"name":           "resumed.bin",
+						"size":           fmt.Sprintf("%d", totalSize),
+						"headRevisionId": "rev-probe-done",
+						"md5Checksum":    "md5done",
+					})
+					return
+				}
+				st.mu.Lock()
+				curLen := len(st.uploaded)
+				st.mu.Unlock()
+				if curLen > 0 {
+					w.Header().Set("Range", fmt.Sprintf("bytes=0-%d", curLen-1))
+				}
+				w.WriteHeader(http.StatusPermanentRedirect)
+				return
+			}
+
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			st.mu.Lock()
+			curOffset := int64(len(st.uploaded))
+			validRange := false
+			if totalSize == 0 && cr == "" && len(body) == 0 {
+				validRange = true
+			} else if strings.HasPrefix(cr, "bytes ") {
+				rangePart, totalPart, hasSlash := strings.Cut(strings.TrimPrefix(cr, "bytes "), "/")
+				startPart, endPart, hasDash := strings.Cut(rangePart, "-")
+				if hasSlash && hasDash {
+					sVal, sErr := strconv.ParseInt(startPart, 10, 64)
+					eVal, eErr := strconv.ParseInt(endPart, 10, 64)
+					tVal, tErr := strconv.ParseInt(totalPart, 10, 64)
+					if sErr == nil && eErr == nil && tErr == nil &&
+						len(body) > 0 && sVal == curOffset && eVal == curOffset+int64(len(body))-1 && tVal == totalSize {
+						validRange = true
+					}
+				}
+			}
+			if !validRange {
+				st.mu.Unlock()
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if len(body) > 0 {
+				st.uploaded = append(st.uploaded, body...)
+			}
+			uploadedLen := int64(len(st.uploaded))
+			st.mu.Unlock()
+
+			if uploadedLen < totalSize {
+				w.Header().Set("Range", fmt.Sprintf("bytes=0-%d", uploadedLen-1))
+				w.WriteHeader(http.StatusPermanentRedirect)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":             "drv-uploaded-1",
+				"name":           "data.bin",
+				"size":           fmt.Sprintf("%d", uploadedLen),
+				"headRevisionId": "rev-u1",
+				"md5Checksum":    "md5u1",
+				"webViewLink":    "https://drive.google.com/file/d/drv-uploaded-1/view",
+			})
+			return
+		}
+
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, st
+}
+
+func TestResumableCreateZeroBytesAndMultiChunk(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("multi_chunk_on_uri_before_first_put", func(t *testing.T) {
+		payload := []byte("0123456789")
+		srv, st := newMockUploadServer(t, int64(len(payload)))
+		cl := newTestDriveClient(t, ClientOptions{HTTPClient: srv.Client(), Endpoint: srv.URL})
+
+		var onURICalledWith string
+		var sawURIAtFirstPUT bool
+		meta, err := cl.CreateFileResumable(ctx, ResumableUploadRequest{
+			ParentDriveID: "",
+			Name:          "data.bin",
+			MimeType:      "application/octet-stream",
+			ModifiedTime:  time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC).UnixNano(),
+			Content:       bytes.NewReader(payload),
+			Size:          int64(len(payload)),
+			ChunkSize:     4,
+			OnURI: func(uri string) error {
+				onURICalledWith = uri
+				st.mu.Lock()
+				sawURIAtFirstPUT = len(st.uploaded) == 0
+				st.mu.Unlock()
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateFileResumable: %v", err)
+		}
+		if onURICalledWith != srv.URL+"/upload/session-1" || !sawURIAtFirstPUT {
+			t.Fatalf("OnURI check failed: uri=%q beforePUT=%v", onURICalledWith, sawURIAtFirstPUT)
+		}
+		if meta.ID != "drv-uploaded-1" || meta.Size != 10 || meta.HeadRevisionID != "rev-u1" {
+			t.Fatalf("unexpected meta: %+v", meta)
+		}
+		if !bytes.Equal(st.uploaded, payload) {
+			t.Fatalf("uploaded = %q, want %q", st.uploaded, payload)
+		}
+	})
+
+	t.Run("quantum_256k_multi_chunk_upload", func(t *testing.T) {
+		const quantum int64 = 256 * 1024
+		payload := bytes.Repeat([]byte("Q"), int(quantum)+17)
+		srv, st := newMockUploadServer(t, int64(len(payload)))
+		cl := newTestDriveClient(t, ClientOptions{HTTPClient: srv.Client(), Endpoint: srv.URL})
+
+		meta, err := cl.CreateFileResumable(ctx, ResumableUploadRequest{
+			Name:      "quantum.bin",
+			Content:   bytes.NewReader(payload),
+			Size:      int64(len(payload)),
+			ChunkSize: quantum,
+		})
+		if err != nil {
+			t.Fatalf("256 KiB quantum CreateFileResumable: %v", err)
+		}
+		if meta.Size != int64(len(payload)) || !bytes.Equal(st.uploaded, payload) {
+			t.Fatalf("quantum uploaded mismatch: metaSize=%d uploaded=%d", meta.Size, len(st.uploaded))
+		}
+		if len(st.calls) != 3 {
+			t.Fatalf("calls = %v, want 3 (init + 256KiB chunk + final 17B chunk)", st.calls)
+		}
+	})
+
+	t.Run("zero_byte_upload", func(t *testing.T) {
+		srv, st := newMockUploadServer(t, 0)
+		cl := newTestDriveClient(t, ClientOptions{HTTPClient: srv.Client(), Endpoint: srv.URL})
+
+		meta, err := cl.CreateFileResumable(ctx, ResumableUploadRequest{
+			ParentDriveID: "parent-1",
+			Name:          "empty.txt",
+			Size:          0,
+		})
+		if err != nil {
+			t.Fatalf("zero-byte CreateFileResumable: %v", err)
+		}
+		if meta.ID != "drv-uploaded-1" || meta.Size != 0 {
+			t.Fatalf("unexpected zero-byte meta: %+v", meta)
+		}
+		if len(st.calls) != 2 {
+			t.Fatalf("calls = %v, want 2 (init + 0-byte PUT)", st.calls)
+		}
+	})
+}
+
+func TestResumableUpdateProbeExpiredFallbackAndHostLock(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("resume_from_existing_uri_308", func(t *testing.T) {
+		payload := []byte("abcdefghij")
+		srv, st := newMockUploadServer(t, int64(len(payload)))
+		// Simulate server already having bytes [0..4).
+		st.uploaded = append([]byte(nil), payload[:4]...)
+		cl := newTestDriveClient(t, ClientOptions{HTTPClient: srv.Client(), Endpoint: srv.URL})
+
+		meta, err := cl.UpdateFileResumable(ctx, ResumableUploadRequest{
+			DriveID:     "drv-existing",
+			Content:     bytes.NewReader(payload),
+			Size:        int64(len(payload)),
+			ExistingURI: srv.URL + "/upload/session-1",
+			ChunkSize:   3,
+		})
+		if err != nil {
+			t.Fatalf("UpdateFileResumable resume: %v", err)
+		}
+		if meta.ID != "drv-uploaded-1" || !bytes.Equal(st.uploaded, payload) {
+			t.Fatalf("resumed upload mismatch: meta=%+v uploaded=%q", meta, st.uploaded)
+		}
+	})
+
+	t.Run("probe_200_completes_immediately", func(t *testing.T) {
+		srv, st := newMockUploadServer(t, 10)
+		st.doneOnProbe = true
+		cl := newTestDriveClient(t, ClientOptions{HTTPClient: srv.Client(), Endpoint: srv.URL})
+
+		meta, err := cl.UpdateFileResumable(ctx, ResumableUploadRequest{
+			DriveID:     "drv-existing",
+			Content:     bytes.NewReader(make([]byte, 10)),
+			Size:        10,
+			ExistingURI: srv.URL + "/upload/session-1",
+		})
+		if err != nil {
+			t.Fatalf("probe 200 err = %v", err)
+		}
+		if meta.ID != "drv-resumed" || meta.HeadRevisionID != "rev-probe-done" {
+			t.Fatalf("unexpected probe-done meta: %+v", meta)
+		}
+	})
+
+	t.Run("expired_404_restarts_fresh_session", func(t *testing.T) {
+		payload := []byte("hello!")
+		srv, st := newMockUploadServer(t, int64(len(payload)))
+		st.expireOnce.Store(true)
+		cl := newTestDriveClient(t, ClientOptions{HTTPClient: srv.Client(), Endpoint: srv.URL})
+
+		var newURIs []string
+		meta, err := cl.UpdateFileResumable(ctx, ResumableUploadRequest{
+			DriveID:     "drv-expired",
+			Content:     bytes.NewReader(payload),
+			Size:        int64(len(payload)),
+			ExistingURI: srv.URL + "/upload/session-1",
+			ChunkSize:   1024,
+			OnURI: func(uri string) error {
+				newURIs = append(newURIs, uri)
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("expired URI fallback err = %v", err)
+		}
+		if len(newURIs) != 1 || meta.ID != "drv-uploaded-1" || !bytes.Equal(st.uploaded, payload) {
+			t.Fatalf("unexpected fallback result: newURIs=%v uploaded=%q meta=%+v", newURIs, st.uploaded, meta)
+		}
+	})
+
+	t.Run("host_mismatch_rejected_INV_SEC_02", func(t *testing.T) {
+		srv, st := newMockUploadServer(t, 4)
+		cl := newTestDriveClient(t, ClientOptions{HTTPClient: srv.Client(), Endpoint: srv.URL})
+
+		// Caller ExistingURI targeting evil host must be rejected before any request.
+		if _, err := cl.UpdateFileResumable(ctx, ResumableUploadRequest{
+			DriveID:     "drv-1",
+			Content:     bytes.NewReader([]byte("abcd")),
+			Size:        4,
+			ExistingURI: "https://evil.example/upload/session",
+		}); !errors.Is(err, ErrUploadHostMismatch) {
+			t.Fatalf("evil ExistingURI err = %v, want ErrUploadHostMismatch", err)
+		}
+		if len(st.calls) != 0 {
+			t.Fatalf("expected 0 HTTP calls for invalid ExistingURI, got %v", st.calls)
+		}
+
+		// Malicious Location redirect returned by server must also fail closed.
+		st.returnHost = "https://attacker.invalid"
+		if _, err := cl.CreateFileResumable(ctx, ResumableUploadRequest{
+			Name:    "secret.txt",
+			Content: bytes.NewReader([]byte("abcd")),
+			Size:    4,
+		}); !errors.Is(err, ErrUploadHostMismatch) {
+			t.Fatalf("evil Location err = %v, want ErrUploadHostMismatch", err)
+		}
+	})
+}
+
+func TestFolderPatchMetaChildrenAndErrorClassification(t *testing.T) {
+	ctx := context.Background()
+	var patchBody map[string]any
+	var listQuery string
+	var listCalls atomic.Int32
+	createdIDs := make(map[string]bool)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/files/generateIds"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"ids": []string{"pregen-dir-1"}})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/files"):
+			var reqBody map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&reqBody)
+			id := "drv-dir-1"
+			if supplied, _ := reqBody["id"].(string); supplied != "" {
+				id = supplied
+			}
+			if createdIDs[id] {
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{"code": 409, "message": "File already exists"},
+				})
+				return
+			}
+			createdIDs[id] = true
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":          id,
+				"name":        reqBody["name"],
+				"mimeType":    MimeTypeFolder,
+				"parents":     reqBody["parents"],
+				"webViewLink": "https://drive.google.com/drive/folders/" + id,
+			})
+		case r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/files/"):
+			_ = json.NewDecoder(r.Body).Decode(&patchBody)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":       "drv-file-1",
+				"name":     "renamed.txt",
+				"trashed":  patchBody["trashed"],
+				"mimeType": "text/plain",
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/files/drv-file-1"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":             "drv-file-1",
+				"name":           "meta.txt",
+				"size":           "42",
+				"headRevisionId": "rev-m",
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/files"):
+			listQuery = r.URL.Query().Get("q")
+			listCalls.Add(1)
+			if strings.Contains(listQuery, "drv-dir-paged") && r.URL.Query().Get("pageToken") == "" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"nextPageToken": "page-2",
+					"files":         []map[string]any{},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"files": []map[string]any{{"id": "child-1"}},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cl := newTestDriveClient(t, ClientOptions{HTTPClient: srv.Client(), Endpoint: srv.URL})
+
+	genID, err := cl.GenerateFileID(ctx)
+	if err != nil || genID != "pregen-dir-1" {
+		t.Fatalf("GenerateFileID = (%q, %v)", genID, err)
+	}
+	dirMeta, err := cl.CreateFolder(ctx, "", "NewFolder", 1700000000_000000000, genID)
+	if err != nil || dirMeta.ID != "pregen-dir-1" || dirMeta.MimeType != MimeTypeFolder {
+		t.Fatalf("CreateFolder = (%+v, %v)", dirMeta, err)
+	}
+	if _, dupErr := cl.CreateFolder(ctx, "", "NewFolder", 1700000000_000000000, genID); !errors.Is(dupErr, ErrConflict) {
+		t.Fatalf("duplicate CreateFolder err = %v, want ErrConflict", dupErr)
+	}
+
+	trashedTrue := true
+	newName := "renamed.txt"
+	newTime := int64(1700000005_000000000)
+	patched, err := cl.PatchFileMetadata(ctx, "drv-file-1", MetadataPatch{
+		Name:          &newName,
+		AddParents:    []string{"p-new"},
+		RemoveParents: []string{"p-old"},
+		Trashed:       &trashedTrue,
+		ModifiedTime:  &newTime,
+	})
+	if err != nil || !patched.Trashed || patched.Name != "renamed.txt" {
+		t.Fatalf("PatchFileMetadata = (%+v, %v)", patched, err)
+	}
+
+	// Ensure trashed=false is explicitly sent via ForceSendFields.
+	trashedFalse := false
+	if _, err := cl.PatchFileMetadata(ctx, "drv-file-1", MetadataPatch{Trashed: &trashedFalse}); err != nil {
+		t.Fatalf("PatchFileMetadata untrash: %v", err)
+	}
+	if v, ok := patchBody["trashed"]; !ok || v != false {
+		t.Fatalf("expected trashed=false sent explicitly, got patchBody=%v", patchBody)
+	}
+
+	gotMeta, err := cl.GetFileMeta(ctx, "drv-file-1")
+	if err != nil || gotMeta.Size != 42 || gotMeta.HeadRevisionID != "rev-m" {
+		t.Fatalf("GetFileMeta = (%+v, %v)", gotMeta, err)
+	}
+
+	listCalls.Store(0)
+	hasChildren, err := cl.HasNonTrashedChildren(ctx, "drv-dir-paged")
+	if err != nil || !hasChildren || listCalls.Load() != 2 || !strings.Contains(listQuery, "'drv-dir-paged' in parents and trashed = false") {
+		t.Fatalf("paged HasNonTrashedChildren = (%v, %v) calls=%d query=%q", hasChildren, err, listCalls.Load(), listQuery)
+	}
+
+	// Verify terminal vs retryable error classification helpers.
+	quotaSrv, quotaState := newMockUploadServer(t, 4)
+	quotaState.force403 = "storageQuotaExceeded"
+	qClient := newTestDriveClient(t, ClientOptions{HTTPClient: quotaSrv.Client(), Endpoint: quotaSrv.URL})
+	_, quotaErr := qClient.CreateFolder(ctx, "root", "fail", 0, "")
+	if !errors.Is(quotaErr, ErrStorageQuotaExceeded) || !IsTerminalDriveError(quotaErr) || IsRetryableDriveError(quotaErr) {
+		t.Fatalf("storageQuotaExceeded classification failed: err=%v term=%v retry=%v", quotaErr, IsTerminalDriveError(quotaErr), IsRetryableDriveError(quotaErr))
+	}
+
+	// Confirm mock upload fixture rejects mismatched Content-Range offsets.
+	badRangeSrv, _ := newMockUploadServer(t, 8)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPut, badRangeSrv.URL+"/upload/session-1", strings.NewReader("abcd"))
+	req.Header.Set("Content-Range", "bytes 1-4/8")
+	resp, rErr := badRangeSrv.Client().Do(req)
+	if rErr != nil {
+		t.Fatalf("mock PUT bad Content-Range: %v", rErr)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on mismatched Content-Range, got %d", resp.StatusCode)
+	}
+
+	gRateLimit := &googleapi.Error{Code: 403, Errors: []googleapi.ErrorItem{{Reason: "rateLimitExceeded"}}}
+	gBadReq := &googleapi.Error{Code: 400}
+	g503 := &googleapi.Error{Code: 503}
+	if IsTerminalDriveError(gRateLimit) || !IsRetryableDriveError(gRateLimit) {
+		t.Fatal("expected 403 rateLimitExceeded to be retryable")
+	}
+	if !IsTerminalDriveError(gBadReq) || IsRetryableDriveError(gBadReq) {
+		t.Fatal("expected 400 to be terminal")
+	}
+	if IsTerminalDriveError(g503) || !IsRetryableDriveError(g503) {
+		t.Fatal("expected 503 to be retryable")
+	}
+	if IsTerminalDriveError(auth.ErrAuthRequired) || IsRetryableDriveError(auth.ErrAuthRequired) {
+		t.Fatal("expected ErrAuthRequired to be neither terminal nor generic-retryable")
+	}
+}
+
+func TestWriteSecurityRedactionRedirectLockAndQuota(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. ErrUploadHostMismatch must omit raw userinfo & query tokens.
+	srv, st := newMockUploadServer(t, 4)
+	cl := newTestDriveClient(t, ClientOptions{HTTPClient: srv.Client(), Endpoint: srv.URL})
+	secretURI := "https://alice:topsecret@evil.example/upload?access_token=ya29.supersecret"
+	_, hostErr := cl.UpdateFileResumable(ctx, ResumableUploadRequest{
+		DriveID:     "drv-sec",
+		Content:     bytes.NewReader([]byte("abcd")),
+		Size:        4,
+		ExistingURI: secretURI,
+	})
+	if !errors.Is(hostErr, ErrUploadHostMismatch) {
+		t.Fatalf("expected ErrUploadHostMismatch, got %v", hostErr)
+	}
+	for _, leak := range []string{"topsecret", "ya29.supersecret", "access_token", "alice"} {
+		if strings.Contains(hostErr.Error(), leak) {
+			t.Fatalf("ErrUploadHostMismatch leaked %q: %v", leak, hostErr)
+		}
+	}
+
+	// 2. parseUploadRangeHeader redacts Bearer/ya29 and rejects MaxInt64 overflow.
+	if _, rErr := parseUploadRangeHeader("bytes=0-99999999999999999999"); rErr == nil {
+		t.Fatal("expected parse error for oversized range")
+	}
+	if _, rErr := parseUploadRangeHeader(fmt.Sprintf("bytes=0-%d", math.MaxInt64)); rErr == nil {
+		t.Fatal("expected MaxInt64 overflow rejection")
+	}
+	if _, rErr := parseUploadRangeHeader("Bearer ya29.range-secret"); rErr == nil || strings.Contains(rErr.Error(), "ya29.range-secret") {
+		t.Fatalf("expected redacted Range error, got %v", rErr)
+	}
+
+	// 3. 3xx redirect from initiation/PUT fails closed without following redirect target.
+	var redirectTargetHit atomic.Bool
+	evilTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirectTargetHit.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer evilTarget.Close()
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", evilTarget.URL+"/steal")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer redirSrv.Close()
+	rClient := newTestDriveClient(t, ClientOptions{HTTPClient: redirSrv.Client(), Endpoint: redirSrv.URL})
+	if _, rErr := rClient.CreateFileResumable(ctx, ResumableUploadRequest{Name: "x.txt", Size: 0}); !errors.Is(rErr, ErrUploadHostMismatch) {
+		t.Fatalf("expected ErrUploadHostMismatch on 302 redirect, got %v", rErr)
+	}
+	if redirectTargetHit.Load() {
+		t.Fatal("3xx redirect target was unexpectedly contacted")
+	}
+
+	// 4. CreateFileResumable and UpdateFileResumable propagate ErrStorageQuotaExceeded.
+	st.force403 = "storageQuotaExceeded"
+	if _, err := cl.CreateFileResumable(ctx, ResumableUploadRequest{Name: "q.bin", Size: 0}); !errors.Is(err, ErrStorageQuotaExceeded) {
+		t.Fatalf("CreateFileResumable quota err = %v, want ErrStorageQuotaExceeded", err)
+	}
+	if _, err := cl.UpdateFileResumable(ctx, ResumableUploadRequest{DriveID: "drv-q", Size: 0}); !errors.Is(err, ErrStorageQuotaExceeded) {
+		t.Fatalf("UpdateFileResumable quota err = %v, want ErrStorageQuotaExceeded", err)
+	}
+}

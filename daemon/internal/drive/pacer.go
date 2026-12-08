@@ -27,6 +27,10 @@ var (
 	ErrAbusiveFile = errors.New("google drive: cannot download abusive file")
 	// ErrDownloadQuotaExceeded indicates HTTP 403 downloadQuotaExceeded (terminal, no retry).
 	ErrDownloadQuotaExceeded = errors.New("google drive: download quota exceeded")
+	// ErrStorageQuotaExceeded indicates HTTP 403 storageQuotaExceeded (terminal, no retry).
+	ErrStorageQuotaExceeded = errors.New("google drive: storage quota exceeded")
+	// ErrConflict indicates HTTP 409 conflict (e.g. duplicate pre-generated file/folder ID).
+	ErrConflict = errors.New("google drive: conflict")
 	// ErrOffline indicates Drive is currently unreachable or inside sticky offline backoff.
 	ErrOffline = errors.New("google drive: offline")
 )
@@ -214,6 +218,8 @@ func classifyHTTPStatus(code int, reasons []string, retryAfterHeader, msg string
 				return false, 0, fmt.Errorf("%w: %s", ErrAbusiveFile, safeMsg)
 			case strings.EqualFold(reason, "downloadQuotaExceeded"):
 				return false, 0, fmt.Errorf("%w: %s", ErrDownloadQuotaExceeded, safeMsg)
+			case strings.EqualFold(reason, "storageQuotaExceeded"):
+				return false, 0, fmt.Errorf("%w: %s", ErrStorageQuotaExceeded, safeMsg)
 			}
 		}
 		for _, reason := range reasons {
@@ -223,11 +229,11 @@ func classifyHTTPStatus(code int, reasons []string, retryAfterHeader, msg string
 				strings.EqualFold(reason, "backendError"),
 				strings.EqualFold(reason, "internalError"):
 				ra, _ := ParseRetryAfter(retryAfterHeader, now)
-				return true, ra, fmt.Errorf("google drive HTTP 403 (%s): %s", reason, safeMsg)
+				return true, ra, fmt.Errorf("google drive HTTP 403 (%s): %s", config.RedactString(reason), safeMsg)
 			}
 		}
 		if len(reasons) > 0 {
-			return false, 0, fmt.Errorf("google drive HTTP 403 (%s): %s", reasons[0], safeMsg)
+			return false, 0, fmt.Errorf("google drive HTTP 403 (%s): %s", config.RedactString(reasons[0]), safeMsg)
 		}
 		return false, 0, fmt.Errorf("google drive HTTP 403: %s", safeMsg)
 	}
@@ -235,6 +241,10 @@ func classifyHTTPStatus(code int, reasons []string, retryAfterHeader, msg string
 	if code == http.StatusTooManyRequests {
 		ra, _ := ParseRetryAfter(retryAfterHeader, now)
 		return true, ra, fmt.Errorf("google drive HTTP 429: %s", safeMsg)
+	}
+
+	if code == http.StatusConflict {
+		return false, 0, fmt.Errorf("%w: google drive HTTP 409: %s", ErrConflict, safeMsg)
 	}
 
 	if code >= 500 && code <= 599 {

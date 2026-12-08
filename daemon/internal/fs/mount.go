@@ -45,12 +45,16 @@ type OpenHandleTracker interface {
 	OnRelease(nodeID int64)
 }
 
-// MountOptions configures mounting OmaGDrive via FUSE3.
+// MountOptions configures a live FUSE3 mount for OmaGDrive.
 type MountOptions struct {
 	Mountpoint          string
 	Store               *store.Store
 	Reader              ContentReader
+	Blobs               *store.BlobStore
+	Hydrator            WriteHydrator
 	HandleTracker       OpenHandleTracker
+	UploadNotifier      UploadNotifier
+	UploadDebounce      time.Duration
 	AccessFlushInterval time.Duration
 	Logger              *slog.Logger
 	DebugFUSE           bool
@@ -61,6 +65,7 @@ type MountOptions struct {
 type MountedFS struct {
 	mountpoint string
 	store      *store.Store
+	state      *mountState
 	server     *fuse.Server
 	logger     *slog.Logger
 
@@ -202,7 +207,8 @@ func Mount(ctx context.Context, opts MountOptions) (*MountedFS, error) {
 	if _, err := opts.Store.GetNode(ctx, store.RootNodeID); err != nil {
 		return nil, fmt.Errorf("load root node: %w", err)
 	}
-	rootNode := newDriveNode(store.RootNodeID, opts.Store, opts.Reader, opts.HandleTracker, logger)
+	mState := newMountState(opts, logger)
+	rootNode := newDriveNode(store.RootNodeID, mState)
 	uid, gid := currentUIDGID()
 	entryTimeout := time.Second
 	attrTimeout := time.Second
@@ -280,6 +286,7 @@ func Mount(ctx context.Context, opts MountOptions) (*MountedFS, error) {
 	m := &MountedFS{
 		mountpoint: cleanMount,
 		store:      opts.Store,
+		state:      mState,
 		server:     server,
 		logger:     logger,
 		flushStop:  make(chan struct{}),
@@ -366,6 +373,7 @@ func (m *MountedFS) Unmount(ctx context.Context) error {
 	if m.unmounted {
 		return nil
 	}
+	defer m.state.stop()
 
 	m.stopFlusher(ctx)
 

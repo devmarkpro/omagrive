@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -32,6 +34,7 @@ import (
 	"github.com/devmarkpro/omagrive/daemon/internal/drive"
 	omafs "github.com/devmarkpro/omagrive/daemon/internal/fs"
 	"github.com/devmarkpro/omagrive/daemon/internal/store"
+	"github.com/devmarkpro/omagrive/daemon/internal/syncer"
 )
 
 func requireDaemonFUSE(t *testing.T) {
@@ -515,29 +518,73 @@ type mockDriveTreeItem struct {
 	Body        []byte
 }
 
+type mockWireFileMeta struct {
+	ID           string          `json:"id"`
+	Name         string          `json:"name"`
+	MimeType     string          `json:"mimeType"`
+	Parents      []string        `json:"parents,omitempty"`
+	Size         string          `json:"size,omitempty"`
+	MD5Checksum  string          `json:"md5Checksum,omitempty"`
+	HeadRevID    string          `json:"headRevisionId,omitempty"`
+	WebViewLink  string          `json:"webViewLink,omitempty"`
+	ModifiedTime string          `json:"modifiedTime"`
+	Trashed      bool            `json:"trashed,omitempty"`
+	Capabilities map[string]bool `json:"capabilities"`
+}
+
+type mockUploadSession struct {
+	driveID  string
+	isUpdate bool
+	meta     mockWireFileMeta
+	buf      []byte
+}
+
+type statefulMockDriveServer struct {
+	srv      *httptest.Server
+	mu       sync.Mutex
+	byID     map[string]mockWireFileMeta
+	dataByID map[string][]byte
+	sessions map[string]*mockUploadSession
+	nextID   int
+	nextRev  int
+}
+
+func (m *statefulMockDriveServer) findByName(parentID, name string) (mockWireFileMeta, []byte, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, meta := range m.byID {
+		if !meta.Trashed && meta.Name == name && slices.Contains(meta.Parents, parentID) {
+			return meta, slices.Clone(m.dataByID[id]), true
+		}
+	}
+	return mockWireFileMeta{}, nil, false
+}
+
+func (m *statefulMockDriveServer) dataByIDCopy(id string) ([]byte, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b, ok := m.dataByID[id]
+	return slices.Clone(b), ok
+}
+
 func newMockDriveTreeServer(t *testing.T, rootID string, items []mockDriveTreeItem) *httptest.Server {
 	t.Helper()
-	type fileMeta struct {
-		ID           string          `json:"id"`
-		Name         string          `json:"name"`
-		MimeType     string          `json:"mimeType"`
-		Parents      []string        `json:"parents"`
-		Size         string          `json:"size,omitempty"`
-		MD5Checksum  string          `json:"md5Checksum,omitempty"`
-		HeadRevID    string          `json:"headRevisionId,omitempty"`
-		WebViewLink  string          `json:"webViewLink,omitempty"`
-		ModifiedTime string          `json:"modifiedTime"`
-		Capabilities map[string]bool `json:"capabilities"`
+	return newStatefulMockDriveTreeServer(t, rootID, items).srv
+}
+
+func newStatefulMockDriveTreeServer(t *testing.T, rootID string, items []mockDriveTreeItem) *statefulMockDriveServer {
+	t.Helper()
+	st := &statefulMockDriveServer{
+		byID:     make(map[string]mockWireFileMeta, len(items)),
+		dataByID: make(map[string][]byte, len(items)),
+		sessions: make(map[string]*mockUploadSession),
 	}
-	byID := make(map[string]fileMeta, len(items))
-	dataByID := make(map[string][]byte, len(items))
-	list := make([]fileMeta, 0, len(items))
 	for _, it := range items {
 		mime := it.MimeType
 		if mime == "" {
 			mime = "application/octet-stream"
 		}
-		meta := fileMeta{
+		meta := mockWireFileMeta{
 			ID:           it.ID,
 			Name:         it.Name,
 			MimeType:     mime,
@@ -551,23 +598,155 @@ func newMockDriveTreeServer(t *testing.T, rootID string, items []mockDriveTreeIt
 			meta.Size = strconv.Itoa(len(it.Body))
 			meta.MD5Checksum = hex.EncodeToString(sum[:])
 			meta.HeadRevID = "rev-1"
-			dataByID[it.ID] = it.Body
+			st.dataByID[it.ID] = it.Body
 		}
-		byID[it.ID] = meta
-		list = append(list, meta)
+		st.byID[it.ID] = meta
 	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.URL.Path == "/drive/v3/changes/startPageToken":
 			_ = json.NewEncoder(w).Encode(map[string]any{"startPageToken": "tok-1"})
+		case r.URL.Path == "/drive/v3/files/generateIds":
+			st.mu.Lock()
+			st.nextID++
+			id := fmt.Sprintf("drv-gen-%d", st.nextID)
+			st.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"ids": []string{id}})
 		case r.URL.Path == "/drive/v3/files/root":
 			_ = json.NewEncoder(w).Encode(map[string]any{"id": rootID, "name": "My Drive", "mimeType": drive.MimeTypeFolder})
+		case (r.Method == http.MethodPost || r.Method == http.MethodPatch) && strings.HasPrefix(r.URL.Path, "/upload/drive/v3/files"):
+			var reqMeta mockWireFileMeta
+			_ = json.NewDecoder(r.Body).Decode(&reqMeta)
+			st.mu.Lock()
+			st.nextID++
+			sessPath := fmt.Sprintf("/upload/session-%d", st.nextID)
+			driveID := strings.TrimPrefix(r.URL.Path, "/upload/drive/v3/files")
+			driveID = strings.TrimPrefix(driveID, "/")
+			isUpdate := driveID != ""
+			if !isUpdate {
+				if reqMeta.ID != "" {
+					driveID = reqMeta.ID
+				} else {
+					driveID = fmt.Sprintf("drv-up-%d", st.nextID)
+				}
+				reqMeta.ID = driveID
+			}
+			st.sessions[sessPath] = &mockUploadSession{driveID: driveID, isUpdate: isUpdate, meta: reqMeta}
+			st.mu.Unlock()
+			w.Header().Set("Location", srv.URL+sessPath)
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/upload/session-"):
+			chunk, _ := io.ReadAll(r.Body)
+			st.mu.Lock()
+			sess, ok := st.sessions[r.URL.Path]
+			if !ok {
+				st.mu.Unlock()
+				http.NotFound(w, r)
+				return
+			}
+			sess.buf = append(sess.buf, chunk...)
+			complete := true
+			if cr := r.Header.Get("Content-Range"); cr != "" && !strings.HasPrefix(cr, "bytes */") {
+				if slash := strings.LastIndex(cr, "/"); slash > 0 {
+					if total, err := strconv.Atoi(cr[slash+1:]); err == nil && len(sess.buf) < total {
+						complete = false
+					}
+				}
+			}
+			if !complete {
+				w.Header().Set("Range", fmt.Sprintf("bytes=0-%d", len(sess.buf)-1))
+				st.mu.Unlock()
+				w.WriteHeader(http.StatusPermanentRedirect)
+				return
+			}
+			st.nextRev++
+			sum := md5.Sum(sess.buf) // #nosec G401 -- matches Google Drive v3 md5Checksum
+			meta := st.byID[sess.driveID]
+			if !sess.isUpdate {
+				meta = sess.meta
+				meta.ID = sess.driveID
+				if meta.MimeType == "" {
+					meta.MimeType = "application/octet-stream"
+				}
+				meta.Capabilities = map[string]bool{"canDownload": true, "canEdit": true, "canTrash": true}
+			} else if sess.meta.ModifiedTime != "" {
+				meta.ModifiedTime = sess.meta.ModifiedTime
+			}
+			if meta.ModifiedTime == "" {
+				meta.ModifiedTime = "2026-01-01T00:00:00Z"
+			}
+			meta.Size = strconv.Itoa(len(sess.buf))
+			meta.MD5Checksum = hex.EncodeToString(sum[:])
+			meta.HeadRevID = fmt.Sprintf("rev-up-%d", st.nextRev)
+			st.byID[sess.driveID] = meta
+			st.dataByID[sess.driveID] = slices.Clone(sess.buf)
+			delete(st.sessions, r.URL.Path)
+			st.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(meta)
+		case r.URL.Path == "/drive/v3/files" && r.Method == http.MethodPost:
+			var reqMeta mockWireFileMeta
+			if err := json.NewDecoder(r.Body).Decode(&reqMeta); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			st.mu.Lock()
+			if reqMeta.ID == "" {
+				st.nextID++
+				reqMeta.ID = fmt.Sprintf("drv-obj-%d", st.nextID)
+			}
+			if reqMeta.ModifiedTime == "" {
+				reqMeta.ModifiedTime = "2026-01-01T00:00:00Z"
+			}
+			reqMeta.Capabilities = map[string]bool{"canDownload": true, "canEdit": true, "canTrash": true}
+			st.byID[reqMeta.ID] = reqMeta
+			st.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(reqMeta)
 		case r.URL.Path == "/drive/v3/files":
+			st.mu.Lock()
+			list := make([]mockWireFileMeta, 0, len(st.byID))
+			for _, meta := range st.byID {
+				if !meta.Trashed {
+					list = append(list, meta)
+				}
+			}
+			st.mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{"files": list})
+		case strings.HasPrefix(r.URL.Path, "/drive/v3/files/") && r.Method == http.MethodPatch:
+			id := strings.TrimPrefix(r.URL.Path, "/drive/v3/files/")
+			var patch struct {
+				Name         *string `json:"name"`
+				ModifiedTime *string `json:"modifiedTime"`
+				Trashed      *bool   `json:"trashed"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&patch)
+			st.mu.Lock()
+			meta, ok := st.byID[id]
+			if !ok {
+				st.mu.Unlock()
+				http.NotFound(w, r)
+				return
+			}
+			if patch.Name != nil {
+				meta.Name = *patch.Name
+			}
+			if patch.ModifiedTime != nil {
+				meta.ModifiedTime = *patch.ModifiedTime
+			}
+			if patch.Trashed != nil {
+				meta.Trashed = *patch.Trashed
+			}
+			st.byID[id] = meta
+			st.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(meta)
 		case strings.HasPrefix(r.URL.Path, "/drive/v3/files/"):
 			id := strings.TrimPrefix(r.URL.Path, "/drive/v3/files/")
-			meta, ok := byID[id]
+			st.mu.Lock()
+			meta, ok := st.byID[id]
+			body := slices.Clone(st.dataByID[id])
+			st.mu.Unlock()
 			if !ok {
 				http.NotFound(w, r)
 				return
@@ -576,7 +755,6 @@ func newMockDriveTreeServer(t *testing.T, rootID string, items []mockDriveTreeIt
 				_ = json.NewEncoder(w).Encode(meta)
 				return
 			}
-			body := dataByID[id]
 			start, end := 0, len(body)-1
 			if rng := strings.TrimPrefix(r.Header.Get("Range"), "bytes="); rng != r.Header.Get("Range") {
 				parts := strings.SplitN(rng, "-", 2)
@@ -598,7 +776,8 @@ func newMockDriveTreeServer(t *testing.T, rootID string, items []mockDriveTreeIt
 		}
 	}))
 	t.Cleanup(srv.Close)
-	return srv
+	st.srv = srv
+	return st
 }
 
 func newMultiFileMockDrive(t *testing.T, files map[string][]byte) *httptest.Server {
@@ -1006,4 +1185,80 @@ func TestFUSE_PinUnpinAndOfflineReboot(t *testing.T) {
 		t.Fatalf("offline unhydrated A/alpha.bin took %v, expected prompt EIO", elapsed)
 	}
 	h2.waitCleanExit(t, cancel2, mountDir)
+}
+
+func TestFUSE_DaemonWriteAndUpload(t *testing.T) {
+	requireDaemonFUSE(t)
+	paths := isolateDaemonEnv(t)
+
+	const (
+		accountID = "acct-write-upload-1"
+		rootID    = "drv-root-write"
+	)
+	seedAuthenticatedAccount(t, paths, accountID, "writer@example.com")
+
+	mockSrv := newStatefulMockDriveTreeServer(t, rootID, []mockDriveTreeItem{
+		{
+			ID:      "drv-exist",
+			Name:    "existing.txt",
+			Parents: []string{rootID},
+			Body:    []byte("initial-body"),
+		},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	upCh := make(chan *syncer.Uploader, 1)
+	h, mountedCh, crawlCh := startTestDaemon(t, ctx, cancel, paths.MountDir, &daemonHooks{
+		endpoint: oauth2.Endpoint{
+			AuthURL:  "https://accounts.google.com/o/oauth2/v2/auth",
+			TokenURL: mockSrv.srv.URL + "/token",
+		},
+		driveEndpoint:     mockSrv.srv.URL,
+		httpClient:        mockSrv.srv.Client(),
+		accessFlushPeriod: 50 * time.Millisecond,
+		uploadDebounce:    10 * time.Millisecond,
+		onUploaderReady: func(up *syncer.Uploader) {
+			upCh <- up
+		},
+	})
+	waitDaemonMounted(t, h, mountedCh)
+	up := <-upCh
+	waitDaemonCrawl(t, crawlCh, 1)
+
+	if err := os.Mkdir(filepath.Join(paths.MountDir, "CreatedDir"), 0o755); err != nil {
+		t.Fatalf("Mkdir CreatedDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(paths.MountDir, "CreatedDir", "new.txt"), []byte("hello-daemon-upload"), 0o600); err != nil {
+		t.Fatalf("WriteFile new.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(paths.MountDir, "existing.txt"), []byte("UPDATED-body"), 0o600); err != nil {
+		t.Fatalf("WriteFile existing.txt: %v", err)
+	}
+
+	pollDaemonCond(t, 10*time.Second, "mock Drive receives created folder, created file, updated file, and local queue drains", func() bool {
+		dirMeta, _, dirOK := mockSrv.findByName(rootID, "CreatedDir")
+		if !dirOK || dirMeta.MimeType != drive.MimeTypeFolder {
+			return false
+		}
+		_, newBody, newOK := mockSrv.findByName(dirMeta.ID, "new.txt")
+		updBody, updOK := mockSrv.dataByIDCopy("drv-exist")
+		if !newOK || string(newBody) != "hello-daemon-upload" || !updOK || string(updBody) != "UPDATED-body" {
+			return false
+		}
+		return up.Status(ctx).PendingCount == 0
+	})
+
+	h.waitCleanExit(t, cancel, paths.MountDir)
+
+	stCheck, _ := openTestStoreAndBlobs(t, paths, accountID)
+	defer func() { _ = stCheck.Close() }()
+	pending, err := stCheck.CountPendingUploads(context.Background())
+	if err != nil || pending != 0 {
+		t.Fatalf("CountPendingUploads after upload = (%d, %v), want 0", pending, err)
+	}
+	existNode, err := stCheck.GetByDriveID(context.Background(), "drv-exist")
+	if err != nil || existNode.Dirty {
+		t.Fatalf("existing.txt post-upload = (%+v, %v), want clean", existNode, err)
+	}
 }

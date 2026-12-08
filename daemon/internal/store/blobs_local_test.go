@@ -1,0 +1,720 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func seedCleanDriveFileNode(t *testing.T, st *Store, ctx context.Context, name string, size int64) Node {
+	t.Helper()
+	n, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(RootNodeID),
+		DriveID:     strPtr("drv-" + name),
+		DriveName:   name,
+		Size:        size,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+		MTime:       1000,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode(%q): %v", name, err)
+	}
+	return n
+}
+
+func TestLocalBlobCreateWriteTruncateReadAndStat(t *testing.T) {
+	ctx := context.Background()
+	st, bs, _ := openTestBlobStore(t)
+
+	// Create local file + empty dirty blob.
+	localFile, err := st.CreateLocalNode(ctx, RootNodeID, "draft.txt", false, 5000, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode: %v", err)
+	}
+	if err := bs.CreateEmptyDirtyBlob(ctx, localFile.NodeID); err != nil {
+		t.Fatalf("CreateEmptyDirtyBlob: %v", err)
+	}
+	sz, mtime, exists, err := bs.StatLocalBlob(localFile.NodeID)
+	if err != nil || !exists || sz != 0 || mtime != 5000 {
+		t.Fatalf("StatLocalBlob initial = (%d, %d, %v, %v), want (0, 5000, true, nil)", sz, mtime, exists, err)
+	}
+
+	// Write at offset leaves zero hole + updates size/mtime/generation.
+	n, updated, err := bs.WriteLocalAt(ctx, localFile.NodeID, []byte("world"), 6, 7000)
+	if err != nil || n != 5 {
+		t.Fatalf("WriteLocalAt = (%d, %+v, %v)", n, updated, err)
+	}
+	if updated.Size != 11 || updated.MTime != 7000 || !updated.Dirty || updated.Generation != 2 {
+		t.Fatalf("updated after write = %+v", updated)
+	}
+
+	// Overwrite prefix without shrinking file size.
+	if _, updated, err = bs.WriteLocalAt(ctx, localFile.NodeID, []byte("hello"), 0, 8000); err != nil {
+		t.Fatalf("WriteLocalAt prefix: %v", err)
+	}
+	if updated.Size != 11 {
+		t.Fatalf("size after prefix write = %d, want 11", updated.Size)
+	}
+
+	buf := make([]byte, 16)
+	readN, err := bs.ReadLocalDirtyAt(ctx, localFile.NodeID, buf, 0)
+	if !errors.Is(err, io.EOF) || readN != 11 {
+		t.Fatalf("ReadLocalDirtyAt = (%d, %v), want (11, io.EOF)", readN, err)
+	}
+	want := []byte("hello\x00world")
+	if !bytes.Equal(buf[:readN], want) {
+		t.Fatalf("ReadLocalDirtyAt bytes = %q, want %q", buf[:readN], want)
+	}
+
+	if err := bs.SetLocalBlobMTime(ctx, localFile.NodeID, 9500); err != nil {
+		t.Fatalf("SetLocalBlobMTime: %v", err)
+	}
+	if err := bs.SyncLocalBlob(ctx, localFile.NodeID); err != nil {
+		t.Fatalf("SyncLocalBlob: %v", err)
+	}
+	sz, mtime, exists, err = bs.StatLocalBlob(localFile.NodeID)
+	if err != nil || !exists || sz != 11 || mtime != 9500 {
+		t.Fatalf("StatLocalBlob after mtime = (%d, %d, %v, %v)", sz, mtime, exists, err)
+	}
+
+	uploadOpID, err := st.EnqueueOrCoalesceContentUpload(ctx, localFile.NodeID, 0)
+	if err != nil {
+		t.Fatalf("EnqueueOrCoalesceContentUpload: %v", err)
+	}
+	f, uploadSize, err := bs.OpenLocalBlobForUpload(ctx, localFile.NodeID, uploadOpID, updated.Generation)
+	if err != nil {
+		t.Fatalf("OpenLocalBlobForUpload: %v", err)
+	}
+	if uploadSize != 11 {
+		_ = f.Close()
+		t.Fatalf("uploadSize = %d, want 11", uploadSize)
+	}
+	uploadedBytes, err := io.ReadAll(f)
+	_ = f.Close()
+	if err != nil || !bytes.Equal(uploadedBytes, want) {
+		t.Fatalf("uploaded bytes = (%q, %v), want %q", uploadedBytes, err, want)
+	}
+	if err := bs.RemoveUploadSnapshots(uploadOpID); err != nil {
+		t.Fatalf("RemoveUploadSnapshots: %v", err)
+	}
+
+	// TruncateLocal non-zero on dirty file preserves prefix and extends with zeros.
+	truncNode, err := bs.TruncateLocal(ctx, localFile.NodeID, 5, 9900)
+	if err != nil {
+		t.Fatalf("TruncateLocal shrink: %v", err)
+	}
+	if truncNode.Size != 5 || truncNode.MTime != 9900 {
+		t.Fatalf("truncNode = %+v", truncNode)
+	}
+}
+
+func TestLocalBlobHydrationGatesAndZeroTruncate(t *testing.T) {
+	ctx := context.Background()
+	st, bs, _ := openTestBlobStore(t)
+
+	// Uncached clean non-empty Drive file rejects partial write and non-zero truncate.
+	uncached := seedCleanDriveFileNode(t, st, ctx, "uncached.bin", 64)
+	if _, _, err := bs.WriteLocalAt(ctx, uncached.NodeID, []byte("x"), 0, 1200); !errors.Is(err, ErrIncompleteHydration) {
+		t.Fatalf("uncached WriteLocalAt err = %v, want ErrIncompleteHydration", err)
+	}
+	if _, err := bs.TruncateLocal(ctx, uncached.NodeID, 32, 1200); !errors.Is(err, ErrIncompleteHydration) {
+		t.Fatalf("uncached shrink TruncateLocal err = %v, want ErrIncompleteHydration", err)
+	}
+	if _, err := bs.TruncateLocal(ctx, uncached.NodeID, 128, 1200); !errors.Is(err, ErrIncompleteHydration) {
+		t.Fatalf("uncached extend TruncateLocal err = %v, want ErrIncompleteHydration", err)
+	}
+
+	// TruncateLocal(0) on uncached clean Drive file succeeds with zero downloads!
+	zeroed, err := bs.TruncateLocal(ctx, uncached.NodeID, 0, 1300)
+	if err != nil {
+		t.Fatalf("TruncateLocal(0) uncached err = %v", err)
+	}
+	if !zeroed.Dirty || zeroed.Size != 0 || zeroed.Generation != uncached.Generation+1 {
+		t.Fatalf("zeroed = %+v", zeroed)
+	}
+
+	// Clean 0-byte Drive file writes cleanly without needing hydration.
+	zeroClean := seedCleanDriveFileNode(t, st, ctx, "empty.bin", 0)
+	if _, written, err := bs.WriteLocalAt(ctx, zeroClean.NodeID, []byte("abc"), 0, 1400); err != nil || written.Size != 3 {
+		t.Fatalf("zeroClean WriteLocalAt = (%+v, %v)", written, err)
+	}
+
+	// Clean hydrated file allows partial edit and invalidates chunks.
+	hydrated := seedCleanDriveFileNode(t, st, ctx, "hydrated.bin", 8)
+	if err := bs.WriteChunk(ctx, hydrated.NodeID, 0, []byte("01234567")); err != nil {
+		t.Fatalf("WriteChunk: %v", err)
+	}
+	if _, edited, err := bs.WriteLocalAt(ctx, hydrated.NodeID, []byte("XY"), 3, 1500); err != nil || !edited.Dirty {
+		t.Fatalf("hydrated WriteLocalAt = (%+v, %v)", edited, err)
+	}
+	var chunkCnt int
+	if err := st.writer.QueryRowContext(ctx, `SELECT COUNT(*) FROM chunks WHERE node_id = ?`, hydrated.NodeID).Scan(&chunkCnt); err != nil {
+		t.Fatalf("count chunks: %v", err)
+	}
+	if chunkCnt != 0 {
+		t.Fatalf("chunk count after edit = %d, want 0", chunkCnt)
+	}
+}
+
+func TestLocalBlobSymlinkAndPermissionRejection(t *testing.T) {
+	ctx := context.Background()
+	st, bs, blobsDir := openTestBlobStore(t)
+
+	// Symlink in blob directory must fail Stat/Write/Truncate/Open/SetMTime.
+	fileNode := seedQueueTestFolderAndFile(t, st, ctx, "sym.txt", 0)
+	blobPath, err := bs.blobPath(fileNode.NodeID)
+	if err != nil {
+		t.Fatalf("blobPath: %v", err)
+	}
+	target := filepath.Join(blobsDir, "victim")
+	if err := os.WriteFile(target, []byte("keep"), 0o600); err != nil {
+		t.Fatalf("seed target: %v", err)
+	}
+	if err := os.Symlink(target, blobPath); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	if _, _, _, err := bs.StatLocalBlob(fileNode.NodeID); !errors.Is(err, ErrBlobSymlink) {
+		t.Fatalf("StatLocalBlob symlink err = %v, want ErrBlobSymlink", err)
+	}
+	if _, _, err := bs.WriteLocalAt(ctx, fileNode.NodeID, []byte("x"), 0, 100); !errors.Is(err, ErrBlobSymlink) {
+		t.Fatalf("WriteLocalAt symlink err = %v, want ErrBlobSymlink", err)
+	}
+	if _, err := bs.TruncateLocal(ctx, fileNode.NodeID, 0, 100); !errors.Is(err, ErrBlobSymlink) {
+		t.Fatalf("TruncateLocal symlink err = %v, want ErrBlobSymlink", err)
+	}
+	if err := bs.SetLocalBlobMTime(ctx, fileNode.NodeID, 200); !errors.Is(err, ErrBlobSymlink) {
+		t.Fatalf("SetLocalBlobMTime symlink err = %v, want ErrBlobSymlink", err)
+	}
+	if _, _, err := bs.OpenLocalBlobForUpload(ctx, fileNode.NodeID, 1, fileNode.Generation); !errors.Is(err, ErrBlobSymlink) {
+		t.Fatalf("OpenLocalBlobForUpload symlink err = %v, want ErrBlobSymlink", err)
+	}
+
+	// Read-only node & folder rejected.
+	roFile, _ := st.UpsertNode(ctx, Node{
+		ParentID:  intPtr(RootNodeID),
+		DriveID:   strPtr("ro-file"),
+		DriveName: "ro.txt",
+		CanEdit:   false,
+	})
+	if err := bs.CreateEmptyDirtyBlob(ctx, roFile.NodeID); !errors.Is(err, ErrPermission) {
+		t.Fatalf("CreateEmptyDirtyBlob ro err = %v, want ErrPermission", err)
+	}
+	dirNode, _ := st.CreateLocalNode(ctx, RootNodeID, "adir", true, 100, false)
+	if err := bs.CreateEmptyDirtyBlob(ctx, dirNode.NodeID); !errors.Is(err, ErrIsDir) {
+		t.Fatalf("CreateEmptyDirtyBlob dir err = %v, want ErrIsDir", err)
+	}
+}
+
+func TestLocalBlobOverflowOversizedTrimAndStaleRead(t *testing.T) {
+	ctx := context.Background()
+	st, bs, _ := openTestBlobStore(t)
+
+	nonZero := seedQueueTestFolderAndFile(t, st, ctx, "nz.bin", 10)
+	if err := bs.CreateEmptyDirtyBlob(ctx, nonZero.NodeID); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("CreateEmptyDirtyBlob(Size=10) err = %v, want EINVAL", err)
+	}
+
+	if _, _, err := bs.WriteLocalAt(ctx, nonZero.NodeID, []byte("ab"), math.MaxInt64-1, 100); !errors.Is(err, syscall.EFBIG) {
+		t.Fatalf("WriteLocalAt overflow err = %v, want EFBIG", err)
+	}
+
+	// Oversized stale blob on disk trims to newSize during WriteLocalAt.
+	blobPath, err := bs.blobPath(nonZero.NodeID)
+	if err != nil {
+		t.Fatalf("blobPath: %v", err)
+	}
+	if err := os.WriteFile(blobPath, bytes.Repeat([]byte("Z"), 64), 0o600); err != nil {
+		t.Fatalf("seed oversized blob: %v", err)
+	}
+	if _, updated, err := bs.WriteLocalAt(ctx, nonZero.NodeID, []byte("OK"), 0, 200); err != nil || updated.Size != 10 {
+		t.Fatalf("WriteLocalAt oversized trim = (%+v, %v)", updated, err)
+	}
+	if sz, _, exists, err := bs.StatLocalBlob(nonZero.NodeID); err != nil || !exists || sz != 10 {
+		t.Fatalf("expected oversized blob trimmed to 10, got (%d, %v, %v)", sz, exists, err)
+	}
+
+	cleanNode := seedCleanDriveFileNode(t, st, ctx, "clean-stale.bin", 8)
+	if _, err := bs.ReadLocalDirtyAt(ctx, cleanNode.NodeID, make([]byte, 4), 0); !errors.Is(err, ErrStaleNodeVersion) {
+		t.Fatalf("ReadLocalDirtyAt clean node err = %v, want ErrStaleNodeVersion", err)
+	}
+}
+
+func TestLocalBlobUndoJournalPreExtendTrimSnapshotAndMTimeSync(t *testing.T) {
+	ctx := context.Background()
+	st, bs, _ := openTestBlobStore(t)
+
+	// 1. Pre-extend trim after remote shrink (8 -> 4) prevents stale bytes leaking at [4..6).
+	shrinkWrite := seedCleanDriveFileNode(t, st, ctx, "shrink-write.bin", 4)
+	shrinkWritePath, _ := bs.blobPath(shrinkWrite.NodeID)
+	if err := os.WriteFile(shrinkWritePath, []byte("ABCDZZZZ"), 0o600); err != nil {
+		t.Fatalf("seed stale shrink-write blob: %v", err)
+	}
+	if _, err := st.writer.ExecContext(ctx, `INSERT INTO chunks (node_id, chunk_index, byte_len, last_accessed) VALUES (?, 0, 4, 1)`, shrinkWrite.NodeID); err != nil {
+		t.Fatalf("seed chunk shrinkWrite: %v", err)
+	}
+	if _, _, err := bs.WriteLocalAt(ctx, shrinkWrite.NodeID, []byte("XY"), 6, 300); err != nil {
+		t.Fatalf("WriteLocalAt post-shrink: %v", err)
+	}
+	gotSW, _ := os.ReadFile(shrinkWritePath)
+	if !bytes.Equal(gotSW, []byte("ABCD\x00\x00XY")) {
+		t.Fatalf("stale tail leaked after remote shrink + extend write: %q", gotSW)
+	}
+
+	shrinkTrunc := seedCleanDriveFileNode(t, st, ctx, "shrink-trunc.bin", 4)
+	shrinkTruncPath, _ := bs.blobPath(shrinkTrunc.NodeID)
+	if err := os.WriteFile(shrinkTruncPath, []byte("ABCDZZZZ"), 0o600); err != nil {
+		t.Fatalf("seed stale shrink-trunc blob: %v", err)
+	}
+	if _, err := st.writer.ExecContext(ctx, `INSERT INTO chunks (node_id, chunk_index, byte_len, last_accessed) VALUES (?, 0, 4, 1)`, shrinkTrunc.NodeID); err != nil {
+		t.Fatalf("seed chunk shrinkTrunc: %v", err)
+	}
+	if _, err := bs.TruncateLocal(ctx, shrinkTrunc.NodeID, 8, 300); err != nil {
+		t.Fatalf("TruncateLocal extend post-shrink: %v", err)
+	}
+	gotST, _ := os.ReadFile(shrinkTruncPath)
+	if !bytes.Equal(gotST, []byte("ABCD\x00\x00\x00\x00")) {
+		t.Fatalf("stale tail leaked after remote shrink + TruncateLocal(8): %q", gotST)
+	}
+
+	// 2. Failed SQLite commit on TruncateLocal(12 -> 7) and WriteLocalAt restores previous 12-byte dirty blob.
+	jNode, err := st.CreateLocalNode(ctx, RootNodeID, "journal.bin", false, 1000, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode journal.bin: %v", err)
+	}
+	if _, _, err := bs.WriteLocalAt(ctx, jNode.NodeID, []byte("0123456789AB"), 0, 5000); err != nil {
+		t.Fatalf("seed 12B dirty blob: %v", err)
+	}
+	jBlobPath, _ := bs.blobPath(jNode.NodeID)
+	bs.faultBeforeLocalBlobCommit = func(int64) error { return errors.New("injected sqlite fail") }
+	if _, err := bs.TruncateLocal(ctx, jNode.NodeID, 7, 9000); err == nil {
+		t.Fatal("expected TruncateLocal commit failure")
+	}
+	if _, _, err := bs.WriteLocalAt(ctx, jNode.NodeID, []byte("XXXXXX"), 2, 9500); err == nil {
+		t.Fatal("expected WriteLocalAt commit failure")
+	}
+	bs.faultBeforeLocalBlobCommit = nil
+
+	gotJ, _ := os.ReadFile(jBlobPath)
+	szJ, mtJ, existsJ, errJ := bs.StatLocalBlob(jNode.NodeID)
+	if errJ != nil || !existsJ || szJ != 12 || mtJ != 5000 || string(gotJ) != "0123456789AB" {
+		t.Fatalf("undo rollback failed: data=%q stat=(%d,%d,%v,%v)", gotJ, szJ, mtJ, existsJ, errJ)
+	}
+
+	// 3. Startup Reconcile recovers committed 12-byte dirty blob from .undo journal after crash before DB commit.
+	bs.faultCrashBeforeLocalCommit = func(int64) error { return errors.New("simulated SIGKILL") }
+	if _, err := bs.TruncateLocal(ctx, jNode.NodeID, 5, 9999); err == nil {
+		t.Fatal("expected simulated crash error")
+	}
+	bs.faultCrashBeforeLocalCommit = nil
+	if crashedBytes, _ := os.ReadFile(jBlobPath); string(crashedBytes) != "01234" {
+		t.Fatalf("expected truncated pre-recovery disk bytes '01234', got %q", crashedBytes)
+	}
+	if err := bs.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile after undo crash: %v", err)
+	}
+	recoveredBytes, _ := os.ReadFile(jBlobPath)
+	szRec, mtRec, _, _ := bs.StatLocalBlob(jNode.NodeID)
+	if szRec != 12 || mtRec != 5000 || string(recoveredBytes) != "0123456789AB" {
+		t.Fatalf("Reconcile undo recovery failed: data=%q sz=%d mt=%d", recoveredBytes, szRec, mtRec)
+	}
+	if entries, _ := os.ReadDir(bs.journalsDir()); len(entries) != 0 {
+		t.Fatalf("expected .journals clean after Reconcile, got %d entries", len(entries))
+	}
+
+	// 4. Immutable upload snapshot isolates gen from gen+1 and Reconcile purges stale snapshots.
+	opID, err := st.EnqueueOrCoalesceContentUpload(ctx, jNode.NodeID, 0)
+	if err != nil {
+		t.Fatalf("EnqueueOrCoalesceContentUpload: %v", err)
+	}
+	if _, _, err := bs.OpenLocalBlobForUpload(ctx, jNode.NodeID, opID, 999); !errors.Is(err, ErrStaleNodeVersion) {
+		t.Fatalf("expected ErrStaleNodeVersion on wrong gen, got %v", err)
+	}
+	snapF, snapSz, err := bs.OpenLocalBlobForUpload(ctx, jNode.NodeID, opID, 2)
+	if err != nil || snapSz != 12 {
+		t.Fatalf("OpenLocalBlobForUpload snapshot = (%d, %v)", snapSz, err)
+	}
+	// Mutate live blob to gen=3 while active snapshot stays open/reopenable at gen=2.
+	if _, _, err := bs.WriteLocalAt(ctx, jNode.NodeID, []byte("NEW-CONTENT!"), 0, 6000); err != nil {
+		_ = snapF.Close()
+		t.Fatalf("WriteLocalAt gen+1: %v", err)
+	}
+	snapData, _ := io.ReadAll(snapF)
+	_ = snapF.Close()
+	if string(snapData) != "0123456789AB" {
+		t.Fatalf("snapshot mutated after live write: got %q", snapData)
+	}
+	// Stale snapshot (opID still has op_generation=2 while gen is now 2? Actually check Reconcile removes snapshots with absent opID).
+	_ = st.CompleteUploadOp(ctx, opID)
+	if err := bs.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile stale snapshots: %v", err)
+	}
+	if entries, _ := os.ReadDir(bs.uploadSnapshotsDir()); len(entries) != 0 {
+		t.Fatalf("expected stale upload snapshots purged, got %d", len(entries))
+	}
+
+	// 5. UpdateNodeMTimeSynced updates blob mtime + SQLite atomically and rolls back on DB failure.
+	updatedMT, err := bs.UpdateNodeMTimeSynced(ctx, jNode.NodeID, 7777_000_000_000, false)
+	if err != nil || updatedMT.MTime != 7777_000_000_000 {
+		t.Fatalf("UpdateNodeMTimeSynced = (%+v, %v)", updatedMT, err)
+	}
+	_, diskMT, _, _ := bs.StatLocalBlob(jNode.NodeID)
+	if diskMT != 7777_000_000_000 {
+		t.Fatalf("disk blob mtime after UpdateNodeMTimeSynced = %d, want 7777000000000", diskMT)
+	}
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := bs.UpdateNodeMTimeSynced(canceledCtx, jNode.NodeID, 8888_000_000_000, false); err == nil {
+		t.Fatal("expected UpdateNodeMTimeSynced canceled ctx failure")
+	}
+	_, afterFailMT, _, _ := bs.StatLocalBlob(jNode.NodeID)
+	if afterFailMT != 7777_000_000_000 {
+		t.Fatalf("expected blob mtime preserved on failed UpdateNodeMTimeSynced, got %d", afterFailMT)
+	}
+}
+
+func TestLocalBlobZeroCopyTruncateJournalWALAndSnapshots(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	st, err := Open(filepath.Join(base, "index.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	bs, err := NewBlobStore(filepath.Join(base, "blobs"), st)
+	if err != nil {
+		t.Fatalf("NewBlobStore: %v", err)
+	}
+
+	// 1. Zero-copy TruncateLocal(0) uses rename-based undoModeSwapOrig, restores exact inode + epoch-0 mtime.
+	zcNode, err := st.CreateLocalNode(ctx, RootNodeID, "zerocopy.bin", false, 1000, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode zerocopy: %v", err)
+	}
+	payload := bytes.Repeat([]byte("Z"), 64*1024)
+	if _, _, err := bs.WriteLocalAt(ctx, zcNode.NodeID, payload, 0, 2000); err != nil {
+		t.Fatalf("WriteLocalAt zerocopy: %v", err)
+	}
+	zcPath, _ := bs.blobPath(zcNode.NodeID)
+	if err := setFileMTimeNoFollow(zcPath, 0); err != nil {
+		t.Fatalf("set epoch-0 mtime: %v", err)
+	}
+	var origStat syscall.Stat_t
+	if err := syscall.Lstat(zcPath, &origStat); err != nil {
+		t.Fatalf("lstat orig: %v", err)
+	}
+
+	var copyBytes atomicBoolFlag
+	bs.onUndoByteCopy = func(int64, int64) { copyBytes.set(true) }
+	bs.faultCrashBeforeLocalCommit = func(int64) error { return errors.New("crash after zero-copy truncate") }
+	if _, err := bs.TruncateLocal(ctx, zcNode.NodeID, 0, 5000); err == nil {
+		t.Fatal("expected simulated crash error on TruncateLocal(0)")
+	}
+	bs.faultCrashBeforeLocalCommit = nil
+	if copyBytes.get() {
+		t.Fatal("TruncateLocal(0) copied file bytes instead of zero-copy swap")
+	}
+	if jInfo, sErr := os.Stat(bs.undoJournalPath(zcNode.NodeID)); sErr != nil || jInfo.Size() != undoJournalHeaderSize {
+		t.Fatalf("zero-copy undo journal = (%v, %v), want %dB", jInfo, sErr, undoJournalHeaderSize)
+	}
+	if _, oErr := os.Stat(bs.undoOrigPath(zcNode.NodeID)); oErr != nil {
+		t.Fatalf("expected zero-copy .orig backup preserved: %v", oErr)
+	}
+	if err := bs.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile zero-copy crash: %v", err)
+	}
+	var restoredStat syscall.Stat_t
+	if err := syscall.Lstat(zcPath, &restoredStat); err != nil {
+		t.Fatalf("lstat restored: %v", err)
+	}
+	_, mtAfterZC, _, _ := bs.StatLocalBlob(zcNode.NodeID)
+	gotZC, _ := os.ReadFile(zcPath)
+	if restoredStat.Ino != origStat.Ino || mtAfterZC != 0 || !bytes.Equal(gotZC, payload) {
+		t.Fatalf("zero-copy rollback mismatch: ino=%d/%d mtime=%d len=%d", restoredStat.Ino, origStat.Ino, mtAfterZC, len(gotZC))
+	}
+	if _, err := bs.TruncateLocal(ctx, zcNode.NodeID, 0, 6000); err != nil || copyBytes.get() {
+		t.Fatalf("clean TruncateLocal(0) = %v copy=%v", err, copyBytes.get())
+	}
+	bs.onUndoByteCopy = nil
+
+	// 2. Failed rollback preserves journal before next write (O_EXCL safety).
+	rbNode, err := st.CreateLocalNode(ctx, RootNodeID, "rollback.bin", false, 1000, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode rollback: %v", err)
+	}
+	if _, _, err := bs.WriteLocalAt(ctx, rbNode.NodeID, []byte("0123456789"), 0, 1000); err != nil {
+		t.Fatalf("WriteLocalAt seed: %v", err)
+	}
+	rbPath, _ := bs.blobPath(rbNode.NodeID)
+	t.Cleanup(func() { _ = os.Chmod(rbPath, 0o600) })
+	bs.faultBeforeLocalBlobCommit = func(int64) error {
+		_ = os.Chmod(rbPath, 0o000) // Force immediate undo replay failure
+		return errors.New("db commit failed")
+	}
+	if _, _, err := bs.WriteLocalAt(ctx, rbNode.NodeID, []byte("XX"), 0, 2000); err == nil {
+		t.Fatal("expected WriteLocalAt commit + rollback failure")
+	}
+	bs.faultBeforeLocalBlobCommit = nil
+	if _, err := os.Stat(bs.undoJournalPath(rbNode.NodeID)); err != nil {
+		t.Fatalf("expected failed rollback to preserve undo journal: %v", err)
+	}
+	if _, _, err := bs.WriteLocalAt(ctx, rbNode.NodeID, []byte("YY"), 0, 3000); err == nil {
+		t.Fatal("expected next write to fail while unresolved journal replay fails")
+	}
+	if err := os.Chmod(rbPath, 0o600); err != nil {
+		t.Fatalf("restore blob perms: %v", err)
+	}
+	if _, _, err := bs.WriteLocalAt(ctx, rbNode.NodeID, []byte("ABC"), 0, 4000); err != nil {
+		t.Fatalf("WriteLocalAt after unblocking unresolved journal: %v", err)
+	}
+	if gotRB, _ := os.ReadFile(rbPath); string(gotRB) != "ABC3456789" {
+		t.Fatalf("blob after unresolved journal repair + write = %q, want ABC3456789", gotRB)
+	}
+
+	// 3. WAL checkpoint busy keeps undoModeMTimeOnly journal, Reconcile replays crash or cleans after checkpoint, and trigger rolls back SQLite mtime failure.
+	rTx, err := st.Reader().Begin()
+	if err != nil {
+		t.Fatalf("begin reader tx: %v", err)
+	}
+	var dummy int
+	_ = rTx.QueryRow(`SELECT COUNT(*) FROM nodes`).Scan(&dummy)
+	if _, err := bs.UpdateNodeMTimeSynced(ctx, rbNode.NodeID, 8888_000_000_000, false); err != nil {
+		_ = rTx.Rollback()
+		t.Fatalf("UpdateNodeMTimeSynced under busy WAL reader: %v", err)
+	}
+	if _, err := os.Stat(bs.undoJournalPath(rbNode.NodeID)); err != nil {
+		_ = rTx.Rollback()
+		t.Fatalf("expected journal kept while WAL checkpoint blocked: %v", err)
+	}
+	_ = rTx.Rollback()
+	if err := bs.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile after WAL reader release: %v", err)
+	}
+	if _, err := os.Stat(bs.undoJournalPath(rbNode.NodeID)); !os.IsNotExist(err) {
+		t.Fatalf("expected journal cleaned after WAL checkpoint, err=%v", err)
+	}
+
+	// Crash before mtime DB commit rolls back disk mtime on Reconcile.
+	bs.faultCrashBeforeLocalCommit = func(int64) error { return errors.New("crash before mtime DB commit") }
+	if _, err := bs.UpdateNodeMTimeSynced(ctx, rbNode.NodeID, 9999_000_000_000, false); err == nil {
+		t.Fatal("expected mtime crash error")
+	}
+	bs.faultCrashBeforeLocalCommit = nil
+	if err := bs.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile after mtime crash: %v", err)
+	}
+	if _, mt, _, _ := bs.StatLocalBlob(rbNode.NodeID); mt != 8888_000_000_000 {
+		t.Fatalf("disk mtime after crash recovery = %d, want 8888000000000", mt)
+	}
+
+	// Fault-injected post-blob-sync SQLite failure on UpdateNodeMTimeSynced restores both disk and DB mtime.
+	if _, err := st.Writer().ExecContext(ctx, `CREATE TRIGGER fail_mtime_upd BEFORE UPDATE ON nodes BEGIN SELECT RAISE(ABORT, 'sqlite mtime fail'); END`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+	if _, err := bs.UpdateNodeMTimeSynced(ctx, rbNode.NodeID, 9500_000_000_000, false); err == nil {
+		t.Fatal("expected SQLite trigger failure on UpdateNodeMTimeSynced")
+	}
+	if _, err := st.Writer().ExecContext(ctx, `DROP TRIGGER fail_mtime_upd`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+	gotNodeMT, _ := st.GetNode(ctx, rbNode.NodeID)
+	_, diskMTAfterTrig, _, _ := bs.StatLocalBlob(rbNode.NodeID)
+	if gotNodeMT.MTime != 8888_000_000_000 || diskMTAfterTrig != 8888_000_000_000 {
+		t.Fatalf("post-trigger mtime = (db=%d disk=%d), want 8888000000000", gotNodeMT.MTime, diskMTAfterTrig)
+	}
+
+	// 4. Reconcile preserves journal on non-format open I/O error and removes confirmed truncated journal.
+	ioJPath := bs.undoJournalPath(rbNode.NodeID)
+	if err := bs.writeUndoJournalLocked(ioJPath, nil, undoJournalHeader{
+		Version: undoJournalVersion, Mode: undoModeMTimeOnly, HadBlob: true,
+		NodeID: rbNode.NodeID, OrigGen: gotNodeMT.Generation, OrigMTime: 8888_000_000_000, TargetMTime: 8888_000_000_000,
+	}); err != nil {
+		t.Fatalf("seed io journal: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(ioJPath, 0o600) })
+	if err := os.Chmod(ioJPath, 0o000); err != nil {
+		t.Fatalf("chmod 0000 ioJPath: %v", err)
+	}
+	if err := bs.Reconcile(ctx); err == nil {
+		t.Fatal("expected Reconcile error on unreadable journal")
+	}
+	if _, err := os.Lstat(ioJPath); err != nil {
+		t.Fatalf("expected unreadable journal preserved on I/O error: %v", err)
+	}
+	_ = os.Chmod(ioJPath, 0o600)
+	if err := os.WriteFile(filepath.Join(bs.journalsDir(), "99999.undo"), []byte("short"), 0o600); err != nil {
+		t.Fatalf("write truncated journal: %v", err)
+	}
+	if err := bs.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile cleanup after restoring journal perms: %v", err)
+	}
+	if entries, _ := os.ReadDir(bs.journalsDir()); len(entries) != 0 {
+		t.Fatalf("expected .journals clean, got %d entries", len(entries))
+	}
+
+	// 5. Superseded snapshots: backed-off removed immediately, active open preserved until Close().
+	op1, err := st.EnqueueOrCoalesceContentUpload(ctx, rbNode.NodeID, 0)
+	if err != nil {
+		t.Fatalf("enqueue op1: %v", err)
+	}
+	curRB, _ := st.GetNode(ctx, rbNode.NodeID)
+	snap1, _, err := bs.OpenLocalBlobForUpload(ctx, rbNode.NodeID, op1, curRB.Generation)
+	if err != nil {
+		t.Fatalf("open snap1: %v", err)
+	}
+	_ = snap1.Close()
+	snap1Path := bs.uploadSnapshotPath(op1, curRB.Generation)
+	if _, err := os.Stat(snap1Path); err != nil {
+		t.Fatalf("expected closed snap1 present before supersession: %v", err)
+	}
+	_, curRB2, err := bs.WriteLocalAt(ctx, rbNode.NodeID, []byte("NEXT-GEN-1"), 0, 5000)
+	if err != nil {
+		t.Fatalf("WriteLocalAt next gen: %v", err)
+	}
+	op2, err := st.EnqueueOrCoalesceContentUpload(ctx, rbNode.NodeID, 0)
+	if err != nil {
+		t.Fatalf("enqueue op2: %v", err)
+	}
+	if _, err := os.Stat(snap1Path); !os.IsNotExist(err) {
+		t.Fatalf("expected closed superseded snap1 immediately removed, err=%v", err)
+	}
+
+	snap2, _, err := bs.OpenLocalBlobForUpload(ctx, rbNode.NodeID, op2, curRB2.Generation)
+	if err != nil {
+		t.Fatalf("open active snap2: %v", err)
+	}
+	snap2Path := bs.uploadSnapshotPath(op2, curRB2.Generation)
+	if _, _, err := bs.WriteLocalAt(ctx, rbNode.NodeID, []byte("ACTIVE-G3!"), 0, 6000); err != nil {
+		_ = snap2.Close()
+		t.Fatalf("WriteLocalAt g3 while snap2 open: %v", err)
+	}
+	if _, err := st.EnqueueOrCoalesceContentUpload(ctx, rbNode.NodeID, 0); err != nil {
+		_ = snap2.Close()
+		t.Fatalf("enqueue op3 while snap2 open: %v", err)
+	}
+	if _, err := os.Stat(snap2Path); err != nil {
+		_ = snap2.Close()
+		t.Fatalf("expected open superseded snap2 retained until Close: %v", err)
+	}
+	snap2Bytes, _ := io.ReadAll(snap2)
+	if string(snap2Bytes) != "NEXT-GEN-1" {
+		_ = snap2.Close()
+		t.Fatalf("active snap2 read = %q, want NEXT-GEN-1", snap2Bytes)
+	}
+	_ = snap2.Close()
+	if _, err := os.Stat(snap2Path); !os.IsNotExist(err) {
+		t.Fatalf("expected superseded snap2 unlinked immediately upon Close, err=%v", err)
+	}
+}
+
+type atomicBoolFlag struct {
+	v int
+}
+
+func (f *atomicBoolFlag) set(b bool) {
+	if b {
+		f.v = 1
+	} else {
+		f.v = 0
+	}
+}
+
+func (f *atomicBoolFlag) get() bool {
+	return f.v != 0
+}
+
+func TestOpenLocalBlobForUploadConcurrentWithReconcile(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	dir := t.TempDir()
+	st, err := Open(filepath.Join(dir, "concurrent_reconcile.db"))
+	if err != nil {
+		t.Fatalf("Open db: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	bs, err := NewBlobStore(filepath.Join(dir, "blobs"), st)
+	if err != nil {
+		t.Fatalf("NewBlobStore failed: %v", err)
+	}
+
+	node, err := st.CreateLocalNode(ctx, RootNodeID, "concurrent-snap.bin", false, 1000, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode: %v", err)
+	}
+	_, cur, err := bs.WriteLocalAt(ctx, node.NodeID, []byte("concurrent-upload-reconcile"), 0, 2000)
+	if err != nil {
+		t.Fatalf("WriteLocalAt: %v", err)
+	}
+	opID, err := st.EnqueueOrCoalesceContentUpload(ctx, node.NodeID, 0)
+	if err != nil {
+		t.Fatalf("EnqueueOrCoalesceContentUpload: %v", err)
+	}
+
+	const workers = 4
+	const iters = 40
+	errCh := make(chan error, workers*iters)
+	var wg sync.WaitGroup
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		if w%2 == 0 {
+			go func() {
+				defer wg.Done()
+				for i := 0; i < iters; i++ {
+					snap, size, oErr := bs.OpenLocalBlobForUpload(ctx, node.NodeID, opID, cur.Generation)
+					if oErr != nil {
+						errCh <- oErr
+						return
+					}
+					if size != cur.Size {
+						_ = snap.Close()
+						errCh <- errors.New("unexpected snapshot size")
+						return
+					}
+					if cErr := snap.Close(); cErr != nil {
+						errCh <- cErr
+						return
+					}
+				}
+			}()
+		} else {
+			go func() {
+				defer wg.Done()
+				for i := 0; i < iters; i++ {
+					if rErr := bs.Reconcile(ctx); rErr != nil {
+						errCh <- rErr
+						return
+					}
+				}
+			}()
+		}
+	}
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(12 * time.Second):
+		t.Fatal("deadlock detected running OpenLocalBlobForUpload concurrently with Reconcile")
+	}
+	close(errCh)
+	for workerErr := range errCh {
+		t.Fatalf("concurrent worker error: %v", workerErr)
+	}
+}

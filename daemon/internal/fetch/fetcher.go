@@ -156,6 +156,8 @@ func (f *Fetcher) isClosed() bool {
 	return closed
 }
 
+const maxReadStateRetries = 3
+
 // ReadAt reads up to len(dst) bytes from node starting at offset, serving
 // Google Workspace stubs from metadata and streaming uncached binary ranges
 // via single-flight 4 MiB chunk fetches.
@@ -176,8 +178,46 @@ func (f *Fetcher) ReadAt(ctx context.Context, node store.Node, dst []byte, offse
 		return 0, nil
 	}
 
+	for attempt := 0; attempt <= maxReadStateRetries; attempt++ {
+		n, err := f.readAtOnce(ctx, node, dst, offset)
+		if err == nil || errors.Is(err, io.EOF) {
+			return n, err
+		}
+		if f.store != nil && attempt < maxReadStateRetries && (errors.Is(err, store.ErrStaleNodeVersion) || errors.Is(err, store.ErrDirtyNode)) {
+			fresh, getErr := f.store.GetNode(ctx, node.NodeID)
+			if getErr != nil {
+				return n, mapReadError(ctx, getErr, f.isClosed())
+			}
+			if fresh.Trashed {
+				return n, mapReadError(ctx, store.ErrNotFound, f.isClosed())
+			}
+			if fresh.IsDir {
+				return n, fmt.Errorf("fetch read: node %d is a directory: %w", fresh.NodeID, syscall.EISDIR)
+			}
+			cleanToDirtyTransition := fresh.Dirty != node.Dirty || (fresh.DriveID == nil) != (node.DriveID == nil)
+			if cleanToDirtyTransition {
+				node = fresh
+				continue
+			}
+		}
+		return n, mapReadError(ctx, err, f.isClosed())
+	}
+	return 0, mapReadError(ctx, store.ErrStaleNodeVersion, f.isClosed())
+}
+
+func (f *Fetcher) readAtOnce(ctx context.Context, node store.Node, dst []byte, offset int64) (int, error) {
 	if node.IsWorkspaceStub {
 		return f.readStub(node, dst, offset)
+	}
+	if node.Dirty || node.DriveID == nil {
+		if offset >= node.Size {
+			return 0, io.EOF
+		}
+		n, err := f.blobs.ReadLocalDirtyAt(ctx, node.NodeID, dst, offset)
+		if n > 0 {
+			f.store.TouchAccess(node.NodeID, time.Now().UnixNano())
+		}
+		return n, err
 	}
 	if !node.CanDownload {
 		return 0, fmt.Errorf("download disabled for node %d: %w", node.NodeID, syscall.EACCES)
@@ -214,7 +254,7 @@ func (f *Fetcher) ReadAt(ctx context.Context, node store.Node, dst []byte, offse
 			f.store.TouchChunkAccess(node.NodeID, chunkIdx, time.Now().UnixNano())
 		} else {
 			if !errors.Is(err, store.ErrChunkNotCached) {
-				return written, mapReadError(ctx, err, f.isClosed())
+				return written, err
 			}
 			sliceData, err = f.fetchChunkSlice(ctx, node, chunkIdx, expectedChunkLen, inChunkStart, needInChunk, PriorityInteractive)
 			if err != nil {
@@ -239,6 +279,16 @@ func (f *Fetcher) ReadAt(ctx context.Context, node store.Node, dst []byte, offse
 // invokes preChunkCheck before each missing chunk, and verifies full-file MD5
 // when node.RemoteMD5 is non-empty (INV-DATA-04, INV-STORE-01).
 func (f *Fetcher) HydrateFile(ctx context.Context, node store.Node, preChunkCheck func() error) error {
+	return f.hydrateFile(ctx, node, PriorityBackground, preChunkCheck)
+}
+
+// HydrateForWrite downloads all missing 4 MiB chunks of node at PriorityInteractive
+// before allowing partial local modification of a Drive-backed file.
+func (f *Fetcher) HydrateForWrite(ctx context.Context, node store.Node) error {
+	return f.hydrateFile(ctx, node, PriorityInteractive, nil)
+}
+
+func (f *Fetcher) hydrateFile(ctx context.Context, node store.Node, prio DownloadPriority, preChunkCheck func() error) error {
 	if ctx == nil {
 		return fmt.Errorf("hydrate file: context must not be nil: %w", syscall.EINVAL)
 	}
@@ -273,7 +323,7 @@ func (f *Fetcher) HydrateFile(ctx context.Context, node store.Node, preChunkChec
 		}
 		chunkStart := chunkIdx * store.ChunkSize
 		expectedChunkLen := min(store.ChunkSize, node.Size-chunkStart)
-		if _, err := f.fetchChunkSlice(ctx, node, chunkIdx, expectedChunkLen, 0, 0, PriorityBackground); err != nil {
+		if _, err := f.fetchChunkSlice(ctx, node, chunkIdx, expectedChunkLen, 0, 0, prio); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
@@ -523,13 +573,23 @@ func mapReadError(callerCtx context.Context, err error, fetcherClosed bool) erro
 		return nil
 	}
 	if errors.Is(err, syscall.EACCES) ||
+		errors.Is(err, store.ErrPermission) ||
 		errors.Is(err, drive.ErrInsufficientPermissions) ||
 		errors.Is(err, drive.ErrAbusiveFile) ||
 		errors.Is(err, drive.ErrDownloadQuotaExceeded) {
 		return fmt.Errorf("%s: %w", config.RedactString(err.Error()), syscall.EACCES)
 	}
+	if errors.Is(err, syscall.EINVAL) {
+		return fmt.Errorf("%s: %w", config.RedactString(err.Error()), syscall.EINVAL)
+	}
+	if errors.Is(err, syscall.EISDIR) || errors.Is(err, store.ErrIsDir) {
+		return fmt.Errorf("%s: %w", config.RedactString(err.Error()), syscall.EISDIR)
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		return fmt.Errorf("%w: %s: %w", store.ErrNotFound, config.RedactString(err.Error()), syscall.ENOENT)
+	}
+	if errors.Is(err, store.ErrDirtyNode) {
+		return fmt.Errorf("%w: %w", store.ErrDirtyNode, syscall.EIO)
 	}
 	if errors.Is(err, store.ErrStaleNodeVersion) {
 		return fmt.Errorf("%w: %w", store.ErrStaleNodeVersion, syscall.EIO)
