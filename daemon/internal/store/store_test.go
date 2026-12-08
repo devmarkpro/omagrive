@@ -1605,9 +1605,16 @@ func TestINV_STORE_02_SetRootDriveIDAndUpsertGuard(t *testing.T) {
 		t.Fatalf("StateGen = %d, want %d", boundState.StateGen, initialState.StateGen+1)
 	}
 
-	// Idempotent re-bind with the same root Drive ID succeeds.
+	// Idempotent re-bind with the same root Drive ID succeeds without bumping state_gen.
 	if err := st.SetRootDriveID(ctx, rootDriveID); err != nil {
 		t.Fatalf("SetRootDriveID idempotent re-bind: %v", err)
+	}
+	reboundState, err := st.GetSyncState(ctx)
+	if err != nil {
+		t.Fatalf("GetSyncState after idempotent re-bind: %v", err)
+	}
+	if reboundState.StateGen != boundState.StateGen {
+		t.Fatalf("idempotent SetRootDriveID bumped StateGen from %d to %d", boundState.StateGen, reboundState.StateGen)
 	}
 
 	// Conflicting root Drive ID must be rejected without mutating existing binding.
@@ -1670,6 +1677,63 @@ func TestINV_STORE_02_MigrateV1ToV2AndShortcutTargetID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open initial: %v", err)
 	}
+
+	// Seed representative v1 data (root binding, sync_state, folder, regular file, stub).
+	const rootID = "root-v1-id"
+	if err := st.SetRootDriveID(ctx, rootID); err != nil {
+		t.Fatalf("SetRootDriveID: %v", err)
+	}
+	if _, err := st.UpdateSyncState(ctx, func(ss *SyncState) error {
+		ss.StartPageToken = "tok-v1-42"
+		ss.Paused = true
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateSyncState: %v", err)
+	}
+	folder, err := st.UpsertNode(ctx, Node{
+		ParentID:    intPtr(RootNodeID),
+		DriveID:     strPtr("fld-v1"),
+		DriveName:   "Docs",
+		IsDir:       true,
+		DirectPin:   true,
+		CanEdit:     true,
+		CanDownload: true,
+		CanTrash:    true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode folder: %v", err)
+	}
+	regFile, err := st.UpsertNode(ctx, Node{
+		ParentID:         intPtr(folder.NodeID),
+		DriveID:          strPtr("file-v1"),
+		DriveName:        "readme.txt",
+		MimeType:         "text/plain",
+		Size:             512,
+		MTime:            123456789,
+		CanEdit:          true,
+		CanDownload:      true,
+		CanTrash:         true,
+		BaseRevisionID:   "rev-1",
+		BaseMD5:          "md5-1",
+		RemoteRevisionID: "rev-1",
+		RemoteMD5:        "md5-1",
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode regFile: %v", err)
+	}
+	stub, err := st.UpsertNode(ctx, Node{
+		ParentID:        intPtr(RootNodeID),
+		DriveID:         strPtr("stub-v1"),
+		DriveName:       "Notes",
+		MimeType:        "application/vnd.google-apps.document",
+		Size:            99,
+		IsWorkspaceStub: true,
+		WebViewLink:     "https://docs.google.com/document/d/stub-v1/edit",
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode stub: %v", err)
+	}
+
 	if _, err := st.Writer().ExecContext(ctx, `ALTER TABLE nodes DROP COLUMN shortcut_target_id`); err != nil {
 		t.Fatalf("drop column to simulate v1: %v", err)
 	}
@@ -1692,6 +1756,30 @@ func TestINV_STORE_02_MigrateV1ToV2AndShortcutTargetID(t *testing.T) {
 	}
 	if ver != SchemaVersion {
 		t.Fatalf("upgraded user_version = %d, want %d", ver, SchemaVersion)
+	}
+
+	gotState, err := upgraded.GetSyncState(ctx)
+	if err != nil {
+		t.Fatalf("GetSyncState after upgrade: %v", err)
+	}
+	if gotState.RootDriveID != rootID || gotState.StartPageToken != "tok-v1-42" || !gotState.Paused {
+		t.Fatalf("sync_state lost across migration: %+v", gotState)
+	}
+	gotRoot, err := upgraded.GetNode(ctx, RootNodeID)
+	if err != nil || gotRoot.DriveID == nil || *gotRoot.DriveID != rootID {
+		t.Fatalf("root node lost across migration: (%+v, %v)", gotRoot, err)
+	}
+	gotFolder, err := upgraded.GetByDriveID(ctx, "fld-v1")
+	if err != nil || !gotFolder.IsDir || !gotFolder.DirectPin || gotFolder.ShortcutTargetID != "" {
+		t.Fatalf("folder node mismatch after migration: (%+v, %v)", gotFolder, err)
+	}
+	gotFile, err := upgraded.GetByDriveID(ctx, "file-v1")
+	if err != nil || gotFile.NodeID != regFile.NodeID || gotFile.Size != 512 || gotFile.BaseMD5 != "md5-1" || gotFile.ShortcutTargetID != "" {
+		t.Fatalf("file node mismatch after migration: (%+v, %v)", gotFile, err)
+	}
+	gotStub, err := upgraded.GetByDriveID(ctx, "stub-v1")
+	if err != nil || gotStub.NodeID != stub.NodeID || !gotStub.IsWorkspaceStub || gotStub.LocalName != "Notes.gdoc" || gotStub.ShortcutTargetID != "" {
+		t.Fatalf("stub node mismatch after migration: (%+v, %v)", gotStub, err)
 	}
 
 	sc, err := upgraded.UpsertNode(ctx, Node{

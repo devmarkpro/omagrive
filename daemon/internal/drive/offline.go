@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -43,7 +44,8 @@ func NewDriveTransport() *http.Transport {
 }
 
 // NewHTTPClient wraps ts and base (defaulting to NewDriveTransport) in an
-// *http.Client that refuses https->http redirect downgrades.
+// *http.Client that refuses https->http redirect downgrades and, when ts is
+// non-nil, prevents forwarding Bearer tokens to untrusted external hosts.
 func NewHTTPClient(ts oauth2.TokenSource, base http.RoundTripper) *http.Client {
 	if base == nil {
 		base = NewDriveTransport()
@@ -57,20 +59,45 @@ func NewHTTPClient(ts oauth2.TokenSource, base http.RoundTripper) *http.Client {
 	}
 	return &http.Client{
 		Transport:     rt,
-		CheckRedirect: rejectHTTPSDowngrade,
+		CheckRedirect: makeRedirectChecker(ts != nil),
 	}
 }
 
-func rejectHTTPSDowngrade(req *http.Request, via []*http.Request) error {
-	if len(via) >= 10 {
-		return errors.New("stopped after 10 redirects")
+func makeRedirectChecker(restrictBearerHosts bool) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		for _, prev := range via {
+			if prev.URL.Scheme == "https" && req.URL.Scheme != "https" {
+				return fmt.Errorf("refusing insecure redirect downgrade from https to %q", req.URL.Scheme)
+			}
+		}
+		if restrictBearerHosts && len(via) > 0 {
+			origHost := via[0].URL.Hostname()
+			targetHost := req.URL.Hostname()
+			if !isLoopbackHost(origHost) && !isAllowedBearerRedirectHost(origHost, targetHost) {
+				return fmt.Errorf("refusing Bearer redirect to untrusted host %q", targetHost)
+			}
+		}
+		return nil
 	}
-	for _, prev := range via {
-		if prev.URL.Scheme == "https" && req.URL.Scheme != "https" {
-			return fmt.Errorf("refusing insecure redirect downgrade from https to %q", req.URL.Scheme)
+}
+
+func isAllowedBearerRedirectHost(origHost, targetHost string) bool {
+	if targetHost == "" {
+		return false
+	}
+	if strings.EqualFold(origHost, targetHost) {
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSuffix(targetHost, "."))
+	for _, domain := range []string{"googleapis.com", "googleusercontent.com", "google.com"} {
+		if lower == domain || strings.HasSuffix(lower, "."+domain) {
+			return true
 		}
 	}
-	return nil
+	return false
 }
 
 // OfflineOptions configures OfflineTracker sticky backoff bounds and clock.

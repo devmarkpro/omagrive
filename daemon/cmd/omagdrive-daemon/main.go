@@ -151,7 +151,7 @@ func runLogin(
 	}
 	if opener == nil {
 		opener = func(openCtx context.Context, authURL string) error {
-			if err := auth.OpenBrowser(openCtx, authURL); err != nil {
+			if err := auth.OpenBrowser(openCtx, authURL); err != nil && openCtx.Err() == nil {
 				logger.Warn("could not launch browser automatically; open the printed authorization URL manually", "error", err)
 			}
 			return nil

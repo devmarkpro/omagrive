@@ -224,10 +224,13 @@ func (e *redactedError) Error() string { return e.msg }
 func (e *redactedError) Unwrap() error { return e.err }
 
 // IsInvalidGrant reports whether err indicates an OAuth2 invalid_grant rejection
-// in *oauth2.RetrieveError, HTTP 400/401 JSON payload, or wrapped error text.
+// via ErrAuthRequired or *oauth2.RetrieveError (ErrorCode or JSON/HTTP error body).
 func IsInvalidGrant(err error) bool {
 	if err == nil {
 		return false
+	}
+	if errors.Is(err, ErrAuthRequired) {
+		return true
 	}
 	var retrieveErr *oauth2.RetrieveError
 	if errors.As(err, &retrieveErr) {
@@ -250,5 +253,5 @@ func IsInvalidGrant(err error) bool {
 			}
 		}
 	}
-	return strings.Contains(strings.ToLower(err.Error()), "invalid_grant")
+	return false
 }

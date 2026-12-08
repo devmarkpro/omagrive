@@ -484,6 +484,13 @@ func TestDownloadRange_RangesAndFallbacks(t *testing.T) {
 			w.Header().Set("Content-Range", "bytes 0-7/16")
 			w.WriteHeader(http.StatusPartialContent)
 			_, _ = w.Write(payload[0:4])
+		case 4: // 200 OK chunked stream without Content-Length
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload[:8])
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			_, _ = w.Write(payload[8:])
 		}
 	}))
 	defer srv.Close()
@@ -519,6 +526,12 @@ func TestDownloadRange_RangesAndFallbacks(t *testing.T) {
 	got200, err := cl.DownloadRange(ctx, "file-1", 5, 11)
 	if err != nil || string(got200) != "56789AB" {
 		t.Fatalf("DownloadRange 200 fallback 5-11 = (%q, %v), want 56789AB", string(got200), err)
+	}
+
+	// 200 OK chunked stream at exact EOF (start == len(stream), ContentLength == -1) -> io.EOF.
+	mode.Store(4)
+	if data, err := cl.DownloadRange(ctx, "file-1", int64(len(payload)), int64(len(payload)+15)); !errors.Is(err, io.EOF) {
+		t.Fatalf("DownloadRange chunked 200 EOF = (%q, %v), want io.EOF", string(data), err)
 	}
 
 	// 206 mismatched Content-Range start -> error.
@@ -1099,4 +1112,120 @@ func TestINV_FUSE_03_ExpiredTokenOfflineTripsBackoff(t *testing.T) {
 	if tokenDials.Load() != 1 {
 		t.Fatalf("2nd DownloadRange dialed token endpoint (%d times), want fail-fast 1", tokenDials.Load())
 	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestNewHTTPClient_RedirectPolicyAndTransportTimeouts(t *testing.T) {
+	tr := NewDriveTransport()
+	if tr.TLSHandshakeTimeout != 5*time.Second {
+		t.Fatalf("TLSHandshakeTimeout = %v, want 5s", tr.TLSHandshakeTimeout)
+	}
+	if tr.ResponseHeaderTimeout != 30*time.Second {
+		t.Fatalf("ResponseHeaderTimeout = %v, want 30s", tr.ResponseHeaderTimeout)
+	}
+
+	ts := oauth2.StaticTokenSource(&oauth2.Token{
+		AccessToken: "ya29.synthetic-redirect-check",
+		TokenType:   "Bearer",
+	})
+
+	t.Run("blocks_cross_origin_https_redirect_with_bearer", func(t *testing.T) {
+		var untrustedCalled atomic.Int32
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Hostname() {
+			case "www.googleapis.com":
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header:     http.Header{"Location": []string{"https://evil.example.org/steal"}},
+					Body:       http.NoBody,
+					Request:    r,
+				}, nil
+			case "evil.example.org":
+				untrustedCalled.Add(1)
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
+			default:
+				return nil, fmt.Errorf("unexpected host %s", r.URL.Hostname())
+			}
+		})
+
+		hc := NewHTTPClient(ts, rt)
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://www.googleapis.com/drive/v3/files/abc?alt=media", nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		resp, doErr := hc.Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if doErr == nil {
+			t.Fatal("expected error blocking cross-origin HTTPS redirect with Bearer token")
+		}
+		if untrustedCalled.Load() != 0 {
+			t.Fatalf("untrusted redirect target called %d times, want 0", untrustedCalled.Load())
+		}
+	})
+
+	t.Run("blocks_https_to_http_downgrade_redirect", func(t *testing.T) {
+		var downgradeCalled atomic.Int32
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Scheme == "https" {
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header:     http.Header{"Location": []string{"http://www.googleapis.com/downgrade"}},
+					Body:       http.NoBody,
+					Request:    r,
+				}, nil
+			}
+			downgradeCalled.Add(1)
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
+		})
+
+		hc := NewHTTPClient(ts, rt)
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://www.googleapis.com/drive/v3/files/abc?alt=media", nil)
+		resp, doErr := hc.Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if doErr == nil || downgradeCalled.Load() != 0 {
+			t.Fatalf("expected downgrade refusal with 0 calls, err=%v calls=%d", doErr, downgradeCalled.Load())
+		}
+	})
+
+	t.Run("allows_trusted_google_https_redirect", func(t *testing.T) {
+		var mediaAuth string
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Hostname() {
+			case "www.googleapis.com":
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header:     http.Header{"Location": []string{"https://lh3.googleusercontent.com/content/123"}},
+					Body:       http.NoBody,
+					Request:    r,
+				}, nil
+			case "lh3.googleusercontent.com":
+				mediaAuth = r.Header.Get("Authorization")
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader("ok")),
+					Request:    r,
+				}, nil
+			default:
+				return nil, fmt.Errorf("unexpected host %s", r.URL.Hostname())
+			}
+		})
+
+		hc := NewHTTPClient(ts, rt)
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://www.googleapis.com/drive/v3/files/abc?alt=media", nil)
+		resp, doErr := hc.Do(req)
+		if doErr != nil {
+			t.Fatalf("trusted googleusercontent redirect failed: %v", doErr)
+		}
+		_ = resp.Body.Close()
+		if mediaAuth != "Bearer ya29.synthetic-redirect-check" {
+			t.Fatalf("trusted Google host auth header mismatch: %q", mediaAuth)
+		}
+	})
 }

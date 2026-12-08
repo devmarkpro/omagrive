@@ -796,3 +796,18 @@ func TestRevokeToken_BestEffort(t *testing.T) {
 		t.Fatalf("FlowManager.Revoke sent unexpected token")
 	}
 }
+
+func TestIsInvalidGrant_NegativeNonOAuthError(t *testing.T) {
+	if IsInvalidGrant(errors.New("proxy said invalid_grant")) {
+		t.Fatal("IsInvalidGrant must return false for plain non-OAuth error text")
+	}
+	if !IsInvalidGrant(ErrAuthRequired) {
+		t.Fatal("IsInvalidGrant must return true for ErrAuthRequired")
+	}
+	if !IsInvalidGrant(&oauth2.RetrieveError{ErrorCode: "invalid_grant"}) {
+		t.Fatal("IsInvalidGrant must return true for RetrieveError with invalid_grant ErrorCode")
+	}
+	if !IsInvalidGrant(&oauth2.RetrieveError{Body: []byte(`{"error":"invalid_grant"}`)}) {
+		t.Fatal("IsInvalidGrant must return true for RetrieveError with JSON invalid_grant body")
+	}
+}

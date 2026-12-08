@@ -496,6 +496,8 @@ func readFullOKRangeSlice(resp *http.Response, start, wantMax int64) ([]byte, er
 		if expectedRemaining > 0 && int64(len(data)) < expectedRemaining {
 			return nil, fmt.Errorf("200 response truncated (got %d of %d bytes): %w", len(data), expectedRemaining, io.ErrUnexpectedEOF)
 		}
+	} else if len(data) == 0 {
+		return nil, fmt.Errorf("download range offset %d at/beyond EOF: %w", start, io.EOF)
 	}
 	return data, nil
 }

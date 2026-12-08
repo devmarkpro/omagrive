@@ -54,6 +54,7 @@ func RevokeToken(ctx context.Context, httpClient *http.Client, revokeURL, token 
 	var client http.Client
 	if httpClient == nil {
 		base := defaultAuthHTTPClient()
+		defer base.CloseIdleConnections()
 		client = *base
 		client.Timeout = defaultRevokeTimeout
 	} else {

@@ -1067,6 +1067,12 @@ func (s *Store) SetRootDriveID(ctx context.Context, rootDriveID string) error {
 	if existingSyncRoot != "" && existingSyncRoot != id {
 		return fmt.Errorf("sync_state already bound to root_drive_id %q (cannot rebind to %q)", existingSyncRoot, id)
 	}
+	if existingDriveID.Valid && existingDriveID.String == id && existingSyncRoot == id {
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit SetRootDriveID noop: %w", err)
+		}
+		return nil
+	}
 
 	if _, err := tx.ExecContext(ctx, `UPDATE nodes SET drive_id = ? WHERE node_id = ?`, id, RootNodeID); err != nil {
 		return fmt.Errorf("update root node drive_id: %w", err)
