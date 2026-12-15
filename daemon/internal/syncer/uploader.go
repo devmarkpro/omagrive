@@ -33,6 +33,7 @@ type DriveWriter interface {
 	CreateFolder(ctx context.Context, parentDriveID, name string, modifiedTimeNano int64, pregeneratedID string) (drive.FileMeta, error)
 	CreateFileResumable(ctx context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error)
 	UpdateFileResumable(ctx context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error)
+	ProbeResumableUpload(ctx context.Context, sessionURI string, totalSize int64) (*drive.FileMeta, bool, error)
 	PatchFileMetadata(ctx context.Context, driveID string, patch drive.MetadataPatch) (drive.FileMeta, error)
 	GetFileMeta(ctx context.Context, driveID string) (drive.FileMeta, error)
 	HasNonTrashedChildren(ctx context.Context, folderDriveID string) (bool, error)
@@ -43,12 +44,19 @@ type EvictTrigger interface {
 	Trigger(protect ...cache.ChunkRef)
 }
 
+// HydrationWaker wakes background pin hydration when conflict resolution
+// invalidates cached chunks of a still-pinned original file.
+type HydrationWaker interface {
+	Wake()
+}
+
 // UploaderOptions configures the event-driven durable upload queue worker.
 type UploaderOptions struct {
 	Store       *store.Store
 	Blobs       *store.BlobStore
 	Drive       DriveWriter
 	Evictor     EvictTrigger
+	Hydrator    HydrationWaker
 	Offline     *drive.OfflineTracker
 	OnAuthError func(err error)
 	BatchLimit  int
@@ -70,7 +78,7 @@ type UploadStatus struct {
 }
 
 type utimensOpPayload struct {
-	MTime int64 `json:"mtime"`
+	MTime *int64 `json:"mtime,omitempty"`
 }
 
 type createDirOpPayload struct {
@@ -100,6 +108,7 @@ type Uploader struct {
 	blobs       *store.BlobStore
 	drive       DriveWriter
 	evictor     EvictTrigger
+	hydrator    HydrationWaker
 	offline     *drive.OfflineTracker
 	onAuthError func(err error)
 	batchLimit  int
@@ -160,6 +169,7 @@ func NewUploader(opts UploaderOptions) (*Uploader, error) {
 		blobs:       opts.Blobs,
 		drive:       opts.Drive,
 		evictor:     opts.Evictor,
+		hydrator:    opts.Hydrator,
 		offline:     opts.Offline,
 		onAuthError: opts.OnAuthError,
 		batchLimit:  batchLimit,
@@ -879,8 +889,16 @@ func (u *Uploader) uploadConflictForkOp(
 		return err
 	}
 	u.cleanupSnapshots(op.OpID)
-	if !superseded && u.evictor != nil {
-		u.evictor.Trigger()
+	if !superseded {
+		if u.evictor != nil {
+			u.evictor.Trigger()
+		}
+		if !remoteMeta.Trashed && u.hydrator != nil {
+			directPin, inheritedPin, pinErr := u.store.IsEffectivelyPinned(cCtx, node.NodeID)
+			if pinErr == nil && (directPin || inheritedPin) {
+				u.hydrator.Wake()
+			}
+		}
 	}
 	return nil
 }
@@ -911,40 +929,62 @@ func (u *Uploader) uploadContentOp(
 		driveID = *node.DriveID
 	}
 
-	if !isCreate && driveID != "" && (node.RemoteChanged || node.BaseRevisionID != "" || node.BaseMD5 != "") {
-		remoteMeta, getErr := u.drive.GetFileMeta(ctx, driveID)
-		if getErr != nil {
-			return getErr
+	var (
+		meta             drive.FileMeta
+		completedByProbe bool
+	)
+	if !isCreate && driveID != "" && strings.TrimSpace(op.ResumableURI) != "" {
+		doneMeta, expired, probeErr := u.drive.ProbeResumableUpload(ctx, op.ResumableURI, size)
+		if probeErr != nil {
+			return probeErr
 		}
-		if isRemoteConflict(node, remoteMeta) {
-			return u.uploadConflictForkOp(ctx, op, node, remoteMeta, f, size, opMTime)
+		if doneMeta != nil {
+			if doneMeta.ID != "" && doneMeta.ID != driveID {
+				return fmt.Errorf("resumable upload session returned mismatched drive_id %q for node %d (want %q)", doneMeta.ID, node.NodeID, driveID)
+			}
+			meta = *doneMeta
+			completedByProbe = true
+		} else if expired {
+			op.ResumableURI = ""
+			_ = u.store.UpdateUploadResumableURI(ctx, op.OpID, "")
 		}
 	}
 
-	req := drive.ResumableUploadRequest{
-		ParentDriveID: parentDriveID,
-		DriveID:       driveID,
-		Name:          name,
-		MimeType:      node.MimeType,
-		ModifiedTime:  opMTime,
-		Content:       f,
-		Size:          size,
-		ExistingURI:   op.ResumableURI,
-		OnURI: func(uri string) error {
-			return u.store.UpdateUploadResumableURI(ctx, op.OpID, uri)
-		},
-	}
+	if !completedByProbe {
+		if !isCreate && driveID != "" && (node.RemoteChanged || node.BaseRevisionID != "" || node.BaseMD5 != "") {
+			remoteMeta, getErr := u.drive.GetFileMeta(ctx, driveID)
+			if getErr != nil {
+				return getErr
+			}
+			if isRemoteConflict(node, remoteMeta) {
+				return u.uploadConflictForkOp(ctx, op, node, remoteMeta, f, size, opMTime)
+			}
+		}
 
-	var meta drive.FileMeta
-	if isCreate {
-		meta, err = u.drive.CreateFileResumable(ctx, req)
-	} else {
-		meta, err = u.drive.UpdateFileResumable(ctx, req)
+		req := drive.ResumableUploadRequest{
+			ParentDriveID: parentDriveID,
+			DriveID:       driveID,
+			Name:          name,
+			MimeType:      node.MimeType,
+			ModifiedTime:  opMTime,
+			Content:       f,
+			Size:          size,
+			ExistingURI:   op.ResumableURI,
+			OnURI: func(uri string) error {
+				return u.store.UpdateUploadResumableURI(ctx, op.OpID, uri)
+			},
+		}
+
+		if isCreate {
+			meta, err = u.drive.CreateFileResumable(ctx, req)
+		} else {
+			meta, err = u.drive.UpdateFileResumable(ctx, req)
+		}
+		if err != nil {
+			return err
+		}
 	}
 	_ = f.Close()
-	if err != nil {
-		return err
-	}
 
 	cCtx, cancel := commitResultContext(ctx)
 	defer cancel()
@@ -989,8 +1029,8 @@ func (u *Uploader) processUtimensOp(ctx context.Context, op store.UploadOp) erro
 	mtime := node.MTime
 	if op.PayloadJSON != "" && op.PayloadJSON != "{}" {
 		var payload utimensOpPayload
-		if jsonErr := json.Unmarshal([]byte(op.PayloadJSON), &payload); jsonErr == nil && payload.MTime > 0 {
-			mtime = payload.MTime
+		if jsonErr := json.Unmarshal([]byte(op.PayloadJSON), &payload); jsonErr == nil && payload.MTime != nil {
+			mtime = *payload.MTime
 		}
 	}
 	if _, err := u.drive.PatchFileMetadata(ctx, *node.DriveID, drive.MetadataPatch{ModifiedTime: &mtime}); err != nil {

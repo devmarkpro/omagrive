@@ -494,3 +494,72 @@ func TestUpdateUploadPayloadJSONAndReconcileDirtyUploadQueue(t *testing.T) {
 	}
 	_ = dirNode
 }
+
+func TestResolveAndCommitEpochZeroAndNegativeMTime(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	// 1. UpdateNodeMTime cleanly queues explicit mtime payload for 0 and negative timestamps.
+	cleanZero, err := st.UpsertNode(ctx, Node{
+		ParentID: intPtr(RootNodeID), DriveID: strPtr("drv-ut-zero"), DriveName: "ut-zero.txt",
+		Size: 10, MTime: 5000, CanEdit: true, CanDownload: true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+	if _, err := st.UpdateNodeMTime(ctx, cleanZero.NodeID, 0, true); err != nil {
+		t.Fatalf("UpdateNodeMTime(0): %v", err)
+	}
+	ops, err := st.ListPendingUploadOps(ctx)
+	if err != nil || len(ops) != 1 || ops[0].PayloadJSON != `{"mtime":0}` {
+		t.Fatalf("utimens(0) ops = %+v err=%v", ops, err)
+	}
+	_ = st.CompleteUploadOp(ctx, ops[0].OpID)
+
+	// 2. Concurrent change to 0 during create when op started at 1000 queues utimens {"mtime":0}.
+	cFile := seedQueueTestFolderAndFile(t, st, ctx, "create-epoch0.txt", 8)
+	cOp, err := st.EnqueueOrCoalesceContentUpload(ctx, cFile.NodeID, 0)
+	if err != nil {
+		t.Fatalf("Enqueue create: %v", err)
+	}
+	if _, err := st.UpdateNodeMTime(ctx, cFile.NodeID, 0, true); err != nil {
+		t.Fatalf("UpdateNodeMTime(create -> 0): %v", err)
+	}
+	if sup, err := st.ApplyUploadCreateResult(ctx, cFile.NodeID, cOp, cFile.Generation, "drv-c-zero", "r1", "m1", "", 8, 9000, 8, cFile.MTime, false); err != nil || sup {
+		t.Fatalf("ApplyUploadCreateResult = (%v, %v)", sup, err)
+	}
+	gotC := mustGetNode(t, st, ctx, cFile.NodeID)
+	if gotC.MTime != 0 {
+		t.Fatalf("create node MTime = %d, want 0", gotC.MTime)
+	}
+	ops, _ = st.ListPendingUploadOps(ctx)
+	if len(ops) != 1 || ops[0].OpType != UploadOpUtimens || ops[0].PayloadJSON != `{"mtime":0}` {
+		t.Fatalf("post-create utimens(0) ops = %+v", ops)
+	}
+	_ = st.CompleteUploadOp(ctx, ops[0].OpID)
+
+	// 3. Concurrent change from initial opMTime=0 to negative -5s during update preserves -5s and queues utimens.
+	if _, err := st.writer.ExecContext(ctx, `UPDATE nodes SET dirty = 1, generation = generation + 1, mtime = 0 WHERE node_id = ?`, cFile.NodeID); err != nil {
+		t.Fatalf("mark dirty with mtime=0: %v", err)
+	}
+	dirtyZero := mustGetNode(t, st, ctx, cFile.NodeID)
+	uOp, err := st.EnqueueOrCoalesceContentUpload(ctx, dirtyZero.NodeID, 0)
+	if err != nil {
+		t.Fatalf("Enqueue update: %v", err)
+	}
+	const negMTime = int64(-5_000_000_000)
+	if _, err := st.UpdateNodeMTime(ctx, dirtyZero.NodeID, negMTime, true); err != nil {
+		t.Fatalf("UpdateNodeMTime(update -> -5s): %v", err)
+	}
+	if stale, err := st.ApplyUploadUpdateResult(ctx, dirtyZero.NodeID, uOp, dirtyZero.Generation, *dirtyZero.DriveID, "r2", "m2", 8, 9000, 8, dirtyZero.MTime); err != nil || stale {
+		t.Fatalf("ApplyUploadUpdateResult = (%v, %v)", stale, err)
+	}
+	gotU := mustGetNode(t, st, ctx, dirtyZero.NodeID)
+	if gotU.MTime != negMTime {
+		t.Fatalf("update node MTime = %d, want %d", gotU.MTime, negMTime)
+	}
+	ops, _ = st.ListPendingUploadOps(ctx)
+	if len(ops) != 1 || ops[0].OpType != UploadOpUtimens || ops[0].PayloadJSON != `{"mtime":-5000000000}` {
+		t.Fatalf("post-update utimens(-5s) ops = %+v", ops)
+	}
+}

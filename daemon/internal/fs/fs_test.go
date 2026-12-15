@@ -1044,3 +1044,136 @@ func TestFSReview_RootFsyncEFBIGSetattrScheduleAndAbortedHydrationRelease(t *tes
 			tracker.writeHydrateActive[abortFile.NodeID], tracker.writeHydrateBegins[abortFile.NodeID], tracker.writeHydrateEnds[abortFile.NodeID])
 	}
 }
+
+func TestSetattrChmodChownNoOpOnReadOnlyAndStubAndDirFsync(t *testing.T) {
+	ctx := context.Background()
+	st, bs, state := setupWritableUnitHarness(t, &stubWriteHydrator{}, &stubUploadNotifier{}, newStubHandleTracker())
+
+	rootID := store.RootNodeID
+	roID := "drv-ro-chmod"
+	roFile, err := st.UpsertNode(ctx, store.Node{
+		ParentID:    &rootID,
+		DriveID:     &roID,
+		DriveName:   "ro-chmod.txt",
+		MimeType:    "text/plain",
+		Size:        12,
+		MTime:       5_000_000_000,
+		CanEdit:     false,
+		CanDownload: true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode roFile: %v", err)
+	}
+	stubBytes := []byte(`{"url":"https://docs.google.com/document/d/doc-ch/edit","doc_id":"doc-ch","mime_type":"application/vnd.google-apps.document"}`)
+	stubID := "doc-ch"
+	stubFile, err := st.UpsertNode(ctx, store.Node{
+		ParentID:        &rootID,
+		DriveID:         &stubID,
+		DriveName:       "DocCh",
+		MimeType:        "application/vnd.google-apps.document",
+		Size:            int64(len(stubBytes)),
+		MTime:           5_000_000_000,
+		IsWorkspaceStub: true,
+		CanEdit:         true,
+		CanDownload:     true,
+		WebViewLink:     "https://docs.google.com/document/d/doc-ch/edit",
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode stubFile: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		node store.Node
+	}{
+		{name: "can_edit=false", node: roFile},
+		{name: "workspace_stub", node: stubFile},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dn := newDriveNode(tc.node.NodeID, state)
+			var out fuse.AttrOut
+
+			// Mode-only and UID/GID-only no-ops succeed while keeping read-only mode (0444).
+			var modeIn fuse.SetAttrIn
+			modeIn.Valid = fuse.FATTR_MODE
+			modeIn.Mode = 0o777
+			if errno := dn.Setattr(ctx, nil, &modeIn, &out); errno != 0 || out.Mode != fuse.S_IFREG|0o444 {
+				t.Fatalf("Setattr(FATTR_MODE) = (%v, mode=%o), want (0, 0100444)", errno, out.Mode)
+			}
+			var ownIn fuse.SetAttrIn
+			ownIn.Valid = fuse.FATTR_UID | fuse.FATTR_GID
+			ownIn.Uid = 1000
+			ownIn.Gid = 1000
+			if errno := dn.Setattr(ctx, nil, &ownIn, &out); errno != 0 {
+				t.Fatalf("Setattr(FATTR_UID|FATTR_GID) = %v, want 0", errno)
+			}
+
+			// Size and mtime changes (alone or combined with mode) remain EACCES.
+			for _, flags := range []uint32{
+				fuse.FATTR_SIZE,
+				fuse.FATTR_MTIME,
+				fuse.FATTR_MTIME_NOW,
+				fuse.FATTR_MODE | fuse.FATTR_SIZE,
+				fuse.FATTR_MODE | fuse.FATTR_MTIME,
+			} {
+				var badIn fuse.SetAttrIn
+				badIn.Valid = flags
+				if errno := dn.Setattr(ctx, nil, &badIn, &out); errno != syscall.EACCES {
+					t.Fatalf("Setattr(flags=%#x) = %v, want EACCES", flags, errno)
+				}
+			}
+		})
+	}
+
+	// Read-only mount (blobs == nil) still returns EROFS for mode-only Setattr on editable files.
+	roMountState := newMountState(MountOptions{Store: st, Reader: state.reader}, state.logger)
+	defer roMountState.stop()
+	editableNode := insertCleanWritableDriveFile(t, st, "ed-ro-mnt.txt", "drv-erm", 4, 1_000_000_000)
+	var roOut fuse.AttrOut
+	var roModeIn fuse.SetAttrIn
+	roModeIn.Valid = fuse.FATTR_MODE
+	roModeIn.Mode = 0o600
+	if errno := newDriveNode(editableNode.NodeID, roMountState).Setattr(ctx, nil, &roModeIn, &roOut); errno != syscall.EROFS {
+		t.Fatalf("read-only mount Setattr(FATTR_MODE) = %v, want EROFS", errno)
+	}
+
+	// Directory Fsync runs SyncLocalBlob WAL checkpoint barrier.
+	dirNode, err := st.CreateLocalNode(ctx, store.RootNodeID, "fsync-dir", true, 1000, true)
+	if err != nil {
+		t.Fatalf("CreateLocalNode(dir): %v", err)
+	}
+	bs.SetCheckpointWALErrForTest(func() error { return errors.New("dir wal cp fail") })
+	if errno := newDriveNode(dirNode.NodeID, state).Fsync(ctx, nil, 0); errno != syscall.EIO {
+		t.Fatalf("dir Fsync during WAL checkpoint fault = %v, want EIO", errno)
+	}
+	bs.SetCheckpointWALErrForTest(nil)
+	if errno := newDriveNode(dirNode.NodeID, state).Fsync(ctx, nil, 0); errno != 0 {
+		t.Fatalf("dir Fsync after clearing WAL fault = %v, want 0", errno)
+	}
+
+	// fillNodeAttr overlays Unix epoch 0 blob mtime over non-zero SQLite mtime.
+	ezNode, err := st.CreateLocalNode(ctx, store.RootNodeID, "epoch-zero-attr.txt", false, 5_000_000_000, true)
+	if err != nil {
+		t.Fatalf("CreateLocalNode(epoch0): %v", err)
+	}
+	if err := bs.CreateEmptyDirtyBlob(ctx, ezNode.NodeID); err != nil {
+		t.Fatalf("CreateEmptyDirtyBlob: %v", err)
+	}
+	if err := bs.SetLocalBlobMTime(ctx, ezNode.NodeID, 0); err != nil {
+		t.Fatalf("SetLocalBlobMTime(0): %v", err)
+	}
+	if _, err := st.Writer().ExecContext(ctx, `UPDATE nodes SET mtime = 9000000000 WHERE node_id = ?`, ezNode.NodeID); err != nil {
+		t.Fatalf("skew SQLite mtime: %v", err)
+	}
+	freshEZ, err := st.GetNode(ctx, ezNode.NodeID)
+	if err != nil {
+		t.Fatalf("GetNode(ezNode): %v", err)
+	}
+	var ezAttr fuse.Attr
+	if errno := newDriveNode(ezNode.NodeID, state).fillNodeAttr(freshEZ, &ezAttr); errno != 0 {
+		t.Fatalf("fillNodeAttr: %v", errno)
+	}
+	if ezAttr.Mtime != 0 || ezAttr.Mtimensec != 0 {
+		t.Fatalf("fillNodeAttr epoch-0 blob mtime = (%d.%09d), want 0.0", ezAttr.Mtime, ezAttr.Mtimensec)
+	}
+}

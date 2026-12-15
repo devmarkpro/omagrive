@@ -220,6 +220,10 @@ type Store struct {
 	supersededMu          sync.Mutex
 	onUploadOpsSuperseded func([]uploadSnapKey)
 
+	commitHookMu       sync.Mutex
+	lockNodeForCommit  func(nodeID int64) func()
+	resolveUndoForNode func(ctx context.Context, nodeID int64) error
+
 	flushBeforeWriteHook    func(ctx context.Context) error
 	flushBeforeGateWaitHook func()
 	closeBeforeWaitHook     func()
@@ -228,6 +232,21 @@ type Store struct {
 	closed       bool
 	closeErr     error
 	closeTimeout time.Duration
+}
+
+func (s *Store) registerBlobCommitHooks(lockFn func(int64) func(), resolveFn func(context.Context, int64) error) {
+	s.commitHookMu.Lock()
+	s.lockNodeForCommit = lockFn
+	s.resolveUndoForNode = resolveFn
+	s.commitHookMu.Unlock()
+}
+
+func (s *Store) getBlobCommitHooks() (func(int64) func(), func(context.Context, int64) error) {
+	s.commitHookMu.Lock()
+	lockFn := s.lockNodeForCommit
+	resolveFn := s.resolveUndoForNode
+	s.commitHookMu.Unlock()
+	return lockFn, resolveFn
 }
 
 func (s *Store) registerUploadSupersededHook(fn func([]uploadSnapKey)) {
@@ -987,10 +1006,7 @@ func (s *Store) updateNodeMTimeLocked(ctx context.Context, nodeID, mtimeNano int
 			return Node{}, fmt.Errorf("replace utimens op for node %d: %w", nodeID, err)
 		}
 		nid := nodeID
-		payload := "{}"
-		if mtimeNano > 0 {
-			payload = fmt.Sprintf(`{"mtime":%d}`, mtimeNano)
-		}
+		payload := fmt.Sprintf(`{"mtime":%d}`, mtimeNano)
 		if _, insErr := insertUploadOpTx(ctx, tx, UploadOp{
 			OpType:       UploadOpUtimens,
 			NodeID:       &nid,

@@ -1105,3 +1105,59 @@ func TestFUSE_AppendPartialCleanProbeAndDirUtimens(t *testing.T) {
 		t.Fatalf("root GetNode mtime after Chtimes = (%d, %v), want %d", rootNode.MTime, err, customTime.UnixNano())
 	}
 }
+
+func TestFUSE_ReadOnlyFileChmodChownNoOpAndRejectsEdits(t *testing.T) {
+	requireFUSE(t)
+	ctx := context.Background()
+	dl := fakeRangeFunc(func(context.Context, string, int64, int64) ([]byte, error) {
+		return nil, errors.New("no download expected")
+	})
+	mnt, st, _ := mountWritableTestFS(t, dl, nil)
+
+	roID := "drv-ro-live"
+	rootID := store.RootNodeID
+	if _, err := st.UpsertNode(ctx, store.Node{
+		ParentID:    &rootID,
+		DriveID:     &roID,
+		DriveName:   "readonly.txt",
+		MimeType:    "text/plain",
+		Size:        10,
+		CanEdit:     false,
+		CanDownload: true,
+	}); err != nil {
+		t.Fatalf("UpsertNode readonly.txt: %v", err)
+	}
+	stubID := "doc-ro-live"
+	stubJSON := `{"url":"https://docs.google.com/document/d/doc-ro-live/edit","doc_id":"doc-ro-live","mime_type":"application/vnd.google-apps.document"}`
+	if _, err := st.UpsertNode(ctx, store.Node{
+		ParentID:        &rootID,
+		DriveID:         &stubID,
+		DriveName:       "DocLive",
+		MimeType:        "application/vnd.google-apps.document",
+		Size:            int64(len(stubJSON)),
+		IsWorkspaceStub: true,
+		CanEdit:         true,
+		CanDownload:     true,
+		WebViewLink:     "https://docs.google.com/document/d/doc-ro-live/edit",
+	}); err != nil {
+		t.Fatalf("UpsertNode DocLive: %v", err)
+	}
+
+	roPath := filepath.Join(mnt, "readonly.txt")
+	stubPath := filepath.Join(mnt, "DocLive.gdoc")
+	for _, p := range []string{roPath, stubPath} {
+		if err := os.Chmod(p, 0o755); err != nil {
+			t.Fatalf("os.Chmod(%q) no-op failed: %v", p, err)
+		}
+		if err := os.Chown(p, os.Getuid(), os.Getgid()); err != nil {
+			t.Fatalf("os.Chown(%q) no-op failed: %v", p, err)
+		}
+		if err := os.Truncate(p, 0); !errors.Is(err, syscall.EACCES) {
+			t.Fatalf("os.Truncate(%q, 0) err = %v, want EACCES", p, err)
+		}
+		ts := time.Date(2025, 2, 3, 4, 5, 6, 0, time.UTC)
+		if err := os.Chtimes(p, ts, ts); !errors.Is(err, syscall.EACCES) {
+			t.Fatalf("os.Chtimes(%q) err = %v, want EACCES", p, err)
+		}
+	}
+}

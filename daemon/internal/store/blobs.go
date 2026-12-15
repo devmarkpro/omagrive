@@ -169,6 +169,7 @@ func newBlobStore(blobsDir string, store *Store, onSyncDirErr func(string) error
 		return nil, err
 	}
 	store.registerUploadSupersededHook(bs.retireUploadSnapshots)
+	store.registerBlobCommitHooks(bs.lockNode, bs.resolveOutstandingUndoJournalLocked)
 	return bs, nil
 }
 
@@ -913,6 +914,15 @@ func (b *BlobStore) ReadLocalDirtyAt(ctx context.Context, nodeID int64, dst []by
 	unlock := b.lockNode(nodeID)
 	defer unlock()
 
+	if err := b.store.pinGate.acquireShared(ctx); err != nil {
+		return 0, err
+	}
+	defer b.store.pinGate.releaseShared()
+
+	if err := b.resolveOutstandingUndoJournalLocked(ctx, nodeID); err != nil {
+		return 0, err
+	}
+
 	node, err := getNodeWith(ctx, b.store.writer, nodeID)
 	if err != nil {
 		return 0, err
@@ -961,8 +971,8 @@ func (b *BlobStore) ReadLocalDirtyAt(ctx context.Context, nodeID int64, dst []by
 	return n, nil
 }
 
-// SyncLocalBlob fsyncs an existing regular local blob file under lockNode and
-// completes any pending undo-journal WAL durability barrier before returning.
+// SyncLocalBlob resolves any pending undo journal, fsyncs an existing regular
+// local blob file, and completes a FULL SQLite WAL checkpoint durability barrier.
 func (b *BlobStore) SyncLocalBlob(ctx context.Context, nodeID int64) error {
 	if err := validateLocalBlobContext(ctx, nodeID); err != nil {
 		return err
@@ -975,15 +985,15 @@ func (b *BlobStore) SyncLocalBlob(ctx context.Context, nodeID int64) error {
 	}
 	defer b.store.pinGate.releaseShared()
 
-	if err := b.syncExistingBlobLocked(nodeID); err != nil {
-		return err
+	if nodeID > RootNodeID {
+		if err := b.resolveOutstandingUndoJournalLocked(ctx, nodeID); err != nil {
+			return err
+		}
+		if err := b.syncExistingBlobLocked(nodeID); err != nil {
+			return err
+		}
 	}
-	if _, lErr := os.Lstat(b.undoJournalPath(nodeID)); lErr == nil {
-		return b.resolveOutstandingUndoJournalLocked(ctx, nodeID)
-	} else if !errors.Is(lErr, os.ErrNotExist) {
-		return fmt.Errorf("lstat undo journal for node %d: %w", nodeID, lErr)
-	}
-	return nil
+	return b.checkpointJournalWALLocked(ctx)
 }
 
 func (b *BlobStore) syncExistingBlobLocked(nodeID int64) error {
@@ -1339,6 +1349,15 @@ func (b *BlobStore) OpenLocalBlobForUpload(ctx context.Context, nodeID, opID, ex
 
 	unlock := b.lockNode(nodeID)
 	defer unlock()
+
+	if err := b.store.pinGate.acquireShared(ctx); err != nil {
+		return nil, 0, err
+	}
+	defer b.store.pinGate.releaseShared()
+
+	if err := b.resolveOutstandingUndoJournalLocked(ctx, nodeID); err != nil {
+		return nil, 0, err
+	}
 
 	node, err := getNodeWith(ctx, b.store.writer, nodeID)
 	if err != nil {

@@ -716,10 +716,10 @@ func resetOrDeleteSupersededUploadOpTx(ctx context.Context, tx *sql.Tx, nodeID, 
 }
 
 func resolveUploadCommitMTime(currentNodeMTime, metaMTimeNano, opMTime int64) (effectiveMTime int64, needUtimens bool) {
-	if opMTime > 0 && currentNodeMTime != opMTime {
-		return currentNodeMTime, currentNodeMTime > 0
+	if currentNodeMTime != opMTime {
+		return currentNodeMTime, true
 	}
-	if metaMTimeNano > 0 {
+	if metaMTimeNano != 0 {
 		return metaMTimeNano, false
 	}
 	return currentNodeMTime, false
@@ -789,7 +789,9 @@ func enqueueDetachedTrashTx(ctx context.Context, tx *sql.Tx, driveID string, now
 // createdDriveID and resets/preserves the "create" op at node.Generation.
 func (s *Store) withUploadCommitTx(
 	ctx context.Context,
+	nodeID int64,
 	opName string,
+	resolveUndo bool,
 	fn func(tx *sql.Tx) (staleOrSuperseded bool, retiredSnaps []uploadSnapKey, err error),
 ) (bool, error) {
 	if ctx == nil {
@@ -809,10 +811,27 @@ func (s *Store) withUploadCommitTx(
 		}
 	}()
 
+	lockFn, resolveFn := s.getBlobCommitHooks()
+	if nodeID >= RootNodeID {
+		var unlock func()
+		if lockFn != nil {
+			unlock = lockFn(nodeID)
+		} else {
+			unlock = s.LockNode(nodeID)
+		}
+		defer unlock()
+	}
+
 	if err := s.pinGate.acquireExclusive(ctx); err != nil {
 		return false, err
 	}
 	defer s.pinGate.releaseExclusive()
+
+	if resolveUndo && resolveFn != nil && nodeID >= RootNodeID {
+		if err := resolveFn(ctx, nodeID); err != nil {
+			return false, err
+		}
+	}
 
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
@@ -839,7 +858,7 @@ func (s *Store) ApplyUploadCreateResult(
 	size, mtimeNano, uploadedSize, opMTime int64,
 	isDir bool,
 ) (superseded bool, err error) {
-	return s.withUploadCommitTx(ctx, "ApplyUploadCreateResult", func(tx *sql.Tx) (bool, []uploadSnapKey, error) {
+	return s.withUploadCommitTx(ctx, nodeID, "ApplyUploadCreateResult", !isDir, func(tx *sql.Tx) (bool, []uploadSnapKey, error) {
 		node, getErr := getNodeWith(ctx, tx, nodeID)
 		missing := errors.Is(getErr, ErrNotFound)
 		if getErr != nil && !missing {
@@ -934,7 +953,7 @@ func (s *Store) ApplyUploadUpdateResult(
 	uploadedDriveID, revID, md5Hex string,
 	size, mtimeNano, uploadedSize, opMTime int64,
 ) (stale bool, err error) {
-	return s.withUploadCommitTx(ctx, "ApplyUploadUpdateResult", func(tx *sql.Tx) (bool, []uploadSnapKey, error) {
+	return s.withUploadCommitTx(ctx, nodeID, "ApplyUploadUpdateResult", true, func(tx *sql.Tx) (bool, []uploadSnapKey, error) {
 		node, getErr := getNodeWith(ctx, tx, nodeID)
 		missing := errors.Is(getErr, ErrNotFound)
 		if getErr != nil && !missing {

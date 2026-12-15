@@ -47,6 +47,7 @@ type daemonHooks struct {
 	cacheLimitBytes         int64
 	diskGuard               *cache.DiskGuard
 	onMounted               func(mountpoint string)
+	onStoreReady            func(st *store.Store)
 	onCacheReady            func(ev *cache.Evictor, hy *cache.Hydrator)
 	onPinManagerReady       func(pm *cache.PinManager)
 	onUploaderReady         func(up *syncer.Uploader)
@@ -227,6 +228,9 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 	if _, err := st.ReconcileDirtyUploadQueue(ctx); err != nil {
 		return fmt.Errorf("reconcile dirty upload queue: %w", err)
 	}
+	if hooks != nil && hooks.onStoreReady != nil {
+		hooks.onStoreReady(st)
+	}
 
 	var (
 		endpoint                oauth2.Endpoint
@@ -373,11 +377,12 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 	}
 
 	uploader, err := syncer.NewUploader(syncer.UploaderOptions{
-		Store:   st,
-		Blobs:   blobs,
-		Drive:   cl,
-		Evictor: evictor,
-		Offline: cl.OfflineTracker(),
+		Store:    st,
+		Blobs:    blobs,
+		Drive:    cl,
+		Evictor:  evictor,
+		Hydrator: hydrator,
+		Offline:  cl.OfflineTracker(),
 		OnAuthError: func(authErr error) {
 			logger.Warn("upload paused pending re-authentication", "error", scrubErr(authErr, creds.ClientSecret, tok.AccessToken, tok.RefreshToken))
 		},

@@ -812,3 +812,122 @@ func TestCreateFolderPregenIDValidationAndEmptyResumableStatusCheck(t *testing.T
 		t.Fatalf("expected unexpected empty resumable status 308 error, got %v", err)
 	}
 }
+
+func TestResumableUploadBoundedRetriesOnRewindLoop(t *testing.T) {
+	ctx := context.Background()
+	const chunkSize = int64(256 * 1024)
+	const totalSize = int64(512 * 1024)
+	payload := bytes.Repeat([]byte("R"), int(totalSize))
+
+	var (
+		mu          sync.Mutex
+		putAttempts int
+	)
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/upload/drive/v3/files") {
+			w.Header().Set("Location", srv.URL+"/upload/rewind-loop")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if r.Method == http.MethodPut && r.URL.Path == "/upload/rewind-loop" {
+			cr := r.Header.Get("Content-Range")
+			if strings.HasPrefix(cr, "bytes */") {
+				// Rewind probe offset back to 0 (no Range header on 308) even though chunk 0 already reached 308.
+				w.WriteHeader(http.StatusPermanentRedirect)
+				return
+			}
+			_, _ = io.Copy(io.Discard, r.Body)
+			if strings.HasPrefix(cr, "bytes 0-") {
+				w.Header().Set("Range", fmt.Sprintf("bytes=0-%d", chunkSize-1))
+				w.WriteHeader(http.StatusPermanentRedirect)
+				return
+			}
+			mu.Lock()
+			putAttempts++
+			curAttempts := putAttempts
+			mu.Unlock()
+			if curAttempts > 10 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	cl := newTestDriveClient(t, ClientOptions{
+		HTTPClient: srv.Client(),
+		Endpoint:   srv.URL,
+		Pacer:      NewPacer(PacerOptions{MaxRetries: 2, BaseBackoff: time.Millisecond, MaxBackoff: 2 * time.Millisecond}),
+	})
+	_, err := cl.CreateFileResumable(ctx, ResumableUploadRequest{
+		Name:      "rewind-loop.bin",
+		Size:      totalSize,
+		ChunkSize: chunkSize,
+		Content:   bytes.NewReader(payload),
+	})
+	if err == nil {
+		t.Fatal("expected bounded retry exhaustion error on rewind loop, got nil")
+	}
+	mu.Lock()
+	gotAttempts := putAttempts
+	mu.Unlock()
+	if gotAttempts != 3 {
+		t.Fatalf("chunk-1 failure attempts = %d, want 3 (initial + 2 retries bounded by highWaterOffset)", gotAttempts)
+	}
+}
+
+func TestProbeResumableUploadStatusesAndOriginLock(t *testing.T) {
+	ctx := context.Background()
+	var mode atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut || r.URL.Path != "/upload/probe-item" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch mode.Load() {
+		case 0:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":             "drv-probe-done",
+				"name":           "done.bin",
+				"size":           "10",
+				"headRevisionId": "rev-probe-done",
+			})
+		case 1:
+			w.Header().Set("Range", "bytes=0-3")
+			w.WriteHeader(http.StatusPermanentRedirect)
+		case 2:
+			w.WriteHeader(http.StatusGone)
+		}
+	}))
+	defer srv.Close()
+
+	cl := newTestDriveClient(t, ClientOptions{HTTPClient: srv.Client(), Endpoint: srv.URL})
+	sessionURI := srv.URL + "/upload/probe-item"
+
+	meta, expired, err := cl.ProbeResumableUpload(ctx, sessionURI, 10)
+	if err != nil || expired || meta == nil || meta.ID != "drv-probe-done" || meta.HeadRevisionID != "rev-probe-done" {
+		t.Fatalf("ProbeResumableUpload(200) = (%+v, expired=%v, err=%v)", meta, expired, err)
+	}
+
+	mode.Store(1)
+	meta, expired, err = cl.ProbeResumableUpload(ctx, sessionURI, 10)
+	if err != nil || expired || meta != nil {
+		t.Fatalf("ProbeResumableUpload(308) = (%+v, expired=%v, err=%v), want (nil, false, nil)", meta, expired, err)
+	}
+
+	mode.Store(2)
+	meta, expired, err = cl.ProbeResumableUpload(ctx, sessionURI, 10)
+	if err != nil || !expired || meta != nil {
+		t.Fatalf("ProbeResumableUpload(410) = (%+v, expired=%v, err=%v), want (nil, true, nil)", meta, expired, err)
+	}
+
+	if _, _, err := cl.ProbeResumableUpload(ctx, "https://evil.example.com/upload/probe-item", 10); !errors.Is(err, ErrUploadHostMismatch) {
+		t.Fatalf("ProbeResumableUpload(foreign host) err = %v, want ErrUploadHostMismatch", err)
+	}
+}

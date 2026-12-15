@@ -299,13 +299,11 @@ func (d *DriveNode) fillNodeAttr(n store.Node, out *fuse.Attr) syscall.Errno {
 		out.Size = 0
 		out.Blocks = 0
 	}
-	if blobMTime != 0 {
-		sec, nsec := splitUnixNano(blobMTime)
-		out.Mtime = sec
-		out.Mtimensec = nsec
-		out.Ctime = sec
-		out.Ctimensec = nsec
-	}
+	sec, nsec := splitUnixNano(blobMTime)
+	out.Mtime = sec
+	out.Mtimensec = nsec
+	out.Ctime = sec
+	out.Ctimensec = nsec
 	return 0
 }
 
@@ -512,14 +510,13 @@ func (d *DriveNode) Write(ctx context.Context, fh gofusefs.FileHandle, data []by
 	return uint32(written), 0
 }
 
-// Fsync flushes dirty local blob bytes/metadata to disk (INV-STORE-01) without
-// waiting on background Drive uploads.
+// Fsync flushes dirty local blob bytes and/or SQLite WAL metadata durability
+// barriers to disk (INV-STORE-01) without waiting on background Drive uploads.
 func (d *DriveNode) Fsync(ctx context.Context, _ gofusefs.FileHandle, _ uint32) syscall.Errno {
-	n, errno := d.loadActiveNode(ctx)
-	if errno != 0 {
+	if _, errno := d.loadActiveNode(ctx); errno != 0 {
 		return errno
 	}
-	if n.IsDir || d.state.blobs == nil {
+	if d.state.blobs == nil {
 		return 0
 	}
 	if err := d.state.blobs.SyncLocalBlob(ctx, d.nodeID); err != nil {
@@ -538,7 +535,11 @@ func (d *DriveNode) Setattr(ctx context.Context, fh gofusefs.FileHandle, in *fus
 	if errno != 0 {
 		return errno
 	}
-	if d.state.blobs == nil || !node.CanEdit || node.IsWorkspaceStub {
+	if d.state.blobs == nil {
+		return writeErrno(node)
+	}
+	editRequested := in.Valid&(fuse.FATTR_SIZE|fuse.FATTR_MTIME|fuse.FATTR_MTIME_NOW) != 0
+	if editRequested && (!node.CanEdit || node.IsWorkspaceStub) {
 		return writeErrno(node)
 	}
 

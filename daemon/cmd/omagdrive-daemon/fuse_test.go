@@ -540,13 +540,14 @@ type mockUploadSession struct {
 }
 
 type statefulMockDriveServer struct {
-	srv      *httptest.Server
-	mu       sync.Mutex
-	byID     map[string]mockWireFileMeta
-	dataByID map[string][]byte
-	sessions map[string]*mockUploadSession
-	nextID   int
-	nextRev  int
+	srv          *httptest.Server
+	mu           sync.Mutex
+	byID         map[string]mockWireFileMeta
+	dataByID     map[string][]byte
+	sessions     map[string]*mockUploadSession
+	nextID       int
+	nextRev      int
+	onMediaRange func(driveID string, start, end int)
 }
 
 func (m *statefulMockDriveServer) findByName(parentID, name string) (mockWireFileMeta, []byte, bool) {
@@ -765,6 +766,7 @@ func newStatefulMockDriveTreeServer(t *testing.T, rootID string, items []mockDri
 			st.mu.Lock()
 			meta, ok := st.byID[id]
 			body := slices.Clone(st.dataByID[id])
+			mediaHook := st.onMediaRange
 			st.mu.Unlock()
 			if !ok {
 				http.NotFound(w, r)
@@ -785,6 +787,9 @@ func newStatefulMockDriveTreeServer(t *testing.T, rootID string, items []mockDri
 						end = e
 					}
 				}
+			}
+			if mediaHook != nil {
+				mediaHook(id, start, end)
 			}
 			w.Header().Set("Content-Type", "application/octet-stream")
 			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(body)))
@@ -1301,9 +1306,10 @@ func TestFUSE_PartialWriteAndTruncateExceedingCacheCap(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	stCh := make(chan *store.Store, 1)
 	evCh := make(chan *cache.Evictor, 1)
 	upCh := make(chan *syncer.Uploader, 1)
-	// Cap (4 MiB) equals 1 chunk while both writable files are 8 MiB (2 chunks > cap).
+	// Cap (2 MiB) is strictly below 1 chunk (4 MiB) while both writable files are 8 MiB (2 chunks > cap).
 	h, mountedCh, crawlCh := startTestDaemon(t, ctx, cancel, paths.MountDir, &daemonHooks{
 		endpoint: oauth2.Endpoint{
 			AuthURL:  "https://accounts.google.com/o/oauth2/v2/auth",
@@ -1311,10 +1317,13 @@ func TestFUSE_PartialWriteAndTruncateExceedingCacheCap(t *testing.T) {
 		},
 		driveEndpoint:     mockSrv.srv.URL,
 		httpClient:        mockSrv.srv.Client(),
-		cacheLimitBytes:   store.ChunkSize,
+		cacheLimitBytes:   store.ChunkSize / 2,
 		diskGuard:         newPermissiveMockDiskGuard(),
 		accessFlushPeriod: 20 * time.Millisecond,
 		uploadDebounce:    10 * time.Millisecond,
+		onStoreReady: func(s *store.Store) {
+			stCh <- s
+		},
 		onCacheReady: func(ev *cache.Evictor, _ *cache.Hydrator) {
 			evCh <- ev
 		},
@@ -1323,34 +1332,67 @@ func TestFUSE_PartialWriteAndTruncateExceedingCacheCap(t *testing.T) {
 		},
 	})
 	waitDaemonMounted(t, h, mountedCh)
+	st := <-stCh
 	ev := <-evCh
 	up := <-upCh
 	waitDaemonCrawl(t, crawlCh, 2)
 
-	// Drive active background eviction pressure concurrently during both partial mutations.
-	evictStop := make(chan struct{})
-	evictDone := make(chan struct{})
-	go func() {
-		defer close(evictDone)
-		for {
-			select {
-			case <-evictStop:
-				return
-			default:
-				_, _ = ev.Evict(ctx)
-				time.Sleep(2 * time.Millisecond)
-			}
+	// Synchronize an eviction pass deterministically while chunk 1 is fetched after chunk 0 exceeds cap.
+	var (
+		partEvictChecked  atomic.Int32
+		truncEvictChecked atomic.Int32
+		hookMu            sync.Mutex
+		hookErrs          []string
+	)
+	addHookErr := func(msg string) {
+		hookMu.Lock()
+		hookErrs = append(hookErrs, msg)
+		hookMu.Unlock()
+	}
+	mockSrv.mu.Lock()
+	mockSrv.onMediaRange = func(driveID string, start, _ int) {
+		if start != int(store.ChunkSize) {
+			return
 		}
-	}()
-	stopEvictorLoop := func() {
-		select {
-		case <-evictStop:
+		switch driveID {
+		case "drv-part-big":
+			if !partEvictChecked.CompareAndSwap(0, 1) {
+				return
+			}
+		case "drv-trunc-big":
+			if !truncEvictChecked.CompareAndSwap(0, 1) {
+				return
+			}
 		default:
-			close(evictStop)
-			<-evictDone
+			return
+		}
+		allocBefore, aErr := ev.CleanUnpinnedAllocatedBytes(ctx)
+		if aErr != nil || allocBefore < store.ChunkSize {
+			addHookErr(fmt.Sprintf("%s CleanUnpinnedAllocatedBytes before evict = (%d, %v), want >= %d", driveID, allocBefore, aErr, store.ChunkSize))
+		}
+		stats, evErr := ev.Evict(ctx)
+		if evErr != nil {
+			addHookErr(fmt.Sprintf("%s Evict error: %v", driveID, evErr))
+		}
+		if driveID == "drv-part-big" && (stats.PunchedChunks != 0 || stats.EvictedBlobs != 0) {
+			addHookErr(fmt.Sprintf("drv-part-big expected 0 punched chunks / evicted blobs during write hydration, got %+v", stats))
+		}
+		n, gErr := st.GetByDriveID(ctx, driveID)
+		if gErr != nil {
+			addHookErr(fmt.Sprintf("%s GetByDriveID: %v", driveID, gErr))
+			return
+		}
+		var chunkCnt int
+		if qErr := st.Writer().QueryRowContext(ctx, `SELECT COUNT(*) FROM chunks WHERE node_id = ? AND chunk_index = 0`, n.NodeID).Scan(&chunkCnt); qErr != nil || chunkCnt != 1 {
+			addHookErr(fmt.Sprintf("%s chunk 0 count after over-cap Evict = (%d, %v), want 1", driveID, chunkCnt, qErr))
 		}
 	}
-	defer stopEvictorLoop()
+	mockSrv.mu.Unlock()
+	defer func() {
+		mockSrv.mu.Lock()
+		mockSrv.onMediaRange = nil
+		mockSrv.mu.Unlock()
+	}()
 
 	patch := []byte("PATCHED-RANGE-OVER-CAP")
 	partPath := filepath.Join(paths.MountDir, "part.bin")
@@ -1372,7 +1414,17 @@ func TestFUSE_PartialWriteAndTruncateExceedingCacheCap(t *testing.T) {
 	if err := os.Truncate(truncPath, truncTarget); err != nil {
 		t.Fatalf("non-zero Truncate on >cap file failed (expected write-hydration exemption): %v", err)
 	}
-	stopEvictorLoop()
+
+	hookMu.Lock()
+	gotHookErrs := append([]string(nil), hookErrs...)
+	hookMu.Unlock()
+	if len(gotHookErrs) > 0 {
+		t.Fatalf("synchronized over-cap eviction checks failed: %s", strings.Join(gotHookErrs, "; "))
+	}
+	if partEvictChecked.Load() != 1 || truncEvictChecked.Load() != 1 {
+		t.Fatalf("expected synchronized eviction checks to fire once per file, got part=%d trunc=%d",
+			partEvictChecked.Load(), truncEvictChecked.Load())
+	}
 
 	wantPart := slices.Clone(partOrig)
 	copy(wantPart[4096:], patch)
@@ -1387,14 +1439,36 @@ func TestFUSE_PartialWriteAndTruncateExceedingCacheCap(t *testing.T) {
 		t.Fatalf("ReadFile trunc.bin mismatch: len=%d err=%v", len(gotTrunc), err)
 	}
 
-	pollDaemonCond(t, 15*time.Second, "mock Drive receives full modified >cap uploads", func() bool {
+	pollDaemonCond(t, 15*time.Second, "mock Drive receives full modified >cap uploads and queue drains cleanly", func() bool {
 		b1, ok1 := mockSrv.dataByIDCopy("drv-part-big")
 		b2, ok2 := mockSrv.dataByIDCopy("drv-trunc-big")
 		if !ok1 || !ok2 || !bytes.Equal(b1, wantPart) || !bytes.Equal(b2, wantTrunc) {
+			return false
+		}
+		pending, pErr := st.CountPendingUploads(ctx)
+		if pErr != nil || pending != 0 {
+			return false
+		}
+		n1, e1 := st.GetByDriveID(ctx, "drv-part-big")
+		n2, e2 := st.GetByDriveID(ctx, "drv-trunc-big")
+		if e1 != nil || e2 != nil || n1.Dirty || n2.Dirty {
 			return false
 		}
 		return up.Status(ctx).PendingCount == 0
 	})
 
 	h.waitCleanExit(t, cancel, paths.MountDir)
+
+	stCheck, _ := openTestStoreAndBlobs(t, paths, accountID)
+	defer func() { _ = stCheck.Close() }()
+	pending, err := stCheck.CountPendingUploads(context.Background())
+	if err != nil || pending != 0 {
+		t.Fatalf("CountPendingUploads after shutdown = (%d, %v), want 0", pending, err)
+	}
+	for _, id := range []string{"drv-part-big", "drv-trunc-big"} {
+		n, gErr := stCheck.GetByDriveID(context.Background(), id)
+		if gErr != nil || n.Dirty {
+			t.Fatalf("%s post-shutdown node = (%+v, %v), want clean", id, n, gErr)
+		}
+	}
 }

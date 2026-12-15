@@ -661,6 +661,23 @@ func (c *Client) startResumableSession(
 	return c.validateResumableURI(loc)
 }
 
+// ProbeResumableUpload queries a persisted Drive resumable session URI for
+// completion or expiration while enforcing the upload host/scheme origin lock.
+func (c *Client) ProbeResumableUpload(ctx context.Context, sessionURI string, totalSize int64) (*FileMeta, bool, error) {
+	if ctx == nil {
+		return nil, false, errors.New("probe resumable upload: context must not be nil")
+	}
+	if totalSize < 0 {
+		return nil, false, fmt.Errorf("probe resumable upload: invalid negative size %d", totalSize)
+	}
+	validated, err := c.validateResumableURI(sessionURI)
+	if err != nil {
+		return nil, false, err
+	}
+	_, doneMeta, expired, err := c.probeResumableSession(ctx, validated, totalSize)
+	return doneMeta, expired, err
+}
+
 func (c *Client) probeResumableSession(ctx context.Context, sessionURI string, totalSize int64) (int64, *FileMeta, bool, error) {
 	res, err := c.doUploadHTTP(ctx, true, c.rangeAttemptTimeout, func(callCtx context.Context) (*http.Request, error) {
 		httpReq, err := http.NewRequestWithContext(callCtx, http.MethodPut, sessionURI, nil)
@@ -745,7 +762,7 @@ func (c *Client) uploadChunksResumable(
 		chunkTimeout = DefaultUploadChunkAttemptTimeout
 	}
 
-	buf := make([]byte, min(chunkSize, max(int64(1), totalSize)))
+	highWaterOffset := offset
 	attempt := 0
 	for offset < totalSize {
 		if err := ctx.Err(); err != nil {
@@ -755,10 +772,10 @@ func (c *Client) uploadChunksResumable(
 		if _, err := content.Seek(offset, io.SeekStart); err != nil {
 			return nil, false, fmt.Errorf("seek upload content to %d: %w", offset, err)
 		}
-		if _, err := io.ReadFull(content, buf[:partLen]); err != nil {
+		chunkBytes := make([]byte, partLen)
+		if _, err := io.ReadFull(content, chunkBytes); err != nil {
 			return nil, false, fmt.Errorf("read upload chunk [%d..%d): %w", offset, offset+partLen, err)
 		}
-		chunkBytes := buf[:partLen]
 		endByte := offset + partLen - 1
 
 		res, retryable, retryAfter, err := c.doUploadHTTPOneAttempt(ctx, true, chunkTimeout, func(callCtx context.Context) (*http.Request, error) {
@@ -794,13 +811,13 @@ func (c *Client) uploadChunksResumable(
 			if probedOffset < 0 || probedOffset >= totalSize {
 				return nil, false, fmt.Errorf("resumable probe offset %d out of bounds [0..%d)", probedOffset, totalSize)
 			}
-			if probedOffset > offset {
+			if probedOffset > highWaterOffset {
 				attempt = 0
+				highWaterOffset = probedOffset
 			}
 			offset = probedOffset
 			continue
 		}
-		attempt = 0
 
 		if res.statusCode == http.StatusNotFound || res.statusCode == http.StatusGone {
 			return nil, true, nil
@@ -821,6 +838,10 @@ func (c *Client) uploadChunksResumable(
 		}
 		if acked <= offset {
 			return nil, false, fmt.Errorf("resumable upload stalled at offset %d (server Range=%q)", offset, config.RedactString(res.header.Get("Range")))
+		}
+		if acked > highWaterOffset {
+			attempt = 0
+			highWaterOffset = acked
 		}
 		offset = acked
 	}

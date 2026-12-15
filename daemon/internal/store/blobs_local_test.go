@@ -1177,3 +1177,224 @@ func TestEnsureHydratedForLocalWriteRejectsTruncatedCleanBlob(t *testing.T) {
 		t.Fatalf("TruncateLocal(512) on truncated clean blob err = %v, want ErrIncompleteHydration", err)
 	}
 }
+
+func TestSyncLocalBlobCheckpointsJournalLessMetadata(t *testing.T) {
+	ctx := context.Background()
+	st, bs, _ := openTestBlobStore(t)
+
+	// 1. Newly created 0-byte local file (no .undo journal created).
+	emptyNode, err := st.CreateLocalNode(ctx, RootNodeID, "empty-fsync.txt", false, 1000, true)
+	if err != nil {
+		t.Fatalf("CreateLocalNode: %v", err)
+	}
+	if err := bs.CreateEmptyDirtyBlob(ctx, emptyNode.NodeID); err != nil {
+		t.Fatalf("CreateEmptyDirtyBlob: %v", err)
+	}
+
+	cpErr := errors.New("checkpoint blocked")
+	bs.SetCheckpointWALErrForTest(func() error { return cpErr })
+	if syncErr := bs.SyncLocalBlob(ctx, emptyNode.NodeID); !errors.Is(syncErr, cpErr) {
+		t.Fatalf("SyncLocalBlob(empty) during checkpoint fault err = %v, want %v", syncErr, cpErr)
+	}
+	bs.SetCheckpointWALErrForTest(nil)
+	if syncErr := bs.SyncLocalBlob(ctx, emptyNode.NodeID); syncErr != nil {
+		t.Fatalf("SyncLocalBlob(empty) after clearing fault: %v", syncErr)
+	}
+
+	// 2. Uncached clean Drive-backed file with metadata-only utimens (no blob on disk, no .undo journal).
+	uncachedClean := seedCleanDriveFileNode(t, st, ctx, "uncached-utimens.txt", 128)
+	if _, err := bs.UpdateNodeMTimeSynced(ctx, uncachedClean.NodeID, 5555_000_000_000, true); err != nil {
+		t.Fatalf("UpdateNodeMTimeSynced(uncached): %v", err)
+	}
+	bs.SetCheckpointWALErrForTest(func() error { return cpErr })
+	if syncErr := bs.SyncLocalBlob(ctx, uncachedClean.NodeID); !errors.Is(syncErr, cpErr) {
+		t.Fatalf("SyncLocalBlob(uncached clean) during checkpoint fault err = %v, want %v", syncErr, cpErr)
+	}
+	bs.SetCheckpointWALErrForTest(nil)
+	if syncErr := bs.SyncLocalBlob(ctx, uncachedClean.NodeID); syncErr != nil {
+		t.Fatalf("SyncLocalBlob(uncached clean) after clearing fault: %v", syncErr)
+	}
+}
+
+func TestFailedSameSizeMutationUndoBlocksDirtyReadUploadAndCompletion(t *testing.T) {
+	ctx := context.Background()
+	st, bs, _ := openTestBlobStore(t)
+
+	// Part A: Local create file with committed "AAAA", followed by double-fault same-size WriteLocalAt("BBBB").
+	cNode, err := st.CreateLocalNode(ctx, RootNodeID, "undo-block-create.txt", false, 1000, true)
+	if err != nil {
+		t.Fatalf("CreateLocalNode: %v", err)
+	}
+	_, cCommitted, err := bs.WriteLocalAt(ctx, cNode.NodeID, []byte("AAAA"), 0, 1500)
+	if err != nil {
+		t.Fatalf("WriteLocalAt initial AAAA: %v", err)
+	}
+	cOpID, err := st.EnqueueOrCoalesceContentUpload(ctx, cNode.NodeID, 0)
+	if err != nil {
+		t.Fatalf("EnqueueOrCoalesceContentUpload create: %v", err)
+	}
+
+	replayErr := errors.New("injected undo replay fault")
+	bs.SetReplayUndoErrForTest(func(int64) error { return replayErr })
+	if _, err := st.Writer().ExecContext(ctx, `CREATE TRIGGER fail_undo_upd BEFORE UPDATE ON nodes BEGIN SELECT RAISE(ABORT, 'sqlite upd fail'); END`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+	if _, _, wErr := bs.WriteLocalAt(ctx, cNode.NodeID, []byte("BBBB"), 0, 2000); wErr == nil {
+		t.Fatal("expected double-fault WriteLocalAt(BBBB) to fail")
+	}
+	if _, err := st.Writer().ExecContext(ctx, `DROP TRIGGER fail_undo_upd`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+
+	buf := make([]byte, 4)
+	if _, rErr := bs.ReadLocalDirtyAt(ctx, cNode.NodeID, buf, 0); !errors.Is(rErr, replayErr) {
+		t.Fatalf("ReadLocalDirtyAt during failed undo err = %v, want %v", rErr, replayErr)
+	}
+	if _, _, oErr := bs.OpenLocalBlobForUpload(ctx, cNode.NodeID, cOpID, cCommitted.Generation); !errors.Is(oErr, replayErr) {
+		t.Fatalf("OpenLocalBlobForUpload during failed undo err = %v, want %v", oErr, replayErr)
+	}
+	if _, aErr := st.ApplyUploadCreateResult(ctx, cNode.NodeID, cOpID, cCommitted.Generation, "drv-undo-c", "rev-c1", "md5-c1", "", 4, 1500, 4, cCommitted.MTime, false); !errors.Is(aErr, replayErr) {
+		t.Fatalf("ApplyUploadCreateResult during failed undo err = %v, want %v", aErr, replayErr)
+	}
+
+	// Clearing replay fault allows ReadLocalDirtyAt to replay "AAAA", retire .undo, and permit upload + completion.
+	bs.SetReplayUndoErrForTest(nil)
+	n, rErr := bs.ReadLocalDirtyAt(ctx, cNode.NodeID, buf, 0)
+	if rErr != nil || n != 4 || string(buf) != "AAAA" {
+		t.Fatalf("ReadLocalDirtyAt after clearing replay fault = (%q, %d, %v), want AAAA", string(buf[:n]), n, rErr)
+	}
+	snapC, szC, oErr := bs.OpenLocalBlobForUpload(ctx, cNode.NodeID, cOpID, cCommitted.Generation)
+	if oErr != nil || szC != 4 {
+		t.Fatalf("OpenLocalBlobForUpload after clearing fault = (%d, %v)", szC, oErr)
+	}
+	gotSnapC, _ := io.ReadAll(snapC)
+	_ = snapC.Close()
+	if string(gotSnapC) != "AAAA" {
+		t.Fatalf("snapshot bytes = %q, want AAAA", string(gotSnapC))
+	}
+	if superseded, aErr := st.ApplyUploadCreateResult(ctx, cNode.NodeID, cOpID, cCommitted.Generation, "drv-undo-c", "rev-c1", "md5-c1", "", 4, 1500, 4, cCommitted.MTime, false); aErr != nil || superseded {
+		t.Fatalf("ApplyUploadCreateResult after recovery = (superseded=%v, err=%v)", superseded, aErr)
+	}
+
+	// Part B: Same protection for ApplyUploadUpdateResult on Drive-backed dirty file.
+	uNode := seedCleanDriveFileNode(t, st, ctx, "undo-block-update.txt", 4)
+	if err := bs.WriteChunk(ctx, uNode.NodeID, 0, []byte("BASE")); err != nil {
+		t.Fatalf("WriteChunk: %v", err)
+	}
+	_, uCommitted, err := bs.WriteLocalAt(ctx, uNode.NodeID, []byte("CCCC"), 0, 2500)
+	if err != nil {
+		t.Fatalf("WriteLocalAt CCCC: %v", err)
+	}
+	uOpID, err := st.EnqueueOrCoalesceContentUpload(ctx, uNode.NodeID, 0)
+	if err != nil {
+		t.Fatalf("Enqueue update: %v", err)
+	}
+
+	bs.SetReplayUndoErrForTest(func(int64) error { return replayErr })
+	if _, err := st.Writer().ExecContext(ctx, `CREATE TRIGGER fail_undo_upd2 BEFORE UPDATE ON nodes BEGIN SELECT RAISE(ABORT, 'sqlite upd fail 2'); END`); err != nil {
+		t.Fatalf("create trigger 2: %v", err)
+	}
+	if _, _, wErr := bs.WriteLocalAt(ctx, uNode.NodeID, []byte("DDDD"), 0, 3000); wErr == nil {
+		t.Fatal("expected double-fault WriteLocalAt(DDDD) to fail")
+	}
+	if _, err := st.Writer().ExecContext(ctx, `DROP TRIGGER fail_undo_upd2`); err != nil {
+		t.Fatalf("drop trigger 2: %v", err)
+	}
+
+	if _, uErr := st.ApplyUploadUpdateResult(ctx, uNode.NodeID, uOpID, uCommitted.Generation, *uNode.DriveID, "rev-u2", "md5-u2", 4, 2500, 4, uCommitted.MTime); !errors.Is(uErr, replayErr) {
+		t.Fatalf("ApplyUploadUpdateResult during failed undo err = %v, want %v", uErr, replayErr)
+	}
+
+	bs.SetReplayUndoErrForTest(nil)
+	snapU, szU, oErr := bs.OpenLocalBlobForUpload(ctx, uNode.NodeID, uOpID, uCommitted.Generation)
+	if oErr != nil || szU != 4 {
+		t.Fatalf("OpenLocalBlobForUpload(update) after recovery = (%d, %v)", szU, oErr)
+	}
+	gotSnapU, _ := io.ReadAll(snapU)
+	_ = snapU.Close()
+	if string(gotSnapU) != "CCCC" {
+		t.Fatalf("recovered update snapshot = %q, want CCCC", string(gotSnapU))
+	}
+	if stale, uErr := st.ApplyUploadUpdateResult(ctx, uNode.NodeID, uOpID, uCommitted.Generation, *uNode.DriveID, "rev-u2", "md5-u2", 4, 2500, 4, uCommitted.MTime); uErr != nil || stale {
+		t.Fatalf("ApplyUploadUpdateResult after recovery = (stale=%v, err=%v)", stale, uErr)
+	}
+}
+
+func TestApplyUploadConflictResultPreservesEpochZeroAndNegativeMTime(t *testing.T) {
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name     string
+		targetMT int64
+		wantJSON string
+	}{
+		{name: "epoch-zero.txt", targetMT: 0, wantJSON: `{"mtime":0}`},
+		{name: "pre-1970.txt", targetMT: -5_000_000_000, wantJSON: `{"mtime":-5000000000}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, bs, _ := openTestBlobStore(t)
+			node := seedCleanDriveFileNode(t, st, ctx, tc.name, 4)
+			if err := bs.WriteChunk(ctx, node.NodeID, 0, []byte("seed")); err != nil {
+				t.Fatalf("WriteChunk: %v", err)
+			}
+			_, dirty, err := bs.WriteLocalAt(ctx, node.NodeID, []byte("edit"), 0, 5000)
+			if err != nil {
+				t.Fatalf("WriteLocalAt: %v", err)
+			}
+			opMTime := dirty.MTime // 5000 (snapshot mtime at upload start)
+			opID, err := st.EnqueueOrCoalesceContentUpload(ctx, node.NodeID, 0)
+			if err != nil {
+				t.Fatalf("Enqueue: %v", err)
+			}
+			// User updates local mtime to 0 or negative while conflict upload runs.
+			if _, err := bs.UpdateNodeMTimeSynced(ctx, node.NodeID, tc.targetMT, true); err != nil {
+				t.Fatalf("UpdateNodeMTimeSynced(%d): %v", tc.targetMT, err)
+			}
+
+			forkName := tc.name + " (conflict)"
+			forkID := "drv-fork-" + tc.name
+			superseded, err := bs.ApplyUploadConflictResult(
+				ctx, node.NodeID, opID, dirty.Generation,
+				RemoteFileMeta{
+					ID:                   *dirty.DriveID,
+					Name:                 tc.name,
+					MimeType:             "text/plain",
+					Size:                 4,
+					ModifiedTimeUnixNano: 9000,
+					HeadRevisionID:       "rev-remote",
+					CanEdit:              true,
+					CanDownload:          true,
+					CanTrash:             true,
+				},
+				RemoteFileMeta{
+					ID:                   forkID,
+					Name:                 forkName,
+					MimeType:             "text/plain",
+					Size:                 4,
+					ModifiedTimeUnixNano: opMTime,
+					HeadRevisionID:       "rev-fork",
+					CanEdit:              true,
+					CanDownload:          true,
+					CanTrash:             true,
+				},
+				forkName,
+				opMTime,
+			)
+			if err != nil || superseded {
+				t.Fatalf("ApplyUploadConflictResult = (%v, %v)", superseded, err)
+			}
+
+			forkNode, err := st.GetByDriveID(ctx, forkID)
+			if err != nil {
+				t.Fatalf("GetByDriveID(fork): %v", err)
+			}
+			if forkNode.MTime != tc.targetMT {
+				t.Fatalf("forkNode.MTime = %d, want %d", forkNode.MTime, tc.targetMT)
+			}
+			ops, err := st.ListPendingUploadOps(ctx)
+			if err != nil || len(ops) != 1 || ops[0].OpType != UploadOpUtimens || ops[0].PayloadJSON != tc.wantJSON {
+				t.Fatalf("pending utimens ops = %+v (err=%v), want 1 op with PayloadJSON=%s", ops, err, tc.wantJSON)
+			}
+		})
+	}
+}
