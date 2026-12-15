@@ -1036,3 +1036,66 @@ func TestUndoModeMTimeOnlySkipsRevertAfterUploadMTimeUpdate(t *testing.T) {
 		t.Fatalf("expected .undo journal removed after resolve, err=%v", err)
 	}
 }
+
+func TestReconcileMissingLocalZeroByteBlobs(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := Open(filepath.Join(dir, "index.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	bs, err := NewBlobStore(filepath.Join(dir, "blobs"), st)
+	if err != nil {
+		t.Fatalf("NewBlobStore: %v", err)
+	}
+
+	// Case A: Aborted DriveNode.Create crashed before CreateEmptyDirtyBlob (no upload_queue op).
+	aborted, err := st.CreateLocalNode(ctx, RootNodeID, "aborted-create.txt", false, 1000, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode aborted: %v", err)
+	}
+
+	// Case B: Queued 0-byte local file whose empty blob disappeared before upload.
+	queued, err := st.CreateLocalNode(ctx, RootNodeID, "queued-empty.txt", false, 1000, true)
+	if err != nil {
+		t.Fatalf("CreateLocalNode queued: %v", err)
+	}
+
+	if err := bs.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if _, err := st.ReconcileDirtyUploadQueue(ctx); err != nil {
+		t.Fatalf("ReconcileDirtyUploadQueue: %v", err)
+	}
+
+	if _, gErr := st.GetNode(ctx, aborted.NodeID); !errors.Is(gErr, ErrNotFound) {
+		t.Fatalf("GetNode(aborted) err = %v, want ErrNotFound after reconcile", gErr)
+	}
+	if pending, pErr := st.CountPendingUploads(ctx); pErr != nil || pending != 1 {
+		t.Fatalf("CountPendingUploads = (%d, %v), want 1 (only queued empty file)", pending, pErr)
+	}
+
+	size, _, exists, sErr := bs.StatLocalBlob(queued.NodeID)
+	if sErr != nil || !exists || size != 0 {
+		t.Fatalf("StatLocalBlob(queued) = (size=%d, exists=%v, err=%v), want (0, true, nil)", size, exists, sErr)
+	}
+	bPath, pErr := bs.blobPath(queued.NodeID)
+	if pErr != nil {
+		t.Fatalf("blobPath(queued): %v", pErr)
+	}
+	info, lErr := os.Lstat(bPath)
+	if lErr != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("reconciled blob mode = (%v, %v), want 0600", info, lErr)
+	}
+	ops, err := st.ListReadyUploadOps(ctx, time.Now().Add(time.Minute).UnixNano(), 10)
+	if err != nil || len(ops) != 1 {
+		t.Fatalf("ListReadyUploadOps = (%+v, %v), want 1", ops, err)
+	}
+	snap, snapSize, err := bs.OpenLocalBlobForUpload(ctx, queued.NodeID, ops[0].OpID, ops[0].OpGeneration)
+	if err != nil || snapSize != 0 {
+		t.Fatalf("OpenLocalBlobForUpload(queued) = (%d, %v), want (0, nil)", snapSize, err)
+	}
+	_ = snap.Close()
+}

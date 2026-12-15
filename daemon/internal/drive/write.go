@@ -650,7 +650,10 @@ func (c *Client) startResumableSession(
 	if err != nil {
 		return "", err
 	}
-	loc := res.header.Get("Location")
+	loc := strings.TrimSpace(res.header.Get("Location"))
+	if loc == "" {
+		return "", errors.New("google drive: resumable initiation returned empty Location header")
+	}
 	return c.validateResumableURI(loc)
 }
 
@@ -735,7 +738,7 @@ func (c *Client) uploadChunksResumable(
 		chunkTimeout = DefaultUploadChunkAttemptTimeout
 	}
 
-	buf := make([]byte, chunkSize)
+	buf := make([]byte, min(chunkSize, max(int64(1), totalSize)))
 	attempt := 0
 	for offset < totalSize {
 		if err := ctx.Err(); err != nil {

@@ -3088,6 +3088,135 @@ func (b *BlobStore) Reconcile(ctx context.Context) error {
 			return err
 		}
 	}
+	return b.reconcileMissingLocalZeroBlobsLocked(ctx)
+}
+
+func (b *BlobStore) reconcileMissingLocalZeroBlobsLocked(ctx context.Context) error {
+	rows, err := b.store.Writer().QueryContext(
+		ctx,
+		`SELECT node_id FROM nodes WHERE trashed = 0 AND is_dir = 0 AND is_workspace_stub = 0 AND drive_id IS NULL AND dirty = 1 AND size = 0`,
+	)
+	if err != nil {
+		return fmt.Errorf("query local empty dirty nodes for reconcile: %w", err)
+	}
+	var candidateIDs []int64
+	for rows.Next() {
+		var nodeID int64
+		if scanErr := rows.Scan(&nodeID); scanErr != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan local empty dirty node during reconcile: %w", scanErr)
+		}
+		if nodeID > RootNodeID {
+			candidateIDs = append(candidateIDs, nodeID)
+		}
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate local empty dirty nodes during reconcile: %w", rowsErr)
+	}
+	_ = rows.Close()
+
+	for _, nodeID := range candidateIDs {
+		if err := b.reconcileOneMissingLocalZeroBlobLocked(ctx, nodeID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *BlobStore) reconcileOneMissingLocalZeroBlobLocked(ctx context.Context, nodeID int64) error {
+	path, err := b.blobPath(nodeID)
+	if err != nil {
+		return err
+	}
+
+	_, exists, lErr := lstatRegularBlob(path)
+	if lErr != nil {
+		return lErr
+	}
+	if exists {
+		return nil
+	}
+
+	tx, err := b.store.Writer().BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin tx reconciling missing local blob for node %d: %w", nodeID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var driveIsNull, dirty, isDir, isStub, trashed int
+	var size, mtime int64
+	var hasOp bool
+	qErr := tx.QueryRowContext(
+		ctx,
+		`SELECT CASE WHEN drive_id IS NULL THEN 1 ELSE 0 END, dirty, size, trashed, is_dir, is_workspace_stub, mtime,
+			EXISTS(SELECT 1 FROM upload_queue q WHERE q.node_id = ?)
+		FROM nodes WHERE node_id = ?`,
+		nodeID,
+		nodeID,
+	).Scan(&driveIsNull, &dirty, &size, &trashed, &isDir, &isStub, &mtime, &hasOp)
+	if errors.Is(qErr, sql.ErrNoRows) {
+		return nil
+	}
+	if qErr != nil {
+		return fmt.Errorf("re-query local empty node %d during reconcile: %w", nodeID, qErr)
+	}
+	if trashed != 0 || isDir != 0 || isStub != 0 || driveIsNull == 0 || dirty == 0 || size != 0 {
+		return nil
+	}
+	if !hasOp {
+		if _, delErr := tx.ExecContext(
+			ctx,
+			`DELETE FROM nodes WHERE node_id = ? AND drive_id IS NULL AND dirty = 1 AND size = 0 AND trashed = 0 AND NOT EXISTS(SELECT 1 FROM upload_queue q WHERE q.node_id = ?)`,
+			nodeID,
+			nodeID,
+		); delErr != nil {
+			return fmt.Errorf("delete aborted local create node %d during reconcile: %w", nodeID, delErr)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit delete aborted local create node %d: %w", nodeID, err)
+		}
+		return nil
+	}
+	if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+		return fmt.Errorf("rollback tx before materializing empty blob %d: %w", nodeID, rbErr)
+	}
+
+	f, _, oErr := openBlobFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if oErr != nil {
+		if errors.Is(oErr, os.ErrExist) {
+			return nil
+		}
+		return fmt.Errorf("materialize empty blob %d during reconcile: %w", nodeID, oErr)
+	}
+	fileClosed := false
+	cleanupNew := true
+	defer func() {
+		if !fileClosed {
+			_ = f.Close()
+		}
+		if cleanupNew {
+			_ = os.Remove(path)
+		}
+	}()
+	if mtime > 0 {
+		if mErr := setFileMTimeNoFollow(path, mtime); mErr != nil {
+			return mErr
+		}
+	}
+	if sErr := f.Sync(); sErr != nil {
+		return fmt.Errorf("fsync empty blob %d during reconcile: %w", nodeID, sErr)
+	}
+	if cErr := f.Close(); cErr != nil {
+		return fmt.Errorf("close empty blob %d during reconcile: %w", nodeID, cErr)
+	}
+	fileClosed = true
+	cleanupNew = false
+	if dErr := b.syncDir(b.dir); dErr != nil {
+		_ = os.Remove(path)
+		return dErr
+	}
+	b.markBlobDurable(nodeID)
 	return nil
 }
 

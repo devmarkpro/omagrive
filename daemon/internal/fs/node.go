@@ -165,7 +165,7 @@ func (d *DriveNode) loadActiveNode(ctx context.Context) (store.Node, syscall.Err
 }
 
 // Getattr returns metadata attributes for the node from SQLite, overlaying live
-// local blob size and mtime when dirty, un-uploaded, or opened for write (INV-STORE-03).
+// local blob size and mtime when dirty or local-only (dirty=1 or drive_id IS NULL, INV-STORE-03).
 func (d *DriveNode) Getattr(ctx context.Context, _ gofusefs.FileHandle, out *fuse.AttrOut) syscall.Errno {
 	n, errno := d.loadActiveNode(ctx)
 	if errno != 0 {

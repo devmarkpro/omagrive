@@ -756,3 +756,30 @@ func TestResumableUploadReprobesAfterChunk503(t *testing.T) {
 		})
 	}
 }
+
+func TestResumableInitiationEmptyLocationRetryable(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/upload/drive/v3/files") {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	cl := newTestDriveClient(t, ClientOptions{HTTPClient: srv.Client(), Endpoint: srv.URL})
+	_, err := cl.CreateFileResumable(ctx, ResumableUploadRequest{
+		Name: "no-loc.txt",
+		Size: 0,
+	})
+	if err == nil {
+		t.Fatal("expected error on 200 initiation missing Location header")
+	}
+	if errors.Is(err, ErrUploadHostMismatch) {
+		t.Fatalf("empty Location err = %v, must not be ErrUploadHostMismatch", err)
+	}
+	if IsTerminalDriveError(err) {
+		t.Fatalf("empty Location err = %v, must be retryable (not terminal)", err)
+	}
+}
