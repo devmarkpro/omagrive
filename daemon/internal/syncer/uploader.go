@@ -224,6 +224,9 @@ func (u *Uploader) Notify() {
 // the upload worker so retry timers adjust without polling.
 func (u *Uploader) ScheduleNode(ctx context.Context, nodeID int64, delay time.Duration) error {
 	if _, err := u.store.EnqueueOrCoalesceContentUpload(ctx, nodeID, delay); err != nil {
+		if errors.Is(err, store.ErrNotDirty) {
+			return nil
+		}
 		return err
 	}
 	u.Notify()
@@ -519,7 +522,7 @@ func (u *Uploader) refreshOrCompleteStaleNodeOp(ctx context.Context, nodeID, opI
 	cCtx, cancel := commitResultContext(ctx)
 	defer cancel()
 	_, err := u.store.EnqueueOrCoalesceContentUpload(cCtx, nodeID, 0)
-	if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrIsDir) || errors.Is(err, store.ErrPermission) {
+	if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrIsDir) || errors.Is(err, store.ErrPermission) || errors.Is(err, store.ErrNotDirty) {
 		err = u.store.CompleteUploadOp(cCtx, opID)
 	}
 	if err == nil {
@@ -601,6 +604,9 @@ func (u *Uploader) processCreateOp(ctx context.Context, op store.UploadOp) error
 	if node.DriveID != nil && *node.DriveID != "" {
 		return u.completeOpPostDrive(ctx, op.OpID)
 	}
+	if !node.IsDir && !node.Dirty {
+		return u.completeOpPostDrive(ctx, op.OpID)
+	}
 	if !node.IsDir && node.Generation != op.OpGeneration {
 		return u.refreshOrCompleteStaleNodeOp(ctx, node.NodeID, op.OpID)
 	}
@@ -654,6 +660,9 @@ func (u *Uploader) processUpdateOp(ctx context.Context, op store.UploadOp) error
 	}
 	if err != nil {
 		return err
+	}
+	if !node.Dirty {
+		return u.completeOpPostDrive(ctx, op.OpID)
 	}
 	if node.DriveID == nil || *node.DriveID == "" {
 		return u.refreshOrCompleteStaleNodeOp(ctx, node.NodeID, op.OpID)

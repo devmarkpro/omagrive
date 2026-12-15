@@ -36,6 +36,8 @@ var (
 	ErrNotDir = errors.New("store: not a directory")
 	// ErrIsDir is returned when a regular-file operation targets a directory node.
 	ErrIsDir = errors.New("store: is a directory")
+	// ErrNotDirty is returned when queuing a content upload for an already-clean node.
+	ErrNotDirty = errors.New("store: node is not dirty")
 )
 
 // Node represents a row in the SQLite nodes table.
@@ -888,19 +890,39 @@ func (s *Store) DeleteLocalNodeIfUnuploaded(ctx context.Context, nodeID int64) e
 	unlock := s.LockNode(nodeID)
 	defer unlock()
 
+	_, err := s.deleteLocalNodeIfUnuploadedLocked(ctx, nodeID)
+	return err
+}
+
+func (s *Store) deleteLocalNodeIfUnuploadedLocked(ctx context.Context, nodeID int64) (bool, error) {
+	if ctx == nil {
+		return false, errors.New("deleteLocalNodeIfUnuploadedLocked: context must not be nil")
+	}
+	if nodeID <= RootNodeID {
+		return false, nil
+	}
+
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("begin rollback local node %d: %w", nodeID, err)
+		return false, fmt.Errorf("begin rollback local node %d: %w", nodeID, err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM upload_queue WHERE node_id = ?`, nodeID); err != nil {
-		return fmt.Errorf("clear upload_queue for rollback node %d: %w", nodeID, err)
+		return false, fmt.Errorf("clear upload_queue for rollback node %d: %w", nodeID, err)
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM nodes WHERE node_id = ? AND drive_id IS NULL`, nodeID); err != nil {
-		return fmt.Errorf("delete unuploaded local node %d: %w", nodeID, err)
+	res, err := tx.ExecContext(ctx, `DELETE FROM nodes WHERE node_id = ? AND drive_id IS NULL`, nodeID)
+	if err != nil {
+		return false, fmt.Errorf("delete unuploaded local node %d: %w", nodeID, err)
 	}
-	return tx.Commit()
+	affected, aErr := res.RowsAffected()
+	if aErr != nil {
+		return false, fmt.Errorf("rows affected rolling back local node %d: %w", nodeID, aErr)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit rollback local node %d: %w", nodeID, err)
+	}
+	return affected > 0, nil
 }
 
 // UpdateNodeMTime updates mtime on an editable non-stub active node and, when

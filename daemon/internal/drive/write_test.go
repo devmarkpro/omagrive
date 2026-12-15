@@ -783,3 +783,31 @@ func TestResumableInitiationEmptyLocationRetryable(t *testing.T) {
 		t.Fatalf("empty Location err = %v, must be retryable (not terminal)", err)
 	}
 }
+
+func TestCreateFolderPregenIDValidationAndEmptyResumableStatusCheck(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/upload/drive/v3/files") {
+			w.Header().Set("Location", "http://"+r.Host+"/upload/empty-308")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if r.Method == http.MethodPut && r.URL.Path == "/upload/empty-308" {
+			w.WriteHeader(http.StatusPermanentRedirect)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	cl := newTestDriveClient(t, ClientOptions{HTTPClient: srv.Client(), Endpoint: srv.URL})
+	if _, err := cl.CreateFolder(ctx, "", "FolderA", 0, "../bad"); err == nil {
+		t.Fatal("expected CreateFolder to reject invalid pregeneratedID ../bad")
+	}
+	if _, err := cl.CreateFileResumable(ctx, ResumableUploadRequest{
+		Name: "empty-308.txt",
+		Size: 0,
+	}); err == nil || !strings.Contains(err.Error(), "unexpected empty resumable status 308") {
+		t.Fatalf("expected unexpected empty resumable status 308 error, got %v", err)
+	}
+}

@@ -1350,6 +1350,9 @@ func (b *BlobStore) OpenLocalBlobForUpload(ctx context.Context, nodeID, opID, ex
 	if node.IsWorkspaceStub {
 		return nil, 0, fmt.Errorf("%w: workspace stub node %d", ErrPermission, nodeID)
 	}
+	if !node.Dirty {
+		return nil, 0, fmt.Errorf("%w: node %d is not dirty", ErrStaleNodeVersion, nodeID)
+	}
 	if node.Generation != expectedGen {
 		return nil, 0, fmt.Errorf("%w: node %d generation %d != op generation %d", ErrStaleNodeVersion, nodeID, node.Generation, expectedGen)
 	}
@@ -1459,6 +1462,46 @@ func (b *BlobStore) RemoveUploadSnapshots(opID int64) error {
 	}
 	if removed {
 		return b.syncDir(snapDir)
+	}
+	return nil
+}
+
+// DeleteUnuploadedLocalNode atomically deletes an unuploaded local-only node
+// and removes any empty/stale regular blob on disk under a single per-node lock
+// (matching canonical reconcileMu -> LockNode -> writer ordering).
+func (b *BlobStore) DeleteUnuploadedLocalNode(ctx context.Context, nodeID int64) error {
+	if ctx == nil {
+		return errors.New("DeleteUnuploadedLocalNode: context must not be nil")
+	}
+	if nodeID <= RootNodeID {
+		return nil
+	}
+	path, err := b.blobPath(nodeID)
+	if err != nil {
+		return err
+	}
+
+	unlock := b.lockNode(nodeID)
+	defer unlock()
+
+	deleted, err := b.store.deleteLocalNodeIfUnuploadedLocked(ctx, nodeID)
+	if err != nil {
+		return err
+	}
+	if !deleted {
+		return nil
+	}
+
+	_, exists, lErr := lstatRegularBlob(path)
+	if lErr != nil {
+		return lErr
+	}
+	if exists {
+		if rmErr := os.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return fmt.Errorf("remove rolled-back local blob %d: %w", nodeID, rmErr)
+		}
+		b.clearBlobDurable(nodeID)
+		_ = b.syncDir(b.dir)
 	}
 	return nil
 }
@@ -1981,6 +2024,13 @@ func (b *BlobStore) replayUndoJournalFile(jPath string, nodeID int64, hdr undoJo
 		return err
 	}
 	if hdr.Mode == undoModeMTimeOnly {
+		_, exists, lErr := lstatRegularBlob(blobPath)
+		if lErr != nil {
+			return lErr
+		}
+		if !exists {
+			return nil
+		}
 		if err := setFileMTimeNoFollow(blobPath, hdr.OrigMTime); err != nil {
 			return err
 		}
@@ -2176,12 +2226,15 @@ func (b *BlobStore) ensureHydratedForLocalWrite(ctx context.Context, node Node) 
 	if err != nil {
 		return err
 	}
-	_, exists, err := lstatRegularBlob(path)
+	info, exists, err := lstatRegularBlob(path)
 	if err != nil {
 		return err
 	}
 	if !exists {
 		return fmt.Errorf("%w: blob missing for node %d", ErrIncompleteHydration, node.NodeID)
+	}
+	if info.Size() < node.Size {
+		return fmt.Errorf("%w: blob truncated for node %d (disk=%d db=%d)", ErrIncompleteHydration, node.NodeID, info.Size(), node.Size)
 	}
 	return nil
 }

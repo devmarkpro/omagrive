@@ -1406,3 +1406,78 @@ func TestUploaderConflictForkMissingCreatedIDRegeneratesAndRecovers(t *testing.T
 		t.Fatalf("expected fresh-conflict-1 committed locally, err=%v", err)
 	}
 }
+
+func TestUploaderCleanNodeReleaseRaceNoENOENTAndPreservesUtimens(t *testing.T) {
+	ctx := context.Background()
+	curNow := time.Date(2099, 5, 1, 12, 0, 0, 0, time.UTC)
+	md := &mockDriveWriter{files: make(map[string]drive.FileMeta)}
+	st, blobs, u, _ := setupUploaderHarness(t, md, func(o *UploaderOptions) {
+		o.Now = func() time.Time { return curNow }
+	})
+
+	rootID := store.RootNodeID
+	cleanNode, err := st.UpsertNode(ctx, store.Node{
+		ParentID:         &rootID,
+		DriveID:          strPtr("drv-clean-race"),
+		DriveName:        "clean-race.txt",
+		MimeType:         "text/plain",
+		Size:             5,
+		MTime:            1000,
+		BaseRevisionID:   "rev-clean",
+		RemoteRevisionID: "rev-clean",
+		CanEdit:          true,
+		CanDownload:      true,
+		CanTrash:         true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+
+	// Simulate a clean utimens op queued after conflict/eviction removed the disk blob (dirty = 0).
+	if _, err := st.UpdateNodeMTime(ctx, cleanNode.NodeID, 9000, true); err != nil {
+		t.Fatalf("UpdateNodeMTime(clean): %v", err)
+	}
+
+	// Late Release calling EnqueueOrCoalesceContentUpload / ScheduleNode on an already-clean node
+	// must return ErrNotDirty (or nil in ScheduleNode) and MUST NOT clobber the clean utimens op.
+	if _, err := st.EnqueueOrCoalesceContentUpload(ctx, cleanNode.NodeID, 1500*time.Millisecond); !errors.Is(err, store.ErrNotDirty) {
+		t.Fatalf("EnqueueOrCoalesceContentUpload(clean) err = %v, want store.ErrNotDirty", err)
+	}
+	if err := u.ScheduleNode(ctx, cleanNode.NodeID, 1500*time.Millisecond); err != nil {
+		t.Fatalf("ScheduleNode(clean) err = %v, want nil", err)
+	}
+	ops, err := st.ListPendingUploadOps(ctx)
+	if err != nil || len(ops) != 1 || ops[0].OpType != store.UploadOpUtimens {
+		t.Fatalf("expected clean utimens op preserved, got ops=%+v err=%v", ops, err)
+	}
+
+	// Direct OpenLocalBlobForUpload on a clean node must reject with ErrStaleNodeVersion rather than ENOENT.
+	if _, _, err := blobs.OpenLocalBlobForUpload(ctx, cleanNode.NodeID, 1, cleanNode.Generation); !errors.Is(err, store.ErrStaleNodeVersion) {
+		t.Fatalf("OpenLocalBlobForUpload(clean) err = %v, want store.ErrStaleNodeVersion", err)
+	}
+
+	// Even if a pre-existing UploadOpUpdate row exists on a clean blob-less node, u.step retries 0 times and retires it cleanly.
+	md.patchFn = func(_ context.Context, driveID string, patch drive.MetadataPatch) (drive.FileMeta, error) {
+		return drive.FileMeta{ID: driveID, Name: "clean-race.txt", ModifiedTimeUnixNano: 9000}, nil
+	}
+	var updatesCalled atomic.Int32
+	md.updateFn = func(_ context.Context, req drive.ResumableUploadRequest) (drive.FileMeta, error) {
+		updatesCalled.Add(1)
+		return drive.FileMeta{ID: req.DriveID}, nil
+	}
+	if _, err := st.Writer().ExecContext(
+		ctx,
+		`INSERT INTO upload_queue (op_type, node_id, op_generation, created_at, retry_after) VALUES ('update', ?, ?, 0, 0)`,
+		cleanNode.NodeID, cleanNode.Generation,
+	); err != nil {
+		t.Fatalf("seed stale update op on clean node: %v", err)
+	}
+
+	u.step(ctx) // Drains both utimens and stale clean update without UpdateFileResumable or ENOENT.
+	if updatesCalled.Load() != 0 {
+		t.Fatalf("expected 0 UpdateFileResumable calls on clean node, got %d", updatesCalled.Load())
+	}
+	if status := u.Status(ctx); status.LastError != "" || status.PendingCount != 0 {
+		t.Fatalf("expected empty LastError and PendingCount=0, got %+v", status)
+	}
+}

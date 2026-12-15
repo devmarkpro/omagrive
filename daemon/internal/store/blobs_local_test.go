@@ -1099,3 +1099,81 @@ func TestReconcileMissingLocalZeroByteBlobs(t *testing.T) {
 	}
 	_ = snap.Close()
 }
+
+func TestUndoModeMTimeOnlyHandlesEvictedBlob(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := Open(filepath.Join(dir, "index.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	bs, err := NewBlobStore(filepath.Join(dir, "blobs"), st)
+	if err != nil {
+		t.Fatalf("NewBlobStore: %v", err)
+	}
+
+	const (
+		t1 = int64(100_000_000_000)
+		t2 = int64(200_000_000_000)
+	)
+	cleanNode := seedCleanDriveFileNode(t, st, ctx, "evicted-undo-mtime.txt", 4)
+	if _, err := st.Writer().ExecContext(ctx, `UPDATE nodes SET mtime = ? WHERE node_id = ?`, t1, cleanNode.NodeID); err != nil {
+		t.Fatalf("seed mtime T1: %v", err)
+	}
+	if err := bs.WriteChunk(ctx, cleanNode.NodeID, 0, []byte("abcd")); err != nil {
+		t.Fatalf("WriteChunk: %v", err)
+	}
+
+	// Defer WAL checkpoint after UpdateNodeMTimeSynced(T2, makeDirty=false) on clean cached file.
+	bs.SetCheckpointWALErrForTest(func() error { return errors.New("busy reader") })
+	if _, err := bs.UpdateNodeMTimeSynced(ctx, cleanNode.NodeID, t2, false); err != nil {
+		t.Fatalf("UpdateNodeMTimeSynced(T2): %v", err)
+	}
+	bs.SetCheckpointWALErrForTest(nil)
+
+	// Evict the clean blob while .undo remains, and revert nodes.mtime to T1 (OrigDBMTime).
+	bPath, err := bs.blobPath(cleanNode.NodeID)
+	if err != nil {
+		t.Fatalf("blobPath: %v", err)
+	}
+	if err := os.Remove(bPath); err != nil {
+		t.Fatalf("remove clean blob: %v", err)
+	}
+	if _, err := st.Writer().ExecContext(ctx, `UPDATE nodes SET mtime = ? WHERE node_id = ?`, t1, cleanNode.NodeID); err != nil {
+		t.Fatalf("revert SQLite mtime to T1: %v", err)
+	}
+
+	// SyncLocalBlob must cleanly retire the obsolete .undo journal instead of failing with ENOENT.
+	if err := bs.SyncLocalBlob(ctx, cleanNode.NodeID); err != nil {
+		t.Fatalf("SyncLocalBlob on evicted clean blob with deferred .undo: %v", err)
+	}
+	if _, sErr := os.Stat(bs.undoJournalPath(cleanNode.NodeID)); !os.IsNotExist(sErr) {
+		t.Fatalf("expected .undo journal removed after evicted-blob resolution, err=%v", sErr)
+	}
+}
+
+func TestEnsureHydratedForLocalWriteRejectsTruncatedCleanBlob(t *testing.T) {
+	ctx := context.Background()
+	st, bs, _ := openTestBlobStore(t)
+
+	cleanNode := seedCleanDriveFileNode(t, st, ctx, "truncated-clean.bin", 1024)
+	if err := bs.WriteChunk(ctx, cleanNode.NodeID, 0, make([]byte, 1024)); err != nil {
+		t.Fatalf("WriteChunk: %v", err)
+	}
+	bPath, err := bs.blobPath(cleanNode.NodeID)
+	if err != nil {
+		t.Fatalf("blobPath: %v", err)
+	}
+	if err := os.Truncate(bPath, 100); err != nil {
+		t.Fatalf("truncate blob: %v", err)
+	}
+
+	if _, _, err := bs.WriteLocalAt(ctx, cleanNode.NodeID, []byte("x"), 0, 2000); !errors.Is(err, ErrIncompleteHydration) {
+		t.Fatalf("WriteLocalAt on truncated clean blob err = %v, want ErrIncompleteHydration", err)
+	}
+	if _, err := bs.TruncateLocal(ctx, cleanNode.NodeID, 512, 2000); !errors.Is(err, ErrIncompleteHydration) {
+		t.Fatalf("TruncateLocal(512) on truncated clean blob err = %v, want ErrIncompleteHydration", err)
+	}
+}

@@ -268,7 +268,11 @@ func (c *Client) CreateFolder(ctx context.Context, parentDriveID, name string, m
 		MimeType: MimeTypeFolder,
 		Parents:  []string{parent},
 	}
-	if cleanPregen := strings.TrimSpace(pregeneratedID); cleanPregen != "" {
+	if strings.TrimSpace(pregeneratedID) != "" {
+		cleanPregen, idErr := validateDriveIDArg("create folder pregenerated id", pregeneratedID)
+		if idErr != nil {
+			return FileMeta{}, idErr
+		}
 		reqFile.Id = cleanPregen
 	}
 	if modifiedTimeNano > 0 {
@@ -706,6 +710,9 @@ func (c *Client) uploadEmptyResumable(ctx context.Context, sessionURI string) (F
 	}
 	if res.statusCode == http.StatusNotFound || res.statusCode == http.StatusGone {
 		return FileMeta{}, true, nil
+	}
+	if res.statusCode != http.StatusOK && res.statusCode != http.StatusCreated {
+		return FileMeta{}, false, fmt.Errorf("unexpected empty resumable status %d", res.statusCode)
 	}
 	meta, err := decodeDriveFileBody(res.body)
 	return meta, false, err

@@ -239,7 +239,7 @@ func (s *mountState) enqueueDirtyUpload(ctx context.Context, nodeID int64, wakeR
 		return true
 	}
 	if _, err := s.store.EnqueueOrCoalesceContentUpload(ctx, nodeID, s.uploadDebounce); err != nil {
-		if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrIsDir) || errors.Is(err, store.ErrPermission) {
+		if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrIsDir) || errors.Is(err, store.ErrPermission) || errors.Is(err, store.ErrNotDirty) {
 			return true
 		}
 		s.logger.Warn("enqueue debounced upload failed", "node_id", nodeID, "error", err)
@@ -339,16 +339,25 @@ func (d *DriveNode) Create(ctx context.Context, name string, _ uint32, _ uint32,
 	if err != nil {
 		return nil, nil, 0, mapWriteErrno(ctx, err)
 	}
-	if err := d.state.blobs.CreateEmptyDirtyBlob(ctx, node.NodeID); err != nil {
+	rollbackCreate := func() {
 		rCtx, cancel := releaseContext(ctx)
-		_ = d.state.store.DeleteLocalNodeIfUnuploaded(rCtx, node.NodeID)
+		if d.state.blobs != nil {
+			_ = d.state.blobs.DeleteUnuploadedLocalNode(rCtx, node.NodeID)
+		} else {
+			_ = d.state.store.DeleteLocalNodeIfUnuploaded(rCtx, node.NodeID)
+		}
 		cancel()
-		return nil, nil, 0, mapWriteErrno(ctx, err)
 	}
 	if node.NodeID <= store.RootNodeID {
+		rollbackCreate()
 		return nil, nil, 0, syscall.EIO
 	}
+	if err := d.state.blobs.CreateEmptyDirtyBlob(ctx, node.NodeID); err != nil {
+		rollbackCreate()
+		return nil, nil, 0, mapWriteErrno(ctx, err)
+	}
 	if errno := d.fillNodeAttr(node, &out.Attr); errno != 0 {
+		rollbackCreate()
 		return nil, nil, 0, errno
 	}
 	out.SetEntryTimeout(time.Second)
@@ -462,7 +471,7 @@ func (d *DriveNode) mutateWithHydrationRetry(
 				protectedForHydration = true
 			}
 			if hErr := d.state.hydrateForWrite(ctx, fresh); hErr != nil {
-				if !isRetryableWriteErr(hErr) || attempt == maxWriteHydrationRetries-1 {
+				if !isRetryableWriteErr(hErr) {
 					return store.Node{}, hErr
 				}
 			}

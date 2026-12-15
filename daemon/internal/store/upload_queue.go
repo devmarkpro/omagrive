@@ -254,6 +254,45 @@ func (s *Store) EnqueueOrCoalesceContentUpload(ctx context.Context, nodeID int64
 	if node.IsWorkspaceStub {
 		return 0, fmt.Errorf("%w: node_id %d is a workspace stub", ErrPermission, nodeID)
 	}
+	if !node.Dirty {
+		cleanRows, qErr := tx.QueryContext(
+			ctx,
+			`SELECT op_id, op_generation FROM upload_queue WHERE node_id = ? AND op_type IN ('create', 'update')`,
+			nodeID,
+		)
+		if qErr != nil {
+			return 0, fmt.Errorf("query stale content ops for clean node %d: %w", nodeID, qErr)
+		}
+		for cleanRows.Next() {
+			var curOpID, curGen int64
+			if scanErr := cleanRows.Scan(&curOpID, &curGen); scanErr != nil {
+				_ = cleanRows.Close()
+				return 0, fmt.Errorf("scan stale content op for clean node %d: %w", nodeID, scanErr)
+			}
+			superseded = append(superseded, uploadSnapKey{opID: curOpID, gen: curGen})
+		}
+		if rErr := cleanRows.Err(); rErr != nil {
+			_ = cleanRows.Close()
+			return 0, fmt.Errorf("iterate stale content ops for clean node %d: %w", nodeID, rErr)
+		}
+		if cErr := cleanRows.Close(); cErr != nil {
+			return 0, fmt.Errorf("close stale content ops for clean node %d: %w", nodeID, cErr)
+		}
+		if len(superseded) > 0 {
+			if _, delErr := tx.ExecContext(
+				ctx,
+				`DELETE FROM upload_queue WHERE node_id = ? AND op_type IN ('create', 'update')`,
+				nodeID,
+			); delErr != nil {
+				return 0, fmt.Errorf("delete stale content ops for clean node %d: %w", nodeID, delErr)
+			}
+			if comErr := tx.Commit(); comErr != nil {
+				return 0, fmt.Errorf("commit clean-node content op prune for node %d: %w", nodeID, comErr)
+			}
+			committed = true
+		}
+		return 0, fmt.Errorf("%w: node_id %d", ErrNotDirty, nodeID)
+	}
 
 	opType := UploadOpCreate
 	if node.DriveID != nil && *node.DriveID != "" {
