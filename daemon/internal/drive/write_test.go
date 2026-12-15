@@ -786,9 +786,10 @@ func TestResumableInitiationEmptyLocationRetryable(t *testing.T) {
 
 func TestCreateFolderPregenIDValidationAndEmptyResumableStatusCheck(t *testing.T) {
 	ctx := context.Background()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/upload/drive/v3/files") {
-			w.Header().Set("Location", "http://"+r.Host+"/upload/empty-308")
+			w.Header().Set("Location", srv.URL+"/upload/empty-308")
 			w.WriteHeader(http.StatusOK)
 			return
 		}
