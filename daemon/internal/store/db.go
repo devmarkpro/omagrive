@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite" // Register pure-Go SQLite driver for INV-STORE-02.
@@ -26,6 +27,8 @@ const (
 var (
 	// ErrNotFound is returned when a requested node or sync_state row does not exist.
 	ErrNotFound = errors.New("store: not found")
+	// ErrUploadOpNotFound is returned when an upload_queue row is no longer present.
+	ErrUploadOpNotFound = fmt.Errorf("upload op: %w", ErrNotFound)
 	// ErrAlreadyExists is returned when creating a child whose active local_name already exists.
 	ErrAlreadyExists = errors.New("store: already exists")
 	// ErrNotEmpty is returned when removing or overwriting a non-empty directory.
@@ -216,6 +219,7 @@ type Store struct {
 	pendingChunkAccess map[chunkAccessKey]int64
 	nodeMu             [64]sync.Mutex
 	pinGate            *rwGate
+	inFlightUploadOpID atomic.Int64
 
 	supersededMu          sync.Mutex
 	onUploadOpsSuperseded func([]uploadSnapKey)
@@ -551,6 +555,48 @@ func (s *Store) LockNode(nodeID int64) func() {
 	var once sync.Once
 	return func() {
 		once.Do(mu.Unlock)
+	}
+}
+
+// LockNodes acquires per-node mutex stripes for all provided nodeIDs in
+// strictly ascending stripe-index order (deduplicating repeated stripes so
+// locking multiple nodes never self-deadlocks or inverts lock order).
+func (s *Store) LockNodes(nodeIDs ...int64) func() {
+	if len(nodeIDs) == 0 {
+		return func() {}
+	}
+	stripes := make([]int, 0, len(nodeIDs))
+	seen := make(map[int]struct{}, len(nodeIDs))
+	n := int64(len(s.nodeMu))
+	for _, id := range nodeIDs {
+		if id <= 0 {
+			continue
+		}
+		idx := id % n
+		if idx < 0 {
+			idx += n
+		}
+		stripe := int(idx)
+		if _, dup := seen[stripe]; dup {
+			continue
+		}
+		seen[stripe] = struct{}{}
+		stripes = append(stripes, stripe)
+	}
+	if len(stripes) == 0 {
+		return func() {}
+	}
+	sort.Ints(stripes)
+	for _, stripe := range stripes {
+		s.nodeMu[stripe].Lock()
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			for i := len(stripes) - 1; i >= 0; i-- {
+				s.nodeMu[stripes[i]].Unlock()
+			}
+		})
 	}
 }
 
@@ -895,6 +941,172 @@ func (s *Store) CreateLocalNode(ctx context.Context, parentID int64, name string
 		return Node{}, fmt.Errorf("commit local node %q: %w", name, err)
 	}
 	return inserted, nil
+}
+
+// ReattachMetadata carries the original Google Drive lineage stashed during a
+// brief rename-away save (e.g., nvim target.txt -> target.txt~) so recreating
+// target.txt within the window reattaches its Drive ID.
+type ReattachMetadata struct {
+	DriveID                string
+	DriveName              string
+	MimeType               string
+	BaseRevisionID         string
+	BaseMD5                string
+	RemoteRevisionID       string
+	RemoteMD5              string
+	RemoteChanged          bool
+	DirectPin              bool
+	WebViewLink            string
+	CanEdit                bool
+	CanDownload            bool
+	CanTrash               bool
+	Generation             int64
+	PendingMetaOpType      string
+	PendingMetaPayloadJSON string
+}
+
+// CreateLocalNodeWithReattach inserts a dirty local file at (parentID, name)
+// reattached to meta's Google Drive identity and lineage.
+func (s *Store) CreateLocalNodeWithReattach(ctx context.Context, parentID int64, name string, mtimeNano int64, meta ReattachMetadata) (Node, error) {
+	if ctx == nil {
+		return Node{}, errors.New("CreateLocalNodeWithReattach: context must not be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return Node{}, err
+	}
+	if parentID < RootNodeID {
+		return Node{}, fmt.Errorf("CreateLocalNodeWithReattach requires parent_id >= %d", RootNodeID)
+	}
+	if !IsValidPOSIXName(name) {
+		return Node{}, fmt.Errorf("invalid POSIX local_name %q", name)
+	}
+	if strings.TrimSpace(meta.DriveID) == "" {
+		return Node{}, errors.New("CreateLocalNodeWithReattach requires non-empty DriveID")
+	}
+
+	if err := s.pinGate.acquireExclusive(ctx); err != nil {
+		return Node{}, err
+	}
+	defer s.pinGate.releaseExclusive()
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return Node{}, fmt.Errorf("begin reattach create tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	parent, err := getNodeWith(ctx, tx, parentID)
+	if err != nil {
+		return Node{}, err
+	}
+	if parent.Trashed {
+		return Node{}, fmt.Errorf("%w: parent node_id %d trashed", ErrNotFound, parentID)
+	}
+	if !parent.IsDir {
+		return Node{}, fmt.Errorf("%w: parent node_id %d is not a directory", ErrNotDir, parentID)
+	}
+	if !parent.CanEdit {
+		return Node{}, fmt.Errorf("%w: parent node_id %d is read-only", ErrPermission, parentID)
+	}
+
+	var existingID int64
+	collErr := tx.QueryRowContext(
+		ctx,
+		`SELECT node_id FROM nodes WHERE parent_id = ? AND local_name = ? AND trashed = 0 LIMIT 1`,
+		parentID, name,
+	).Scan(&existingID)
+	if collErr == nil {
+		return Node{}, fmt.Errorf("%w: %q already exists under parent %d", ErrAlreadyExists, name, parentID)
+	}
+	if !errors.Is(collErr, sql.ErrNoRows) {
+		return Node{}, fmt.Errorf("check reattach sibling collision under %d: %w", parentID, collErr)
+	}
+
+	driveName := meta.DriveName
+	if driveName == "" {
+		driveName = name
+	}
+	gen := max(meta.Generation+1, 2)
+	did := meta.DriveID
+	n := Node{
+		ParentID:         &parentID,
+		DriveID:          &did,
+		DriveName:        driveName,
+		LocalName:        name,
+		MimeType:         meta.MimeType,
+		MTime:            mtimeNano,
+		CanEdit:          meta.CanEdit,
+		CanDownload:      meta.CanDownload,
+		CanTrash:         meta.CanTrash,
+		BaseRevisionID:   meta.BaseRevisionID,
+		BaseMD5:          meta.BaseMD5,
+		RemoteRevisionID: meta.RemoteRevisionID,
+		RemoteMD5:        meta.RemoteMD5,
+		RemoteChanged:    meta.RemoteChanged,
+		DirectPin:        meta.DirectPin,
+		WebViewLink:      meta.WebViewLink,
+		Dirty:            true,
+		Generation:       gen,
+	}
+	id, err := insertNodeRowTx(ctx, tx, n, did, name, gen)
+	if err != nil {
+		return Node{}, fmt.Errorf("insert reattached node %q: %w", name, err)
+	}
+	if meta.PendingMetaOpType == UploadOpRename || meta.PendingMetaOpType == UploadOpMove {
+		nowTS := mtimeNano
+		if nowTS <= 0 {
+			nowTS = time.Now().UnixNano()
+		}
+		nid := id
+		if _, opErr := insertUploadOpTx(ctx, tx, UploadOp{
+			OpType:        meta.PendingMetaOpType,
+			NodeID:        &nid,
+			TargetDriveID: &did,
+			PayloadJSON:   meta.PendingMetaPayloadJSON,
+			CreatedAt:     nowTS,
+			RetryAfter:    nowTS,
+		}); opErr != nil {
+			return Node{}, fmt.Errorf("restore pending %s op on reattached node %d: %w", meta.PendingMetaOpType, id, opErr)
+		}
+	}
+	inserted, err := getNodeWith(ctx, tx, id)
+	if err != nil {
+		return Node{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Node{}, fmt.Errorf("commit reattached node %q: %w", name, err)
+	}
+	return inserted, nil
+}
+
+// RollbackReattachedNode deletes an unexposed freshly created reattached node
+// if post-insert blob allocation fails before returning the inode to FUSE.
+func (s *Store) RollbackReattachedNode(ctx context.Context, nodeID int64) error {
+	if ctx == nil {
+		return errors.New("RollbackReattachedNode: context must not be nil")
+	}
+	if nodeID <= RootNodeID {
+		return nil
+	}
+	unlock := s.LockNode(nodeID)
+	defer unlock()
+	return s.rollbackReattachedNodeLocked(ctx, nodeID)
+}
+
+func (s *Store) rollbackReattachedNodeLocked(ctx context.Context, nodeID int64) error {
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin RollbackReattachedNode tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM upload_queue WHERE node_id = ?`, nodeID); err != nil {
+		return fmt.Errorf("clear upload_queue rollback reattached %d: %w", nodeID, err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM nodes WHERE node_id = ?`, nodeID); err != nil {
+		return fmt.Errorf("delete rollback reattached node %d: %w", nodeID, err)
+	}
+	return tx.Commit()
 }
 
 // DeleteLocalNodeIfUnuploaded removes a freshly created local-only node row

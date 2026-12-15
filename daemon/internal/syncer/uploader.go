@@ -37,6 +37,17 @@ type DriveWriter interface {
 	PatchFileMetadata(ctx context.Context, driveID string, patch drive.MetadataPatch) (drive.FileMeta, error)
 	GetFileMeta(ctx context.Context, driveID string) (drive.FileMeta, error)
 	HasNonTrashedChildren(ctx context.Context, folderDriveID string) (bool, error)
+	ListFolderChildrenPage(ctx context.Context, folderDriveID, pageToken string) (*drive.FileListPage, error)
+}
+
+// ConflictNotice describes a sync conflict resolved by keeping both copies.
+type ConflictNotice struct {
+	NodeID       int64
+	DriveID      string
+	OriginalName string
+	ConflictName string
+	Reason       string
+	At           time.Time
 }
 
 // EvictTrigger notifies the sliding-window cache evictor after dirty files upload cleanly.
@@ -52,18 +63,19 @@ type HydrationWaker interface {
 
 // UploaderOptions configures the event-driven durable upload queue worker.
 type UploaderOptions struct {
-	Store       *store.Store
-	Blobs       *store.BlobStore
-	Drive       DriveWriter
-	Evictor     EvictTrigger
-	Hydrator    HydrationWaker
-	Offline     *drive.OfflineTracker
-	OnAuthError func(err error)
-	BatchLimit  int
-	BaseBackoff time.Duration
-	MaxBackoff  time.Duration
-	Now         func() time.Time
-	Logger      *slog.Logger
+	Store            *store.Store
+	Blobs            *store.BlobStore
+	Drive            DriveWriter
+	Evictor          EvictTrigger
+	Hydrator         HydrationWaker
+	Offline          *drive.OfflineTracker
+	OnAuthError      func(err error)
+	OnConflictNotice func(notice ConflictNotice)
+	BatchLimit       int
+	BaseBackoff      time.Duration
+	MaxBackoff       time.Duration
+	Now              func() time.Time
+	Logger           *slog.Logger
 }
 
 // UploadStatus summarizes the uploader worker's current runtime state.
@@ -73,6 +85,8 @@ type UploadStatus struct {
 	AuthBlocked   bool
 	CrawlBlocked  bool
 	PendingCount  int
+	ConflictCount int
+	LastConflict  *ConflictNotice
 	LastError     string
 	LastSuccessAt time.Time
 }
@@ -101,21 +115,32 @@ type metadataOpPayload struct {
 	OldParentNodeID *int64   `json:"old_parent_node_id,omitempty"`
 }
 
+type trashOpPayload struct {
+	CheckEmpty       bool   `json:"check_empty,omitempty"`
+	ReplacedByNodeID int64  `json:"replaced_by_node_id,omitempty"`
+	ParentNodeID     int64  `json:"parent_node_id,omitempty"`
+	OrigName         string `json:"orig_name,omitempty"`
+	DstNodeID        int64  `json:"dst_node_id,omitempty"`
+	DstDirectPin     bool   `json:"dst_direct_pin,omitempty"`
+	ConflictName     string `json:"conflict_name,omitempty"`
+}
+
 // Uploader drains SQLite's durable upload_queue in an event-driven background loop
 // without polling and without holding node locks across remote Drive HTTP calls.
 type Uploader struct {
-	store       *store.Store
-	blobs       *store.BlobStore
-	drive       DriveWriter
-	evictor     EvictTrigger
-	hydrator    HydrationWaker
-	offline     *drive.OfflineTracker
-	onAuthError func(err error)
-	batchLimit  int
-	baseBackoff time.Duration
-	maxBackoff  time.Duration
-	now         func() time.Time
-	logger      *slog.Logger
+	store            *store.Store
+	blobs            *store.BlobStore
+	drive            DriveWriter
+	evictor          EvictTrigger
+	hydrator         HydrationWaker
+	offline          *drive.OfflineTracker
+	onAuthError      func(err error)
+	onConflictNotice func(notice ConflictNotice)
+	batchLimit       int
+	baseBackoff      time.Duration
+	maxBackoff       time.Duration
+	now              func() time.Time
+	logger           *slog.Logger
 
 	wakeCh chan struct{}
 
@@ -124,6 +149,8 @@ type Uploader struct {
 	paused                bool
 	authBlocked           bool
 	crawlBlocked          bool
+	conflictCount         int
+	lastConflict          *ConflictNotice
 	lastError             string
 	lastSuccessAt         time.Time
 	cancel                context.CancelFunc
@@ -165,19 +192,20 @@ func NewUploader(opts UploaderOptions) (*Uploader, error) {
 	}
 
 	return &Uploader{
-		store:       opts.Store,
-		blobs:       opts.Blobs,
-		drive:       opts.Drive,
-		evictor:     opts.Evictor,
-		hydrator:    opts.Hydrator,
-		offline:     opts.Offline,
-		onAuthError: opts.OnAuthError,
-		batchLimit:  batchLimit,
-		baseBackoff: baseBackoff,
-		maxBackoff:  maxBackoff,
-		now:         nowFn,
-		logger:      logger,
-		wakeCh:      make(chan struct{}, 1),
+		store:            opts.Store,
+		blobs:            opts.Blobs,
+		drive:            opts.Drive,
+		evictor:          opts.Evictor,
+		hydrator:         opts.Hydrator,
+		offline:          opts.Offline,
+		onAuthError:      opts.OnAuthError,
+		onConflictNotice: opts.OnConflictNotice,
+		batchLimit:       batchLimit,
+		baseBackoff:      baseBackoff,
+		maxBackoff:       maxBackoff,
+		now:              nowFn,
+		logger:           logger,
+		wakeCh:           make(chan struct{}, 1),
 	}, nil
 }
 
@@ -271,11 +299,18 @@ func (u *Uploader) SetCrawlBlocked(blocked bool) {
 // Status returns a snapshot of worker state and pending upload queue count.
 func (u *Uploader) Status(ctx context.Context) UploadStatus {
 	u.mu.Lock()
+	var lastConflictCopy *ConflictNotice
+	if u.lastConflict != nil {
+		cp := *u.lastConflict
+		lastConflictCopy = &cp
+	}
 	st := UploadStatus{
 		Running:       u.running,
 		Paused:        u.paused,
 		AuthBlocked:   u.authBlocked,
 		CrawlBlocked:  u.crawlBlocked,
+		ConflictCount: u.conflictCount,
+		LastConflict:  lastConflictCopy,
 		LastError:     u.lastError,
 		LastSuccessAt: u.lastSuccessAt,
 	}
@@ -421,9 +456,35 @@ func (u *Uploader) step(ctx context.Context) (time.Duration, bool) {
 	return 0, false
 }
 
+var errDirOverwriteBlocked = errors.New("directory overwrite trash check waiting on earlier ops")
+
 func (u *Uploader) handleOpError(ctx context.Context, op store.UploadOp, err error) (bool, time.Duration) {
 	if errors.Is(err, context.Canceled) && ctx.Err() != nil {
 		return true, 0
+	}
+	if errors.Is(err, store.ErrUploadOpNotFound) {
+		u.cleanupSnapshots(op.OpID)
+		return false, 0
+	}
+	if errors.Is(err, errDirOverwriteBlocked) {
+		deferDur := u.baseBackoff
+		if deferDur <= 0 || deferDur > time.Second {
+			deferDur = time.Second
+		}
+		nextRetry := u.now().Add(deferDur).UnixNano()
+		cCtx, cancel := commitResultContext(ctx)
+		defer cancel()
+		if defErr := u.store.DeferUploadOp(cCtx, op.OpID, nextRetry); defErr != nil {
+			if errors.Is(defErr, store.ErrUploadOpNotFound) {
+				u.cleanupSnapshots(op.OpID)
+				return false, 0
+			}
+			safeDefMsg := config.RedactString(defErr.Error())
+			u.setLastError(safeDefMsg)
+			u.logger.Warn("defer blocked dir overwrite check failed", "op_id", op.OpID, "error", safeDefMsg)
+			return true, deferDur
+		}
+		return false, 0
 	}
 	safeMsg := config.RedactString(err.Error())
 	u.setLastError(safeMsg)
@@ -468,7 +529,7 @@ func (u *Uploader) persistUploadFailure(ctx context.Context, op store.UploadOp, 
 	cCtx, cancel := commitResultContext(ctx)
 	defer cancel()
 	if recErr := u.store.RecordUploadFailure(cCtx, op.OpID, retryAt, safeMsg); recErr != nil {
-		if errors.Is(recErr, store.ErrNotFound) {
+		if errors.Is(recErr, store.ErrUploadOpNotFound) {
 			u.cleanupSnapshots(op.OpID)
 			return false, 0, true
 		}
@@ -532,7 +593,7 @@ func (u *Uploader) refreshOrCompleteStaleNodeOp(ctx context.Context, nodeID, opI
 	cCtx, cancel := commitResultContext(ctx)
 	defer cancel()
 	_, err := u.store.EnqueueOrCoalesceContentUpload(cCtx, nodeID, 0)
-	if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrIsDir) || errors.Is(err, store.ErrPermission) || errors.Is(err, store.ErrNotDirty) {
+	if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrIsDir) || errors.Is(err, store.ErrPermission) || errors.Is(err, store.ErrNotDirty) || errors.Is(err, store.ErrIgnoredTemp) {
 		err = u.store.CompleteUploadOp(cCtx, opID)
 	}
 	if err == nil {
@@ -558,19 +619,32 @@ func isNotFoundDriveError(err error) bool {
 }
 
 func (u *Uploader) processOp(ctx context.Context, op store.UploadOp) error {
+	endInFlight := u.store.BeginInFlightUploadOp(op.OpID)
+	defer endInFlight()
+
+	freshOp, node, opExists, nodeExists, err := u.store.LoadUploadOpWithNode(ctx, op.OpID)
+	if err != nil {
+		return err
+	}
+	if !opExists {
+		u.cleanupSnapshots(op.OpID)
+		return nil
+	}
+	op = freshOp
+
 	switch op.OpType {
 	case store.UploadOpCreate:
-		return u.processCreateOp(ctx, op)
+		return u.processCreateOp(ctx, op, node, nodeExists)
 	case store.UploadOpUpdate:
-		return u.processUpdateOp(ctx, op)
+		return u.processUpdateOp(ctx, op, node, nodeExists)
 	case store.UploadOpUtimens:
-		return u.processUtimensOp(ctx, op)
+		return u.processUtimensOp(ctx, op, node, nodeExists)
 	case store.UploadOpTrash:
-		return u.processTrashOp(ctx, op)
+		return u.processTrashOp(ctx, op, node, nodeExists)
 	case store.UploadOpRename:
-		return u.processRenameOrMoveOp(ctx, op, true)
+		return u.processRenameOrMoveOp(ctx, op, node, nodeExists, true)
 	case store.UploadOpMove:
-		return u.processRenameOrMoveOp(ctx, op, false)
+		return u.processRenameOrMoveOp(ctx, op, node, nodeExists, false)
 	default:
 		return u.store.CompleteUploadOp(ctx, op.OpID)
 	}
@@ -600,28 +674,31 @@ func (u *Uploader) ensureCreateDirPregeneratedID(ctx context.Context, op store.U
 	return id, nil
 }
 
-func (u *Uploader) processCreateOp(ctx context.Context, op store.UploadOp) error {
-	if op.NodeID == nil {
+func (u *Uploader) processCreateOp(ctx context.Context, op store.UploadOp, node store.Node, nodeExists bool) error {
+	if op.NodeID == nil || !nodeExists || node.Trashed {
 		return u.completeOpPostDrive(ctx, op.OpID)
-	}
-	node, err := u.store.GetNode(ctx, *op.NodeID)
-	if errors.Is(err, store.ErrNotFound) || (err == nil && node.Trashed) {
-		return u.completeOpPostDrive(ctx, op.OpID)
-	}
-	if err != nil {
-		return err
 	}
 	if node.DriveID != nil && *node.DriveID != "" {
+		return u.completeOpPostDrive(ctx, op.OpID)
+	}
+	if !node.IsDir && store.IsIgnoredEditorTempName(node.LocalName) {
 		return u.completeOpPostDrive(ctx, op.OpID)
 	}
 	if !node.IsDir && !node.Dirty {
 		return u.completeOpPostDrive(ctx, op.OpID)
 	}
-	if !node.IsDir && node.Generation != op.OpGeneration {
-		return u.refreshOrCompleteStaleNodeOp(ctx, node.NodeID, op.OpID)
+	if node.Generation != op.OpGeneration {
+		if !node.IsDir {
+			return u.refreshOrCompleteStaleNodeOp(ctx, node.NodeID, op.OpID)
+		}
+		if err := u.store.RefreshDirCreateOpGeneration(ctx, node.NodeID, op.OpID, node.Generation); err != nil {
+			return err
+		}
+		op.OpGeneration = node.Generation
+		op.PayloadJSON = "{}"
 	}
 
-	parentDriveID, parentMissing, err := u.resolveParentDriveID(ctx, node.ParentID)
+	parentDriveID, parentMissing, err := u.resolveParentDriveID(ctx, node.ParentID, false)
 	if err != nil {
 		return err
 	}
@@ -660,16 +737,9 @@ func (u *Uploader) processCreateOp(ctx context.Context, op store.UploadOp) error
 	return u.uploadContentOp(ctx, op, node, parentDriveID, name, true)
 }
 
-func (u *Uploader) processUpdateOp(ctx context.Context, op store.UploadOp) error {
-	if op.NodeID == nil {
+func (u *Uploader) processUpdateOp(ctx context.Context, op store.UploadOp, node store.Node, nodeExists bool) error {
+	if op.NodeID == nil || !nodeExists || node.Trashed || node.IsDir {
 		return u.completeOpPostDrive(ctx, op.OpID)
-	}
-	node, err := u.store.GetNode(ctx, *op.NodeID)
-	if errors.Is(err, store.ErrNotFound) || (err == nil && (node.Trashed || node.IsDir)) {
-		return u.completeOpPostDrive(ctx, op.OpID)
-	}
-	if err != nil {
-		return err
 	}
 	if !node.Dirty {
 		return u.completeOpPostDrive(ctx, op.OpID)
@@ -785,7 +855,7 @@ func (u *Uploader) uploadConflictForkOp(
 	snap *store.UploadSnapshot,
 	size, opMTime int64,
 ) error {
-	parentDriveID, parentMissing, err := u.resolveParentDriveID(ctx, node.ParentID)
+	parentDriveID, parentMissing, err := u.resolveParentDriveID(ctx, node.ParentID, false)
 	if err != nil {
 		return err
 	}
@@ -1011,16 +1081,9 @@ func (u *Uploader) uploadContentOp(
 	return nil
 }
 
-func (u *Uploader) processUtimensOp(ctx context.Context, op store.UploadOp) error {
-	if op.NodeID == nil {
+func (u *Uploader) processUtimensOp(ctx context.Context, op store.UploadOp, node store.Node, nodeExists bool) error {
+	if op.NodeID == nil || !nodeExists || node.Trashed {
 		return u.store.CompleteUploadOp(ctx, op.OpID)
-	}
-	node, err := u.store.GetNode(ctx, *op.NodeID)
-	if errors.Is(err, store.ErrNotFound) || (err == nil && node.Trashed) {
-		return u.store.CompleteUploadOp(ctx, op.OpID)
-	}
-	if err != nil {
-		return err
 	}
 	if node.Dirty || node.DriveID == nil || *node.DriveID == "" {
 		return u.store.CompleteUploadOp(ctx, op.OpID)
@@ -1041,17 +1104,13 @@ func (u *Uploader) processUtimensOp(ctx context.Context, op store.UploadOp) erro
 	return u.store.ApplyUtimensResult(cCtx, op.OpID)
 }
 
-func (u *Uploader) processTrashOp(ctx context.Context, op store.UploadOp) error {
+func (u *Uploader) processTrashOp(ctx context.Context, op store.UploadOp, node store.Node, nodeExists bool) error {
 	targetID := ""
 	if op.TargetDriveID != nil && *op.TargetDriveID != "" {
 		targetID = *op.TargetDriveID
 	} else if op.NodeID != nil {
-		node, err := u.store.GetNode(ctx, *op.NodeID)
-		if errors.Is(err, store.ErrNotFound) {
+		if !nodeExists {
 			return u.store.CompleteUploadOp(ctx, op.OpID)
-		}
-		if err != nil {
-			return err
 		}
 		if node.DriveID != nil {
 			targetID = *node.DriveID
@@ -1061,26 +1120,168 @@ func (u *Uploader) processTrashOp(ctx context.Context, op store.UploadOp) error 
 		return u.store.CompleteUploadOp(ctx, op.OpID)
 	}
 
+	var payload trashOpPayload
+	if strings.TrimSpace(op.PayloadJSON) != "" && strings.TrimSpace(op.PayloadJSON) != "{}" {
+		if jErr := json.Unmarshal([]byte(op.PayloadJSON), &payload); jErr != nil {
+			return fmt.Errorf("decode trash payload for op %d: %w", op.OpID, jErr)
+		}
+	}
+
+	if payload.CheckEmpty {
+		waiting, wErr := u.store.HasEarlierDirOverwriteBlockers(ctx, payload.ReplacedByNodeID, payload.DstNodeID, targetID, op.OpID)
+		if wErr != nil {
+			return wErr
+		}
+		if waiting {
+			return fmt.Errorf("%w for %s", errDirOverwriteBlocked, targetID)
+		}
+		hasChildren, cErr := u.drive.HasNonTrashedChildren(ctx, targetID)
+		if cErr != nil {
+			if isNotFoundDriveError(cErr) {
+				return u.completeOpPostDrive(ctx, op.OpID)
+			}
+			return cErr
+		}
+		if hasChildren {
+			return u.resolveDirOverwriteConflict(ctx, op, targetID, payload)
+		}
+	}
+
 	trashed := true
 	if _, err := u.drive.PatchFileMetadata(ctx, targetID, drive.MetadataPatch{Trashed: &trashed}); err != nil {
+		if isNotFoundDriveError(err) {
+			return u.completeOpPostDrive(ctx, op.OpID)
+		}
 		return err
 	}
 	return u.completeOpPostDrive(ctx, op.OpID)
 }
 
-func (u *Uploader) processRenameOrMoveOp(ctx context.Context, op store.UploadOp, isRename bool) error {
-	if op.NodeID == nil {
-		return u.store.CompleteUploadOp(ctx, op.OpID)
+func (u *Uploader) resolveDirOverwriteConflict(ctx context.Context, op store.UploadOp, targetID string, payload trashOpPayload) error {
+	dstMeta, err := u.drive.GetFileMeta(ctx, targetID)
+	if err != nil {
+		if isNotFoundDriveError(err) {
+			return u.completeOpPostDrive(ctx, op.OpID)
+		}
+		return err
 	}
-	node, err := u.store.GetNode(ctx, *op.NodeID)
-	if errors.Is(err, store.ErrNotFound) || (err == nil && node.Trashed) {
-		return u.store.CompleteUploadOp(ctx, op.OpID)
+	if dstMeta.Trashed {
+		return u.completeOpPostDrive(ctx, op.OpID)
 	}
+	if dstMeta.ID == "" {
+		dstMeta.ID = targetID
+	}
+	if dstMeta.MimeType == "" {
+		dstMeta.MimeType = drive.MimeTypeFolder
+	}
+
+	origName := payload.OrigName
+	if origName == "" {
+		origName = dstMeta.Name
+	}
+	if origName == "" {
+		origName = "folder"
+	}
+
+	conflictName := payload.ConflictName
+	if conflictName == "" {
+		conflictName = buildConflictFileName(origName, u.now())
+		payload.OrigName = origName
+		payload.ConflictName = conflictName
+		if raw, mErr := json.Marshal(payload); mErr == nil {
+			_ = u.store.UpdateUploadPayloadJSON(ctx, op.OpID, string(raw))
+		}
+	}
+
+	if payload.ReplacedByNodeID > store.RootNodeID {
+		src, sErr := u.store.GetNode(ctx, payload.ReplacedByNodeID)
+		if sErr != nil && !errors.Is(sErr, store.ErrNotFound) {
+			return sErr
+		}
+		if sErr == nil && !src.Trashed && src.DriveID != nil && *src.DriveID != "" &&
+			src.ParentID != nil && *src.ParentID == payload.ParentNodeID &&
+			(src.LocalName == origName || src.DriveName == origName) {
+			if _, pErr := u.drive.PatchFileMetadata(ctx, *src.DriveID, drive.MetadataPatch{Name: &conflictName}); pErr != nil && !isNotFoundDriveError(pErr) {
+				return pErr
+			}
+		}
+	}
+
+	entries, err := drive.CrawlSubtreeEntries(ctx, u.drive, targetID)
 	if err != nil {
 		return err
 	}
-	if node.DriveID == nil || *node.DriveID == "" {
+
+	parentNodeID := payload.ParentNodeID
+	if parentNodeID < store.RootNodeID {
+		parentNodeID = store.RootNodeID
+	}
+	dstNode, err := drive.RemoteFileToStoreNode(dstMeta, parentNodeID)
+	if err != nil {
+		return err
+	}
+	dstNode.DirectPin = payload.DstDirectPin
+
+	cCtx, cancel := commitResultContext(ctx)
+	defer cancel()
+	restoredID, err := u.store.ApplyDirOverwriteConflict(
+		cCtx,
+		op.OpID,
+		payload.ReplacedByNodeID,
+		parentNodeID,
+		origName,
+		conflictName,
+		dstNode,
+		entries,
+	)
+	if err != nil {
+		return err
+	}
+
+	notice := ConflictNotice{
+		NodeID:       restoredID,
+		DriveID:      targetID,
+		OriginalName: origName,
+		ConflictName: conflictName,
+		Reason:       "directory overwrite target had remote children",
+		At:           u.now(),
+	}
+	u.recordConflictNotice(notice)
+
+	if u.hydrator != nil && restoredID > store.RootNodeID {
+		directPin, inheritedPin, pinErr := u.store.IsEffectivelyPinned(cCtx, restoredID)
+		if pinErr == nil && (directPin || inheritedPin) {
+			u.hydrator.Wake()
+		}
+	}
+	return nil
+}
+
+func (u *Uploader) recordConflictNotice(notice ConflictNotice) {
+	u.logger.Warn(
+		"directory overwrite conflict resolved by restoring remote folder and renaming local folder",
+		"node_id", notice.NodeID,
+		"drive_id", notice.DriveID,
+		"original_name", notice.OriginalName,
+		"conflict_name", notice.ConflictName,
+	)
+	u.mu.Lock()
+	u.conflictCount++
+	cp := notice
+	u.lastConflict = &cp
+	cb := u.onConflictNotice
+	u.mu.Unlock()
+	if cb != nil {
+		cb(notice)
+	}
+}
+
+func (u *Uploader) processRenameOrMoveOp(ctx context.Context, op store.UploadOp, node store.Node, nodeExists, isRename bool) error {
+	if op.NodeID == nil || !nodeExists || node.Trashed || node.DriveID == nil || *node.DriveID == "" {
 		return u.store.CompleteUploadOp(ctx, op.OpID)
+	}
+	if op.TargetDriveID != nil && *op.TargetDriveID != "" && *node.DriveID != *op.TargetDriveID {
+		return u.completeOpPostDrive(ctx, op.OpID)
 	}
 
 	var payload metadataOpPayload
@@ -1104,7 +1305,7 @@ func (u *Uploader) processRenameOrMoveOp(ctx context.Context, op store.UploadOp,
 		patch.AddParents = payload.AddParents
 		patch.RemoveParents = payload.RemoveParents
 		if len(patch.AddParents) == 0 && payload.NewParentNodeID != nil {
-			pDriveID, missing, pErr := u.resolveParentDriveID(ctx, payload.NewParentNodeID)
+			pDriveID, missing, pErr := u.resolveParentDriveID(ctx, payload.NewParentNodeID, false)
 			if pErr != nil {
 				return pErr
 			}
@@ -1117,16 +1318,21 @@ func (u *Uploader) processRenameOrMoveOp(ctx context.Context, op store.UploadOp,
 			patch.AddParents = []string{pDriveID}
 		}
 		if len(patch.RemoveParents) == 0 && payload.OldParentNodeID != nil {
-			pDriveID, missing, pErr := u.resolveParentDriveID(ctx, payload.OldParentNodeID)
+			pDriveID, missing, pErr := u.resolveParentDriveID(ctx, payload.OldParentNodeID, true)
 			if pErr != nil {
 				return pErr
 			}
-			if !missing {
-				if pDriveID == "" {
-					return errors.New("source move parent missing remote drive_id")
-				}
+			if !missing && pDriveID != "" {
 				patch.RemoveParents = []string{pDriveID}
 			}
+		}
+	}
+
+	if len(patch.AddParents) == 1 && len(patch.RemoveParents) == 1 && patch.AddParents[0] == patch.RemoveParents[0] {
+		patch.AddParents = nil
+		patch.RemoveParents = nil
+		if patch.Name == nil {
+			return u.completeOpPostDrive(ctx, op.OpID)
 		}
 	}
 
@@ -1136,7 +1342,7 @@ func (u *Uploader) processRenameOrMoveOp(ctx context.Context, op store.UploadOp,
 	return u.completeOpPostDrive(ctx, op.OpID)
 }
 
-func (u *Uploader) resolveParentDriveID(ctx context.Context, parentID *int64) (driveID string, missing bool, err error) {
+func (u *Uploader) resolveParentDriveID(ctx context.Context, parentID *int64, allowTrashed bool) (driveID string, missing bool, err error) {
 	if parentID == nil || *parentID <= store.RootNodeID {
 		rootNode, getErr := u.store.GetNode(ctx, store.RootNodeID)
 		if getErr == nil && rootNode.DriveID != nil && *rootNode.DriveID != "" {
@@ -1145,7 +1351,7 @@ func (u *Uploader) resolveParentDriveID(ctx context.Context, parentID *int64) (d
 		return "root", false, nil
 	}
 	parent, getErr := u.store.GetNode(ctx, *parentID)
-	if errors.Is(getErr, store.ErrNotFound) || (getErr == nil && parent.Trashed) {
+	if errors.Is(getErr, store.ErrNotFound) || (getErr == nil && !allowTrashed && parent.Trashed) {
 		return "", true, nil
 	}
 	if getErr != nil {

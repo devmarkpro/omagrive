@@ -452,6 +452,7 @@ func (c *Client) HasNonTrashedChildren(ctx context.Context, folderDriveID string
 	escaped := strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(cleanID)
 	query := fmt.Sprintf("'%s' in parents and trashed = false", escaped)
 
+	seenPageTokens := make(map[string]struct{})
 	pageToken := ""
 	for {
 		var list *drive.FileList
@@ -485,6 +486,10 @@ func (c *Client) HasNonTrashedChildren(ctx context.Context, folderDriveID string
 		if list.NextPageToken == "" {
 			return false, nil
 		}
+		if _, seen := seenPageTokens[list.NextPageToken]; seen {
+			return false, fmt.Errorf("drive files.list children(%q) encountered duplicate nextPageToken %q", cleanID, list.NextPageToken)
+		}
+		seenPageTokens[list.NextPageToken] = struct{}{}
 		pageToken = list.NextPageToken
 	}
 }

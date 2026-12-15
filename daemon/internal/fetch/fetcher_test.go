@@ -1247,3 +1247,65 @@ func TestReadAtRetriesWhenWriteLocalAtCommitsMidDownload(t *testing.T) {
 		t.Fatalf("ReadAt mid-download dirty commit = (%d, %q, %v), want (12, %q, nil)", nr, got, err, "MID-WRITTEN!")
 	}
 }
+
+func TestReadAtRetriesAcrossDirtyCleanRedirtyGeneration(t *testing.T) {
+	ctx := context.Background()
+	st, blobs, f := setupFetcherEnv(t, nil, 1)
+
+	n, err := st.CreateLocalNode(ctx, store.RootNodeID, "redirty.txt", false, 100, false)
+	if err != nil {
+		t.Fatalf("CreateLocalNode: %v", err)
+	}
+	_, snap1, err := blobs.WriteLocalAt(ctx, n.NodeID, []byte("FIRST-BODY"), 0, 200)
+	if err != nil {
+		t.Fatalf("WriteLocalAt 1: %v", err)
+	}
+	opID, err := st.EnqueueOrCoalesceContentUpload(ctx, n.NodeID, 0)
+	if err != nil {
+		t.Fatalf("EnqueueOrCoalesceContentUpload: %v", err)
+	}
+	if _, err := st.ApplyUploadCreateResult(ctx, n.NodeID, opID, snap1.Generation, "drv-redirty", "r1", "", "", int64(len("FIRST-BODY")), 300, int64(len("FIRST-BODY")), snap1.MTime, false); err != nil {
+		t.Fatalf("ApplyUploadCreateResult: %v", err)
+	}
+	if _, err := blobs.TruncateLocal(ctx, n.NodeID, 0, 400); err != nil {
+		t.Fatalf("TruncateLocal: %v", err)
+	}
+	if _, _, err := blobs.WriteLocalAt(ctx, n.NodeID, []byte("RE-DIRTIED"), 0, 401); err != nil {
+		t.Fatalf("WriteLocalAt 2: %v", err)
+	}
+	got := make([]byte, len("RE-DIRTIED"))
+	nr, err := f.ReadAt(ctx, snap1, got, 0)
+	if err != nil || nr != len(got) || string(got) != "RE-DIRTIED" {
+		t.Fatalf("ReadAt dirty->clean->re-dirty = (%d, %q, %v), want (%d, %q, nil)", nr, got, err, len(got), "RE-DIRTIED")
+	}
+}
+
+func TestReadAtRetriesAcrossCleanDirtyCleanGeneration(t *testing.T) {
+	ctx := context.Background()
+	st, blobs, f := setupFetcherEnv(t, nil, 1)
+
+	cleanSnap := seedNodeFull(t, st, "drv-cdc", "cdc.txt", 11, true, true, "rev-1", "md5-1")
+	if err := blobs.WriteChunk(ctx, cleanSnap.NodeID, 0, []byte("INITIAL-V11")); err != nil {
+		t.Fatalf("WriteChunk initial: %v", err)
+	}
+	if _, dirtySnap, err := blobs.WriteLocalAt(ctx, cleanSnap.NodeID, []byte("CLEAN-V2-OK"), 0, 500); err != nil {
+		t.Fatalf("WriteLocalAt: %v", err)
+	} else {
+		opID, enqErr := st.EnqueueOrCoalesceContentUpload(ctx, cleanSnap.NodeID, 0)
+		if enqErr != nil {
+			t.Fatalf("EnqueueOrCoalesceContentUpload: %v", enqErr)
+		}
+		if _, appErr := st.ApplyUploadUpdateResult(ctx, cleanSnap.NodeID, opID, dirtySnap.Generation, "drv-cdc", "rev-2", "md5-2", 11, 600, 11, dirtySnap.MTime); appErr != nil {
+			t.Fatalf("ApplyUploadUpdateResult: %v", appErr)
+		}
+	}
+	// Hydrate cached chunk for rev-2/gen-2 (as cache/sync after clean upload) while caller still holds cleanSnap (rev-1/gen-1).
+	if err := blobs.WriteChunk(ctx, cleanSnap.NodeID, 0, []byte("CLEAN-V2-OK")); err != nil {
+		t.Fatalf("WriteChunk clean v2: %v", err)
+	}
+	got := make([]byte, 11)
+	nr, err := f.ReadAt(ctx, cleanSnap, got, 0)
+	if err != nil || nr != 11 || string(got) != "CLEAN-V2-OK" {
+		t.Fatalf("ReadAt clean->dirty->clean = (%d, %q, %v), want (11, %q, nil)", nr, got, err, "CLEAN-V2-OK")
+	}
+}

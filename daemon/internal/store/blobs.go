@@ -173,6 +173,14 @@ func newBlobStore(blobsDir string, store *Store, onSyncDirErr func(string) error
 	return bs, nil
 }
 
+// Dir returns the cleaned directory path backing cached blobs.
+func (b *BlobStore) Dir() string {
+	if b == nil {
+		return ""
+	}
+	return b.dir
+}
+
 func (b *BlobStore) ensureDirChainDurable() error {
 	created, err := ensurePrivateDirEx(b.dir)
 	if err != nil {
@@ -272,6 +280,18 @@ func (b *BlobStore) lockNode(nodeID int64) func() {
 	return func() {
 		once.Do(func() {
 			unlockStoreNode()
+			b.reconcileMu.RUnlock()
+		})
+	}
+}
+
+func (b *BlobStore) lockNodes(nodeIDs ...int64) func() {
+	b.reconcileMu.RLock()
+	unlockStoreNodes := b.store.LockNodes(nodeIDs...)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			unlockStoreNodes()
 			b.reconcileMu.RUnlock()
 		})
 	}
@@ -1588,7 +1608,7 @@ func (b *BlobStore) ApplyUploadConflictResult(
 	}
 
 	nowNano := time.Now().UnixNano()
-	if missing || node.Trashed || node.IsDir || node.IsWorkspaceStub {
+	if missing || node.Trashed || node.IsDir || node.IsWorkspaceStub || node.DriveID == nil || *node.DriveID == "" || (remoteMeta.ID != "" && *node.DriveID != remoteMeta.ID) {
 		keys, kErr := lookupUploadSnapKeyTx(ctx, tx, opID)
 		if kErr != nil {
 			return false, kErr
@@ -2229,7 +2249,7 @@ func (b *BlobStore) ensureHydratedForLocalWrite(ctx context.Context, node Node) 
 	if node.Dirty || node.DriveID == nil || *node.DriveID == "" || node.Size <= 0 {
 		return nil
 	}
-	expectedChunks := (node.Size + ChunkSize - 1) / ChunkSize
+	expectedChunks := (node.Size-1)/ChunkSize + 1
 	var cachedCount, totalBytes int64
 	if err := b.store.writer.QueryRowContext(
 		ctx,

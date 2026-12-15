@@ -3,8 +3,11 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"slices"
 	"strings"
 	"time"
 )
@@ -70,22 +73,6 @@ func lookupUploadSnapKeyTx(ctx context.Context, tx *sql.Tx, opID int64) ([]uploa
 		return []uploadSnapKey{{opID: opID, gen: gen}}, nil
 	}
 	return nil, nil
-}
-
-func collectSnapKeysRowsTx(rows *sql.Rows, opDesc string) ([]uploadSnapKey, error) {
-	defer func() { _ = rows.Close() }()
-	var keys []uploadSnapKey
-	for rows.Next() {
-		var k uploadSnapKey
-		if err := rows.Scan(&k.opID, &k.gen); err != nil {
-			return nil, fmt.Errorf("scan %s: %w", opDesc, err)
-		}
-		keys = append(keys, k)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate %s: %w", opDesc, err)
-	}
-	return keys, nil
 }
 
 func isValidUploadOpType(opType string) bool {
@@ -257,19 +244,27 @@ func (s *Store) EnqueueOrCoalesceContentUpload(ctx context.Context, nodeID int64
 	if !node.Dirty {
 		cleanRows, qErr := tx.QueryContext(
 			ctx,
-			`SELECT op_id, op_generation FROM upload_queue WHERE node_id = ? AND op_type IN ('create', 'update')`,
+			`SELECT op_id, op_generation, payload_json FROM upload_queue WHERE node_id = ? AND op_type IN ('create', 'update')`,
 			nodeID,
 		)
 		if qErr != nil {
 			return 0, fmt.Errorf("query stale content ops for clean node %d: %w", nodeID, qErr)
 		}
+		var conflictIDs []string
 		for cleanRows.Next() {
-			var curOpID, curGen int64
-			if scanErr := cleanRows.Scan(&curOpID, &curGen); scanErr != nil {
+			var (
+				curOpID    int64
+				curGen     int64
+				curPayload string
+			)
+			if scanErr := cleanRows.Scan(&curOpID, &curGen, &curPayload); scanErr != nil {
 				_ = cleanRows.Close()
 				return 0, fmt.Errorf("scan stale content op for clean node %d: %w", nodeID, scanErr)
 			}
 			superseded = append(superseded, uploadSnapKey{opID: curOpID, gen: curGen})
+			if cid := extractConflictCreatedID(curPayload); cid != "" {
+				conflictIDs = append(conflictIDs, cid)
+			}
 		}
 		if rErr := cleanRows.Err(); rErr != nil {
 			_ = cleanRows.Close()
@@ -278,7 +273,7 @@ func (s *Store) EnqueueOrCoalesceContentUpload(ctx context.Context, nodeID int64
 		if cErr := cleanRows.Close(); cErr != nil {
 			return 0, fmt.Errorf("close stale content ops for clean node %d: %w", nodeID, cErr)
 		}
-		if len(superseded) > 0 {
+		if len(superseded) > 0 || len(conflictIDs) > 0 {
 			if _, delErr := tx.ExecContext(
 				ctx,
 				`DELETE FROM upload_queue WHERE node_id = ? AND op_type IN ('create', 'update')`,
@@ -286,12 +281,34 @@ func (s *Store) EnqueueOrCoalesceContentUpload(ctx context.Context, nodeID int64
 			); delErr != nil {
 				return 0, fmt.Errorf("delete stale content ops for clean node %d: %w", nodeID, delErr)
 			}
+			nowNano := time.Now().UnixNano()
+			for _, cid := range conflictIDs {
+				if trashErr := enqueueDetachedTrashTx(ctx, tx, cid, nowNano); trashErr != nil {
+					return 0, trashErr
+				}
+			}
 			if comErr := tx.Commit(); comErr != nil {
 				return 0, fmt.Errorf("commit clean-node content op prune for node %d: %w", nodeID, comErr)
 			}
 			committed = true
 		}
 		return 0, fmt.Errorf("%w: node_id %d", ErrNotDirty, nodeID)
+	}
+
+	if (node.DriveID == nil || *node.DriveID == "") && !node.IsDir && IsIgnoredEditorTempName(node.LocalName) {
+		nowNano := time.Now().UnixNano()
+		keys, deletedCount, _, cancelErr := cancelNodeOpsTx(ctx, tx, nodeID, nowNano, UploadOpCreate, UploadOpUpdate)
+		if cancelErr != nil {
+			return 0, cancelErr
+		}
+		if len(keys) > 0 || deletedCount > 0 {
+			superseded = append(superseded, keys...)
+			if comErr := tx.Commit(); comErr != nil {
+				return 0, fmt.Errorf("commit ignored-temp prune for node %d: %w", nodeID, comErr)
+			}
+			committed = true
+		}
+		return 0, fmt.Errorf("%w: %q", ErrIgnoredTemp, node.LocalName)
 	}
 
 	opType := UploadOpCreate
@@ -312,6 +329,7 @@ func (s *Store) EnqueueOrCoalesceContentUpload(ctx context.Context, nodeID int64
 	}
 	preservedURI := ""
 	preservedPayload := "{}"
+	var supersededConflictIDs []string
 	for rows.Next() {
 		var (
 			curOpID    int64
@@ -334,6 +352,10 @@ func (s *Store) EnqueueOrCoalesceContentUpload(ctx context.Context, nodeID int64
 			if preservedPayload == "{}" && strings.TrimSpace(curPayload) != "" && strings.TrimSpace(curPayload) != "{}" {
 				preservedPayload = curPayload
 			}
+		} else if curType == UploadOpUpdate {
+			if cid := extractConflictCreatedID(curPayload); cid != "" {
+				supersededConflictIDs = append(supersededConflictIDs, cid)
+			}
 		}
 	}
 	if rowsErr := rows.Err(); rowsErr != nil {
@@ -353,6 +375,11 @@ func (s *Store) EnqueueOrCoalesceContentUpload(ctx context.Context, nodeID int64
 	}
 
 	nowNano := time.Now().UnixNano()
+	for _, cid := range supersededConflictIDs {
+		if trashErr := enqueueDetachedTrashTx(ctx, tx, cid, nowNano); trashErr != nil {
+			return 0, trashErr
+		}
+	}
 	retryAfter := nowNano
 	if delay > 0 {
 		retryAfter += delay.Nanoseconds()
@@ -379,8 +406,8 @@ func (s *Store) EnqueueOrCoalesceContentUpload(ctx context.Context, nodeID int64
 }
 
 // ListReadyUploadOps returns ready upload_queue entries (retry_after <= nowNano)
-// ordered by op_id ASC while skipping any "create" op whose non-root parent
-// folder still lacks a Drive ID (enforcing parent-before-child ordering).
+// ordered by op_id ASC while skipping any "create" or "move" op whose non-root
+// active parent folder still lacks a Drive ID (enforcing parent-before-child ordering).
 func (s *Store) ListReadyUploadOps(ctx context.Context, nowNano int64, limit int) ([]UploadOp, error) {
 	if limit <= 0 {
 		limit = -1
@@ -395,7 +422,7 @@ func (s *Store) ListReadyUploadOps(ctx context.Context, nowNano int64, limit int
 		FROM upload_queue q
 		WHERE q.retry_after <= ?
 			AND NOT (
-				q.op_type = 'create'
+				q.op_type IN ('create', 'move')
 				AND EXISTS (
 					SELECT 1
 					FROM nodes n
@@ -406,10 +433,22 @@ func (s *Store) ListReadyUploadOps(ctx context.Context, nowNano int64, limit int
 						AND (p.drive_id IS NULL OR p.drive_id = '')
 				)
 			)
+			AND NOT (
+				q.op_type IN ('rename', 'move')
+				AND q.node_id IS NOT NULL
+				AND EXISTS (
+					SELECT 1
+					FROM upload_queue q2
+					WHERE q2.node_id = q.node_id
+						AND q2.op_type IN ('rename', 'move')
+						AND q2.op_id < q.op_id
+						AND q2.retry_after < ?
+				)
+			)
 		ORDER BY q.op_id ASC
 		LIMIT ?`,
 		scanUploadOp,
-		nowNano, limit,
+		nowNano, terminalRetryThreshold, limit,
 	)
 }
 
@@ -441,7 +480,8 @@ func (s *Store) CountPendingUploads(ctx context.Context) (int, error) {
 }
 
 // NextUploadRetryAt returns the earliest retry_after timestamp among eligible
-// upload_queue entries (excluding child creates waiting on an uncreated parent).
+// upload_queue entries (excluding child creates/moves waiting on an uncreated
+// parent and newer rename/move ops blocked behind an earlier non-terminal rename/move).
 func (s *Store) NextUploadRetryAt(ctx context.Context) (int64, bool, error) {
 	if ctx == nil {
 		return 0, false, errors.New("NextUploadRetryAt: context must not be nil")
@@ -453,7 +493,26 @@ func (s *Store) NextUploadRetryAt(ctx context.Context) (int64, bool, error) {
 		FROM upload_queue q
 		LEFT JOIN nodes n ON n.node_id = q.node_id
 		LEFT JOIN nodes p ON p.node_id = n.parent_id
-		WHERE q.op_type != 'create' OR p.node_id IS NULL OR p.node_id <= 1 OR p.trashed != 0 OR COALESCE(p.drive_id, '') != ''`,
+		WHERE (
+			q.op_type NOT IN ('create', 'move')
+			OR p.node_id IS NULL
+			OR p.node_id <= 1
+			OR p.trashed != 0
+			OR COALESCE(p.drive_id, '') != ''
+		)
+		AND NOT (
+			q.op_type IN ('rename', 'move')
+			AND q.node_id IS NOT NULL
+			AND EXISTS (
+				SELECT 1
+				FROM upload_queue q2
+				WHERE q2.node_id = q.node_id
+					AND q2.op_type IN ('rename', 'move')
+					AND q2.op_id < q.op_id
+					AND q2.retry_after < ?
+			)
+		)`,
+		terminalRetryThreshold,
 	).Scan(&nextAt); err != nil {
 		return 0, false, fmt.Errorf("query next upload retry_after: %w", err)
 	}
@@ -461,6 +520,127 @@ func (s *Store) NextUploadRetryAt(ctx context.Context) (int64, bool, error) {
 		return 0, false, nil
 	}
 	return nextAt.Int64, true, nil
+}
+
+const terminalRetryThreshold = math.MaxInt64 / 2
+
+func (s *Store) hasDirOverwriteTrashBlocker(ctx context.Context, beforeOpID int64) (bool, error) {
+	rows, err := s.writer.QueryContext(
+		ctx,
+		`SELECT op_id, payload_json
+		FROM upload_queue
+		WHERE op_id != ?
+			AND op_type = 'trash'
+			AND retry_after < ?`,
+		beforeOpID, terminalRetryThreshold,
+	)
+	if err != nil {
+		return false, fmt.Errorf("check trash blockers for dir overwrite %d: %w", beforeOpID, err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var (
+			opID int64
+			raw  string
+		)
+		if scanErr := rows.Scan(&opID, &raw); scanErr != nil {
+			return false, fmt.Errorf("scan trash blocker for dir overwrite %d: %w", beforeOpID, scanErr)
+		}
+		if opID < beforeOpID {
+			return true, nil
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || trimmed == "{}" {
+			return true, nil
+		}
+		var payload dirOverwriteTrashPayload
+		if jErr := json.Unmarshal([]byte(trimmed), &payload); jErr != nil || !payload.CheckEmpty {
+			return true, nil
+		}
+	}
+	if rErr := rows.Err(); rErr != nil {
+		return false, fmt.Errorf("iterate trash blockers for dir overwrite %d: %w", beforeOpID, rErr)
+	}
+	return false, nil
+}
+
+// HasEarlierDirOverwriteBlockers reports whether a guarded directory-overwrite
+// CheckEmpty trash op (beforeOpID) must wait on an earlier non-terminal op for
+// the overwriting dir, a non-CheckEmpty (or earlier) non-terminal trash op, or a
+// non-terminal move op relocating a child out of dstNodeID/dstDriveID.
+func (s *Store) HasEarlierDirOverwriteBlockers(ctx context.Context, replacedByNodeID, dstNodeID int64, dstDriveID string, beforeOpID int64) (bool, error) {
+	if ctx == nil {
+		return false, errors.New("HasEarlierDirOverwriteBlockers: context must not be nil")
+	}
+	if beforeOpID <= 0 {
+		return false, nil
+	}
+	if replacedByNodeID > RootNodeID {
+		var hasSrcOp bool
+		if err := s.writer.QueryRowContext(
+			ctx,
+			`SELECT EXISTS(
+				SELECT 1
+				FROM upload_queue
+				WHERE node_id = ?
+					AND op_id < ?
+					AND op_type IN ('create', 'rename', 'move')
+					AND retry_after < ?
+			)`,
+			replacedByNodeID, beforeOpID, terminalRetryThreshold,
+		).Scan(&hasSrcOp); err != nil {
+			return false, fmt.Errorf("check earlier ops for replacing dir %d before %d: %w", replacedByNodeID, beforeOpID, err)
+		}
+		if hasSrcOp {
+			return true, nil
+		}
+	}
+	hasTrashBlocker, err := s.hasDirOverwriteTrashBlocker(ctx, beforeOpID)
+	if err != nil {
+		return false, err
+	}
+	if hasTrashBlocker {
+		return true, nil
+	}
+	if dstNodeID <= RootNodeID && dstDriveID == "" {
+		return false, nil
+	}
+	rows, err := s.writer.QueryContext(
+		ctx,
+		`SELECT payload_json
+		FROM upload_queue
+		WHERE op_id != ?
+			AND op_type = 'move'
+			AND retry_after < ?`,
+		beforeOpID, terminalRetryThreshold,
+	)
+	if err != nil {
+		return false, fmt.Errorf("check earlier move ops from dir %d before %d: %w", dstNodeID, beforeOpID, err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var raw string
+		if sErr := rows.Scan(&raw); sErr != nil {
+			return false, fmt.Errorf("scan earlier move payload before %d: %w", beforeOpID, sErr)
+		}
+		if strings.TrimSpace(raw) == "" || strings.TrimSpace(raw) == "{}" {
+			continue
+		}
+		var payload metadataMovePayload
+		if jErr := json.Unmarshal([]byte(raw), &payload); jErr != nil {
+			continue
+		}
+		if dstNodeID > RootNodeID && payload.OldParentNodeID != nil && *payload.OldParentNodeID == dstNodeID {
+			return true, nil
+		}
+		if dstDriveID != "" && slices.Contains(payload.RemoveParents, dstDriveID) {
+			return true, nil
+		}
+	}
+	if rErr := rows.Err(); rErr != nil {
+		return false, fmt.Errorf("iterate earlier move ops before %d: %w", beforeOpID, rErr)
+	}
+	return false, nil
 }
 
 // UpdateUploadResumableURI persists the resumable upload session Location URI
@@ -479,6 +659,88 @@ func (s *Store) UpdateUploadPayloadJSON(ctx context.Context, opID int64, payload
 	return s.updateUploadStringField(ctx, opID, "payload_json", payload, `UPDATE upload_queue SET payload_json = ? WHERE op_id = ?`)
 }
 
+// BeginInFlightUploadOp marks opID as currently executing in Uploader and
+// returns a release hook that clears the mark.
+func (s *Store) BeginInFlightUploadOp(opID int64) func() {
+	if s == nil || opID <= 0 {
+		return func() {}
+	}
+	s.inFlightUploadOpID.Store(opID)
+	return func() {
+		s.inFlightUploadOpID.CompareAndSwap(opID, 0)
+	}
+}
+
+// LoadUploadOpWithNode atomically loads opID and its associated node (when
+// node_id is non-nil) inside one serialized writer transaction so Uploader
+// never mixes an older op row with a newer node snapshot across Outcome B.
+func (s *Store) LoadUploadOpWithNode(ctx context.Context, opID int64) (op UploadOp, node Node, opExists, nodeExists bool, err error) {
+	if ctx == nil {
+		return UploadOp{}, Node{}, false, false, errors.New("LoadUploadOpWithNode: context must not be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return UploadOp{}, Node{}, false, false, err
+	}
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return UploadOp{}, Node{}, false, false, fmt.Errorf("begin LoadUploadOpWithNode tx for op %d: %w", opID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	op, err = scanUploadOp(tx.QueryRowContext(
+		ctx,
+		`SELECT
+			op_id, op_type, node_id, target_drive_id, resumable_uri,
+			op_generation, payload_json, created_at, retry_after, attempts, last_error
+		FROM upload_queue
+		WHERE op_id = ?`,
+		opID,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return UploadOp{}, Node{}, false, false, nil
+	}
+	if err != nil {
+		return UploadOp{}, Node{}, false, false, fmt.Errorf("load upload op %d: %w", opID, err)
+	}
+	if op.NodeID == nil {
+		return op, Node{}, true, false, nil
+	}
+	node, err = getNodeWith(ctx, tx, *op.NodeID)
+	if errors.Is(err, ErrNotFound) {
+		return op, Node{}, true, false, nil
+	}
+	if err != nil {
+		return UploadOp{}, Node{}, false, false, fmt.Errorf("load node %d for op %d: %w", *op.NodeID, opID, err)
+	}
+	return op, node, true, true, nil
+}
+
+// RefreshDirCreateOpGeneration updates an existing directory create op to
+// newGen and clears stale payload/retry metadata prior to CreateFolder.
+func (s *Store) RefreshDirCreateOpGeneration(ctx context.Context, nodeID, opID, newGen int64) error {
+	if ctx == nil {
+		return fmt.Errorf("refresh dir create op %d: context must not be nil", opID)
+	}
+	res, err := s.writer.ExecContext(
+		ctx,
+		`UPDATE upload_queue
+		SET op_generation = ?, payload_json = '{}', attempts = 0, last_error = ''
+		WHERE op_id = ? AND node_id = ? AND op_type = 'create'`,
+		newGen, opID, nodeID,
+	)
+	if err != nil {
+		return fmt.Errorf("refresh dir create op %d for node %d: %w", opID, nodeID, err)
+	}
+	rows, raErr := res.RowsAffected()
+	if raErr != nil {
+		return fmt.Errorf("rows affected refreshing dir create op %d: %w", opID, raErr)
+	}
+	if rows == 0 {
+		return fmt.Errorf("%w: upload op %d", ErrUploadOpNotFound, opID)
+	}
+	return nil
+}
+
 func (s *Store) updateUploadStringField(ctx context.Context, opID int64, field, value, query string) error {
 	if ctx == nil {
 		return fmt.Errorf("update %s on op %d: context must not be nil", field, opID)
@@ -492,7 +754,7 @@ func (s *Store) updateUploadStringField(ctx context.Context, opID int64, field, 
 		return fmt.Errorf("rows affected updating %s on op %d: %w", field, opID, raErr)
 	}
 	if rows == 0 {
-		return fmt.Errorf("%w: upload op %d", ErrNotFound, opID)
+		return fmt.Errorf("%w: upload op %d", ErrUploadOpNotFound, opID)
 	}
 	return nil
 }
@@ -517,7 +779,33 @@ func (s *Store) RecordUploadFailure(ctx context.Context, opID, nextRetryNano int
 		return fmt.Errorf("rows affected recording failure on op %d: %w", opID, raErr)
 	}
 	if rows == 0 {
-		return fmt.Errorf("%w: upload op %d", ErrNotFound, opID)
+		return fmt.Errorf("%w: upload op %d", ErrUploadOpNotFound, opID)
+	}
+	return nil
+}
+
+// DeferUploadOp updates retry_after on opID without incrementing attempts or
+// setting last_error, used when a dependency-blocked op waits for earlier queue work.
+func (s *Store) DeferUploadOp(ctx context.Context, opID, nextRetryNano int64) error {
+	if ctx == nil {
+		return errors.New("DeferUploadOp: context must not be nil")
+	}
+	res, err := s.writer.ExecContext(
+		ctx,
+		`UPDATE upload_queue
+		SET retry_after = ?, last_error = ''
+		WHERE op_id = ?`,
+		nextRetryNano, opID,
+	)
+	if err != nil {
+		return fmt.Errorf("defer upload op %d: %w", opID, err)
+	}
+	rows, raErr := res.RowsAffected()
+	if raErr != nil {
+		return fmt.Errorf("rows affected deferring upload op %d: %w", opID, raErr)
+	}
+	if rows == 0 {
+		return fmt.Errorf("%w: upload op %d", ErrUploadOpNotFound, opID)
 	}
 	return nil
 }
@@ -547,6 +835,116 @@ func (s *Store) CompleteUploadOp(ctx context.Context, opID int64) error {
 	return nil
 }
 
+func extractConflictCreatedID(payloadJSON string) string {
+	trimmed := strings.TrimSpace(payloadJSON)
+	if trimmed == "" || trimmed == "{}" {
+		return ""
+	}
+	var p struct {
+		ConflictCreatedID string `json:"conflict_created_id"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &p); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(p.ConflictCreatedID)
+}
+
+func scanCancelOpsRowsTx(rows *sql.Rows, opDesc string) (keys []uploadSnapKey, conflictIDs []string, err error) {
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var (
+			opID       int64
+			opType     string
+			opGen      int64
+			payloadRaw string
+		)
+		if scanErr := rows.Scan(&opID, &opType, &opGen, &payloadRaw); scanErr != nil {
+			return nil, nil, fmt.Errorf("scan %s: %w", opDesc, scanErr)
+		}
+		if opType == UploadOpCreate || opType == UploadOpUpdate {
+			keys = append(keys, uploadSnapKey{opID: opID, gen: opGen})
+		}
+		if opType == UploadOpUpdate {
+			if cid := extractConflictCreatedID(payloadRaw); cid != "" {
+				conflictIDs = append(conflictIDs, cid)
+			}
+		}
+	}
+	if rErr := rows.Err(); rErr != nil {
+		return nil, nil, fmt.Errorf("iterate %s: %w", opDesc, rErr)
+	}
+	return keys, conflictIDs, nil
+}
+
+func cancelNodeOpsTx(ctx context.Context, tx *sql.Tx, nodeID, nowNano int64, opTypes ...string) (superseded []uploadSnapKey, totalDeleted int64, queuedTrash bool, err error) {
+	var conflictIDs []string
+	if len(opTypes) == 0 {
+		rows, qErr := tx.QueryContext(
+			ctx,
+			`SELECT op_id, op_type, op_generation, payload_json FROM upload_queue WHERE node_id = ?`,
+			nodeID,
+		)
+		if qErr != nil {
+			return nil, 0, false, fmt.Errorf("query cancel upload ops for node %d: %w", nodeID, qErr)
+		}
+		keys, cids, sErr := scanCancelOpsRowsTx(rows, fmt.Sprintf("cancel upload ops for node %d", nodeID))
+		if sErr != nil {
+			return nil, 0, false, sErr
+		}
+		superseded = append(superseded, keys...)
+		conflictIDs = append(conflictIDs, cids...)
+
+		res, delErr := tx.ExecContext(ctx, `DELETE FROM upload_queue WHERE node_id = ?`, nodeID)
+		if delErr != nil {
+			return nil, 0, false, fmt.Errorf("cancel upload ops for node %d: %w", nodeID, delErr)
+		}
+		if ra, raErr := res.RowsAffected(); raErr == nil {
+			totalDeleted = ra
+		}
+	} else {
+		for _, opType := range opTypes {
+			rows, qErr := tx.QueryContext(
+				ctx,
+				`SELECT op_id, op_type, op_generation, payload_json FROM upload_queue WHERE node_id = ? AND op_type = ?`,
+				nodeID, opType,
+			)
+			if qErr != nil {
+				return nil, 0, false, fmt.Errorf("query cancel %s upload ops for node %d: %w", opType, nodeID, qErr)
+			}
+			keys, cids, sErr := scanCancelOpsRowsTx(rows, fmt.Sprintf("cancel %s upload ops for node %d", opType, nodeID))
+			if sErr != nil {
+				return nil, 0, false, sErr
+			}
+			superseded = append(superseded, keys...)
+			conflictIDs = append(conflictIDs, cids...)
+
+			res, delErr := tx.ExecContext(
+				ctx,
+				`DELETE FROM upload_queue WHERE node_id = ? AND op_type = ?`,
+				nodeID, opType,
+			)
+			if delErr != nil {
+				return nil, 0, false, fmt.Errorf("cancel %s upload ops for node %d: %w", opType, nodeID, delErr)
+			}
+			if ra, raErr := res.RowsAffected(); raErr == nil {
+				totalDeleted += ra
+			}
+		}
+	}
+	for _, cid := range conflictIDs {
+		if tErr := enqueueDetachedTrashTx(ctx, tx, cid, nowNano); tErr != nil {
+			return nil, 0, false, tErr
+		}
+		queuedTrash = true
+	}
+	return superseded, totalDeleted, queuedTrash, nil
+}
+
+func cancelNonTrashOpsTx(ctx context.Context, tx *sql.Tx, nodeID, nowNano int64) ([]uploadSnapKey, bool, error) {
+	keys, _, queuedTrash, err := cancelNodeOpsTx(ctx, tx, nodeID, nowNano, UploadOpCreate, UploadOpUpdate, UploadOpRename, UploadOpMove, UploadOpUtimens)
+	return keys, queuedTrash, err
+}
+
 // CancelPendingUploadOpsForNode deletes pending upload ops for nodeID matching
 // opTypes (or all op types for nodeID when opTypes is empty) and returns deleted row count.
 func (s *Store) CancelPendingUploadOpsForNode(ctx context.Context, nodeID int64, opTypes ...string) (int64, error) {
@@ -571,61 +969,9 @@ func (s *Store) CancelPendingUploadOpsForNode(ctx context.Context, nodeID int64,
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var (
-		totalDeleted int64
-		superseded   []uploadSnapKey
-	)
-	if len(opTypes) == 0 {
-		rows, qErr := tx.QueryContext(
-			ctx,
-			`SELECT op_id, op_generation FROM upload_queue WHERE node_id = ? AND op_type IN ('create', 'update')`,
-			nodeID,
-		)
-		if qErr != nil {
-			return 0, fmt.Errorf("query cancel upload ops for node %d: %w", nodeID, qErr)
-		}
-		keys, cErr := collectSnapKeysRowsTx(rows, "cancel upload ops")
-		if cErr != nil {
-			return 0, cErr
-		}
-		superseded = append(superseded, keys...)
-
-		res, delErr := tx.ExecContext(ctx, `DELETE FROM upload_queue WHERE node_id = ?`, nodeID)
-		if delErr != nil {
-			return 0, fmt.Errorf("cancel upload ops for node %d: %w", nodeID, delErr)
-		}
-		if rows, raErr := res.RowsAffected(); raErr == nil {
-			totalDeleted = rows
-		}
-	} else {
-		for _, opType := range opTypes {
-			if opType == UploadOpCreate || opType == UploadOpUpdate {
-				rows, qErr := tx.QueryContext(
-					ctx,
-					`SELECT op_id, op_generation FROM upload_queue WHERE node_id = ? AND op_type = ?`,
-					nodeID, opType,
-				)
-				if qErr != nil {
-					return 0, fmt.Errorf("query cancel %s upload ops for node %d: %w", opType, nodeID, qErr)
-				}
-				keys, cErr := collectSnapKeysRowsTx(rows, "cancel typed upload ops")
-				if cErr != nil {
-					return 0, cErr
-				}
-				superseded = append(superseded, keys...)
-			}
-			res, delErr := tx.ExecContext(
-				ctx,
-				`DELETE FROM upload_queue WHERE node_id = ? AND op_type = ?`,
-				nodeID, opType,
-			)
-			if delErr != nil {
-				return 0, fmt.Errorf("cancel %s upload ops for node %d: %w", opType, nodeID, delErr)
-			}
-			if rows, raErr := res.RowsAffected(); raErr == nil {
-				totalDeleted += rows
-			}
-		}
+	superseded, totalDeleted, _, err := cancelNodeOpsTx(ctx, tx, nodeID, time.Now().UnixNano(), opTypes...)
+	if err != nil {
+		return 0, err
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -867,7 +1213,8 @@ func (s *Store) ApplyUploadCreateResult(
 
 		nowNano := time.Now().UnixNano()
 		alreadyAssigned := !missing && node.DriveID != nil && *node.DriveID != ""
-		if missing || node.Trashed || alreadyAssigned {
+		ignoredTemp := !missing && !node.IsDir && IsIgnoredEditorTempName(node.LocalName)
+		if missing || node.Trashed || alreadyAssigned || ignoredTemp {
 			keys, kErr := lookupUploadSnapKeyTx(ctx, tx, opID)
 			if kErr != nil {
 				return false, nil, kErr
@@ -960,7 +1307,7 @@ func (s *Store) ApplyUploadUpdateResult(
 			return false, nil, getErr
 		}
 
-		if missing || node.Trashed || node.IsDir || node.IsWorkspaceStub {
+		if missing || node.Trashed || node.IsDir || node.IsWorkspaceStub || node.DriveID == nil || *node.DriveID == "" || (uploadedDriveID != "" && *node.DriveID != uploadedDriveID) {
 			keys, kErr := lookupUploadSnapKeyTx(ctx, tx, opID)
 			if kErr != nil {
 				return false, nil, kErr
@@ -1037,7 +1384,8 @@ func (s *Store) ApplyUtimensResult(ctx context.Context, opID int64) error {
 
 // ReconcileDirtyUploadQueue enqueues "create" or "update" upload_queue rows for
 // any active, non-dir, non-stub node marked dirty=1 that currently lacks a pending
-// "create"/"update" operation (CR thread 3 startup recovery).
+// "create"/"update" operation (CR thread 3 startup recovery), excluding local-only
+// transient editor temp filenames.
 func (s *Store) ReconcileDirtyUploadQueue(ctx context.Context) (int, error) {
 	if ctx == nil {
 		return 0, errors.New("ReconcileDirtyUploadQueue: context must not be nil")
@@ -1054,7 +1402,7 @@ func (s *Store) ReconcileDirtyUploadQueue(ctx context.Context) (int, error) {
 
 	rows, err := tx.QueryContext(
 		ctx,
-		`SELECT n.node_id, COALESCE(n.drive_id, ''), n.generation
+		`SELECT n.node_id, COALESCE(n.drive_id, ''), n.local_name, n.generation
 		FROM nodes n
 		WHERE n.dirty = 1 AND n.trashed = 0 AND n.is_dir = 0 AND n.is_workspace_stub = 0
 			AND NOT EXISTS (
@@ -1068,16 +1416,20 @@ func (s *Store) ReconcileDirtyUploadQueue(ctx context.Context) (int, error) {
 	}
 
 	type pendingRecover struct {
-		nodeID  int64
-		driveID string
-		gen     int64
+		nodeID    int64
+		driveID   string
+		localName string
+		gen       int64
 	}
 	var recover []pendingRecover
 	for rows.Next() {
 		var item pendingRecover
-		if scanErr := rows.Scan(&item.nodeID, &item.driveID, &item.gen); scanErr != nil {
+		if scanErr := rows.Scan(&item.nodeID, &item.driveID, &item.localName, &item.gen); scanErr != nil {
 			_ = rows.Close()
 			return 0, fmt.Errorf("scan dirty recovery row: %w", scanErr)
+		}
+		if item.driveID == "" && IsIgnoredEditorTempName(item.localName) {
+			continue
 		}
 		recover = append(recover, item)
 	}

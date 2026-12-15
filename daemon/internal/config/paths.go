@@ -17,6 +17,7 @@ const (
 	socketFileName     = "daemon.sock"
 	indexDBFileName    = "index.db"
 	blobsDirName       = "blobs"
+	trashDirName       = "trash"
 	defaultMountFolder = "GoogleDrive"
 	maxAccountIDBytes  = 255
 )
@@ -183,4 +184,13 @@ func (p Paths) BlobsDir(accountID string) (string, error) {
 		return "", err
 	}
 	return filepath.Join(dir, blobsDirName), nil
+}
+
+// TrashDir returns <DataDir>/<accountID>/trash.
+func (p Paths) TrashDir(accountID string) (string, error) {
+	dir, err := p.AccountDataDir(accountID)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, trashDirName), nil
 }

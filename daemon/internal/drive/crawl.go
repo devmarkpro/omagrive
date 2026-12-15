@@ -17,6 +17,12 @@ type CrawlClient interface {
 	ListMyDrivePage(ctx context.Context, pageToken string) (*FileListPage, error)
 }
 
+// SubtreeListClient lists active direct children under a Drive folder for
+// subtree recovery without importing syncer internals.
+type SubtreeListClient interface {
+	ListFolderChildrenPage(ctx context.Context, folderDriveID, pageToken string) (*FileListPage, error)
+}
+
 // CrawlResult summarizes the outcome of InitialCrawl.
 type CrawlResult struct {
 	RootDriveID      string
@@ -165,6 +171,98 @@ func InitialCrawl(ctx context.Context, cl CrawlClient, st *store.Store) (CrawlRe
 		DiscardedOrphans: len(byID) - applyRes.Applied,
 		CheckpointErr:    applyRes.CheckpointErr,
 	}, nil
+}
+
+// CrawlSubtreeEntries performs a cycle-protected BFS listing of all active
+// non-trashed descendants under rootFolderDriveID without downloading file bytes.
+func CrawlSubtreeEntries(ctx context.Context, cl SubtreeListClient, rootFolderDriveID string) ([]store.CrawlEntry, error) {
+	if ctx == nil {
+		return nil, errors.New("CrawlSubtreeEntries: context must not be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if cl == nil {
+		return nil, errors.New("CrawlSubtreeEntries requires non-nil SubtreeListClient")
+	}
+	rootID := strings.TrimSpace(rootFolderDriveID)
+	if rootID == "" {
+		return nil, errors.New("CrawlSubtreeEntries requires non-empty rootFolderDriveID")
+	}
+
+	queue := []string{rootID}
+	queuedFolders := map[string]struct{}{rootID: {}}
+	seenItems := make(map[string]struct{})
+	var entries []store.CrawlEntry
+
+	for len(queue) > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		parentDriveID := queue[0]
+		queue = queue[1:]
+
+		seenTokens := make(map[string]struct{})
+		pageToken := ""
+		var kids []RemoteFile
+		for {
+			page, err := cl.ListFolderChildrenPage(ctx, parentDriveID, pageToken)
+			if err != nil {
+				return nil, fmt.Errorf("crawl subtree %q: %w", parentDriveID, err)
+			}
+			if page == nil {
+				break
+			}
+			for _, f := range page.Files {
+				if f.ID == "" || f.ID == rootID || f.Trashed {
+					continue
+				}
+				kids = append(kids, f)
+			}
+			if page.NextPageToken == "" {
+				break
+			}
+			if _, seen := seenTokens[page.NextPageToken]; seen {
+				return nil, fmt.Errorf("crawl subtree %q encountered duplicate nextPageToken %q", parentDriveID, page.NextPageToken)
+			}
+			seenTokens[page.NextPageToken] = struct{}{}
+			pageToken = page.NextPageToken
+		}
+
+		sort.Slice(kids, func(i, j int) bool {
+			if kids[i].Name != kids[j].Name {
+				return kids[i].Name < kids[j].Name
+			}
+			return kids[i].ID < kids[j].ID
+		})
+		for _, f := range kids {
+			if _, dup := seenItems[f.ID]; dup {
+				continue
+			}
+			seenItems[f.ID] = struct{}{}
+			node, convErr := RemoteFileToStoreNode(f, store.RootNodeID)
+			if convErr != nil {
+				return nil, fmt.Errorf("crawl subtree convert %q: %w", f.ID, convErr)
+			}
+			entries = append(entries, store.CrawlEntry{
+				ParentDriveID: parentDriveID,
+				Node:          node,
+			})
+			if node.IsDir {
+				if _, seenDir := queuedFolders[f.ID]; !seenDir {
+					queuedFolders[f.ID] = struct{}{}
+					queue = append(queue, f.ID)
+				}
+			}
+		}
+	}
+	return entries, nil
+}
+
+// RemoteFileToStoreNode converts normalized Drive metadata into an unparented store.Node
+// with deterministic stub byte sizes computed for Workspace files and shortcuts.
+func RemoteFileToStoreNode(f RemoteFile, parentNodeID int64) (store.Node, error) {
+	return remoteFileToStoreNode(f, parentNodeID)
 }
 
 func remoteFileToStoreNode(f RemoteFile, parentNodeID int64) (store.Node, error) {

@@ -486,6 +486,10 @@ func TestINV_SEC_01_PathsEnvAndAccountIsolation(t *testing.T) {
 	if err != nil || blobsA != filepath.Join(dirA, "blobs") {
 		t.Fatalf("BlobsDir A = (%q, %v)", blobsA, err)
 	}
+	trashA, err := iso.TrashDir("acct-a@example.com")
+	if err != nil || trashA != filepath.Join(dirA, "trash") {
+		t.Fatalf("TrashDir A = (%q, %v)", trashA, err)
+	}
 
 	badIDs := []string{
 		"",
@@ -629,6 +633,15 @@ func TestINV_SEC_02_SecretRedaction(t *testing.T) {
 		"synthetic-map-access",
 		"synthetic-nested-map-secret",
 		"synthetic-deep-struct-secret",
+		"synthetic-upload-id-secret",
+		"synthetic-standalone-upload-id",
+		"synthetic-resumable-session-secret",
+		"synthetic-conflict-resumable-secret",
+		"synthetic-json-upload-id",
+		"synthetic-json-resumable-uri",
+		"synthetic-json-conflict-uri",
+		"synthetic-kv-resumable-uri",
+		"synthetic-kv-conflict-uri",
 	}
 
 	emit := func(logger *slog.Logger) {
@@ -644,12 +657,18 @@ func TestINV_SEC_02_SecretRedaction(t *testing.T) {
 			"auth_code", "synthetic-auth-code",
 			"code_verifier", "synthetic-code-verifier",
 			"password", "synthetic-password-val",
+			"upload_id", "synthetic-standalone-upload-id",
+			"resumable_uri", "https://upload.example.test/session?id=synthetic-resumable-session-secret",
+			"conflict_resumable_uri", "https://upload.example.test/conflict?id=synthetic-conflict-resumable-secret",
 			"raw_header", "Bearer synthetic-bearer-xyz",
 			"google_access", "ya29.synthetic-google-access",
 			"google_refresh", "1//synthetic-google-refresh",
 			"google_secret", "GOCSPX-synthetic-google-secret",
 			"bare_code_query", "code=4/0A-synthetic-bare-code&grant_type=authorization_code",
 			"bare_tok_kv", "token=synthetic-bare-kv-token",
+			"bare_upload_id", "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=synthetic-upload-id-secret",
+			"bare_resumable_kv", "resumable_uri=https://upload.example.test/raw?x=synthetic-kv-resumable-uri",
+			"bare_conflict_kv", "conflict_resumable_uri=https://upload.example.test/rawc?x=synthetic-kv-conflict-uri",
 			"safe_kv", "error_code=0 start_page_token=cursor123",
 			"creds", creds,
 			"tok", tok,
@@ -657,7 +676,7 @@ func TestINV_SEC_02_SecretRedaction(t *testing.T) {
 			"plain_struct", plainStruct,
 			"secret_map", secretMap,
 			"deep_struct", deepObj,
-			"err", fmt.Errorf(`upstream {"access_token":"synthetic-json-access","refresh_token":"synthetic-json-refresh","client_secret":"synthetic-escaped-secret\"tail-after-quote\\end","error_code":"ERR_KEEP"}`),
+			"err", fmt.Errorf(`upstream {"access_token":"synthetic-json-access","refresh_token":"synthetic-json-refresh","client_secret":"synthetic-escaped-secret\"tail-after-quote\\end","upload_id":"synthetic-json-upload-id","resumable_uri":"https://upload.example.test/r?k=synthetic-json-resumable-uri","conflict_resumable_uri":"https://upload.example.test/c?k=synthetic-json-conflict-uri","error_code":"ERR_KEEP"}`),
 			slog.Group("nested",
 				slog.String("refresh_token", "synthetic-refresh-val"),
 				slog.String("error_code", "AUTH_REQUIRED"),
