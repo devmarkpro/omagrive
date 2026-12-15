@@ -1256,3 +1256,65 @@ func TestHydrator_RetriesVerificationIOErrorWithAllChunksPresent(t *testing.T) {
 		t.Fatalf("unexpected download calls %v for already-cached blob", calls)
 	}
 }
+
+func TestEvictor_WriteHydrationExemptsChunksFromHolePunching(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	fx, _ := newCacheFixture(t)
+	fullPayload := deterministicPayload(int(2*store.ChunkSize), 95)
+	node := fx.seedRemoteFile(t, ctx, store.RootNodeID, "write-hydrate.bin", fullPayload, false, true)
+
+	const limitBytes = 5 * 1024 * 1024
+	ev, err := NewEvictor(EvictorOptions{
+		Store:      fx.st,
+		Blobs:      fx.blobs,
+		LimitBytes: limitBytes,
+		RetryBase:  10 * time.Millisecond,
+		RetryMax:   40 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewEvictor: %v", err)
+	}
+	if err := ev.Start(ctx); err != nil {
+		t.Fatalf("ev.Start: %v", err)
+	}
+	defer ev.Stop()
+
+	ev.OnOpen(node.NodeID)
+	defer ev.OnRelease(node.NodeID)
+	ev.BeginWriteHydration(node.NodeID)
+
+	baseTS := time.Now().Add(-time.Minute).UnixNano()
+	fx.writeChunksWithOrder(t, ctx, node, fullPayload[:store.ChunkSize], baseTS, 1)
+	ev.Trigger(ChunkRef{NodeID: node.NodeID, ChunkIndex: 0})
+
+	if err := fx.blobs.WriteChunk(ctx, node.NodeID, 1, fullPayload[store.ChunkSize:]); err != nil {
+		t.Fatalf("WriteChunk 1: %v", err)
+	}
+	fx.st.TouchAccess(node.NodeID, baseTS+10)
+	fx.st.TouchChunkAccess(node.NodeID, 1, baseTS+10)
+	if err := fx.st.FlushAccessTimes(ctx); err != nil {
+		t.Fatalf("FlushAccessTimes: %v", err)
+	}
+	ev.Trigger(ChunkRef{NodeID: node.NodeID, ChunkIndex: 1})
+
+	stats, err := ev.Evict(ctx, ChunkRef{NodeID: node.NodeID, ChunkIndex: 1})
+	if err != nil {
+		t.Fatalf("Evict during write hydration: %v", err)
+	}
+	if stats.PunchedChunks != 0 || stats.EvictedBlobs != 0 {
+		t.Fatalf("expected 0 punched/evicted during write hydration, got %+v", stats)
+	}
+	for idx := int64(0); idx < 2; idx++ {
+		if has, hErr := fx.blobs.HasChunk(ctx, node.NodeID, idx); hErr != nil || !has {
+			t.Fatalf("chunk %d punched despite write hydration protection: has=%v err=%v", idx, has, hErr)
+		}
+	}
+
+	ev.EndWriteHydration(node.NodeID)
+	waitUntil(t, 5*time.Second, "evictor reclaims clean unpinned chunks after EndWriteHydration", func() bool {
+		cur, cErr := ev.CleanUnpinnedAllocatedBytes(ctx)
+		return cErr == nil && cur <= limitBytes
+	})
+}

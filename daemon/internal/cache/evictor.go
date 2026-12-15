@@ -51,11 +51,12 @@ type Evictor struct {
 
 	evictMu sync.Mutex
 
-	openMu         sync.Mutex
-	openCounts     map[int64]int
-	openEpoch      map[int64]uint64
-	deferSeq       uint64
-	deferredRemove map[int64]uint64
+	openMu             sync.Mutex
+	openCounts         map[int64]int
+	writeHydrateCounts map[int64]int
+	openEpoch          map[int64]uint64
+	deferSeq           uint64
+	deferredRemove     map[int64]uint64
 
 	trigMu         sync.Mutex
 	pendingProtect map[ChunkRef]struct{}
@@ -81,14 +82,15 @@ func NewEvictor(opts EvictorOptions) (*Evictor, error) {
 	retryMax := max(positiveOrDefault(opts.RetryMax, defaultOfflineRetryMax), retryBase)
 
 	e := &Evictor{
-		cacheDeps:      deps,
-		retryBase:      retryBase,
-		retryMax:       retryMax,
-		openCounts:     make(map[int64]int),
-		openEpoch:      make(map[int64]uint64),
-		deferredRemove: make(map[int64]uint64),
-		pendingProtect: make(map[ChunkRef]struct{}),
-		worker:         newCacheWorker(),
+		cacheDeps:          deps,
+		retryBase:          retryBase,
+		retryMax:           retryMax,
+		openCounts:         make(map[int64]int),
+		writeHydrateCounts: make(map[int64]int),
+		openEpoch:          make(map[int64]uint64),
+		deferredRemove:     make(map[int64]uint64),
+		pendingProtect:     make(map[ChunkRef]struct{}),
+		worker:             newCacheWorker(),
 	}
 	e.limitBytes.Store(opts.LimitBytes)
 	return e, nil
@@ -156,10 +158,51 @@ func (e *Evictor) markDeferredLocked(nodeID int64) {
 	e.deferredRemove[nodeID] = e.deferSeq
 }
 
+// BeginWriteHydration exempts nodeID from whole-blob eviction and
+// sliding-window hole-punching while a partial write or non-zero truncate
+// hydrates an uncached clean file (INV-DATA-02).
+func (e *Evictor) BeginWriteHydration(nodeID int64) {
+	if e == nil || nodeID <= 0 {
+		return
+	}
+	e.openMu.Lock()
+	e.writeHydrateCounts[nodeID]++
+	e.openEpoch[nodeID]++
+	e.openMu.Unlock()
+}
+
+// EndWriteHydration releases a write-hydration exemption for nodeID and
+// wakes the background evictor when no exemption remains so chunks from an
+// aborted hydration can be reclaimed.
+func (e *Evictor) EndWriteHydration(nodeID int64) {
+	if e == nil || nodeID <= 0 {
+		return
+	}
+	e.openMu.Lock()
+	cur := e.writeHydrateCounts[nodeID]
+	remaining := 0
+	if cur <= 1 {
+		delete(e.writeHydrateCounts, nodeID)
+	} else {
+		remaining = cur - 1
+		e.writeHydrateCounts[nodeID] = remaining
+	}
+	e.openMu.Unlock()
+	if remaining == 0 {
+		e.Trigger()
+	}
+}
+
+func (e *Evictor) isWriteHydrating(nodeID int64) bool {
+	e.openMu.Lock()
+	defer e.openMu.Unlock()
+	return e.writeHydrateCounts[nodeID] > 0
+}
+
 func (e *Evictor) closedEpochSnapshot(nodeID int64) (uint64, bool) {
 	e.openMu.Lock()
 	defer e.openMu.Unlock()
-	if e.openCounts[nodeID] > 0 {
+	if e.openCounts[nodeID] > 0 || e.writeHydrateCounts[nodeID] > 0 {
 		return 0, false
 	}
 	return e.openEpoch[nodeID], true
@@ -168,7 +211,7 @@ func (e *Evictor) closedEpochSnapshot(nodeID int64) (uint64, bool) {
 func (e *Evictor) closedEpochAndDeferSnapshot(nodeID int64) (epoch uint64, closed bool, deferSeq uint64, hasDefer bool) {
 	e.openMu.Lock()
 	defer e.openMu.Unlock()
-	if e.openCounts[nodeID] > 0 {
+	if e.openCounts[nodeID] > 0 || e.writeHydrateCounts[nodeID] > 0 {
 		return 0, false, 0, false
 	}
 	deferSeq, hasDefer = e.deferredRemove[nodeID]
@@ -178,13 +221,13 @@ func (e *Evictor) closedEpochAndDeferSnapshot(nodeID int64) (epoch uint64, close
 func (e *Evictor) isStillClosedAtEpoch(nodeID int64, epoch uint64) bool {
 	e.openMu.Lock()
 	defer e.openMu.Unlock()
-	return e.openCounts[nodeID] == 0 && e.openEpoch[nodeID] == epoch
+	return e.openCounts[nodeID] == 0 && e.writeHydrateCounts[nodeID] == 0 && e.openEpoch[nodeID] == epoch
 }
 
 func (e *Evictor) snapshotOrDeferIfOpen(nodeID int64) (uint64, bool) {
 	e.openMu.Lock()
 	defer e.openMu.Unlock()
-	if e.openCounts[nodeID] > 0 {
+	if e.openCounts[nodeID] > 0 || e.writeHydrateCounts[nodeID] > 0 {
 		e.markDeferredLocked(nodeID)
 		return 0, true
 	}
@@ -194,11 +237,11 @@ func (e *Evictor) snapshotOrDeferIfOpen(nodeID int64) (uint64, bool) {
 func (e *Evictor) confirmClosedOrDefer(nodeID int64, epoch uint64) bool {
 	e.openMu.Lock()
 	defer e.openMu.Unlock()
-	if e.openCounts[nodeID] == 0 && e.openEpoch[nodeID] == epoch {
+	if e.openCounts[nodeID] == 0 && e.writeHydrateCounts[nodeID] == 0 && e.openEpoch[nodeID] == epoch {
 		delete(e.deferredRemove, nodeID)
 		return true
 	}
-	if e.openCounts[nodeID] > 0 {
+	if e.openCounts[nodeID] > 0 || e.writeHydrateCounts[nodeID] > 0 {
 		e.markDeferredLocked(nodeID)
 	}
 	return false
@@ -225,7 +268,7 @@ func (e *Evictor) hasDeferredRemovals() bool {
 func (e *Evictor) isOpenOrDeferred(nodeID int64) bool {
 	e.openMu.Lock()
 	defer e.openMu.Unlock()
-	if e.openCounts[nodeID] > 0 {
+	if e.openCounts[nodeID] > 0 || e.writeHydrateCounts[nodeID] > 0 {
 		return true
 	}
 	_, deferred := e.deferredRemove[nodeID]
@@ -258,7 +301,8 @@ func (e *Evictor) clearDeferredIfSeq(nodeID int64, seq uint64) {
 
 func (e *Evictor) clearDeferredIfSeqAndStillClosedAtEpoch(nodeID int64, seq, epoch uint64) {
 	e.openMu.Lock()
-	if cur, ok := e.deferredRemove[nodeID]; ok && cur == seq && e.openCounts[nodeID] == 0 && e.openEpoch[nodeID] == epoch {
+	if cur, ok := e.deferredRemove[nodeID]; ok && cur == seq &&
+		e.openCounts[nodeID] == 0 && e.writeHydrateCounts[nodeID] == 0 && e.openEpoch[nodeID] == epoch {
 		delete(e.deferredRemove, nodeID)
 	}
 	e.openMu.Unlock()
@@ -478,7 +522,7 @@ func (e *Evictor) reclaimOpenZeroChunkBlobsLocked(
 		if err := ctx.Err(); err != nil {
 			return curBytes, false, err
 		}
-		if _, hasChunk := hasChunks[cand.NodeID]; hasChunk || sizes[cand.NodeID] <= 0 {
+		if _, hasChunk := hasChunks[cand.NodeID]; hasChunk || sizes[cand.NodeID] <= 0 || e.isWriteHydrating(cand.NodeID) {
 			continue
 		}
 		freed, reclaimed, rErr := e.blobs.ReclaimCleanZeroChunkBlob(ctx, cand.NodeID)
@@ -526,6 +570,9 @@ func (e *Evictor) punchOpenFileChunksLocked(
 		}
 		if _, protected := protectSet[ChunkRef{NodeID: c.NodeID, ChunkIndex: c.ChunkIndex}]; protected {
 			stats.SkippedProtected++
+			continue
+		}
+		if e.isWriteHydrating(c.NodeID) {
 			continue
 		}
 		beforeAlloc, allocErr := e.blobs.AllocatedBytes(c.NodeID)

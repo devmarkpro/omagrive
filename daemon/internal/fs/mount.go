@@ -45,12 +45,24 @@ type OpenHandleTracker interface {
 	OnRelease(nodeID int64)
 }
 
-// MountOptions configures mounting OmaGDrive via FUSE3.
+// WriteHydrationProtector optionally extends OpenHandleTracker to exempt a
+// node from sliding-window chunk hole-punching while a partial write or
+// non-zero truncate hydrates an uncached clean file (INV-DATA-02).
+type WriteHydrationProtector interface {
+	BeginWriteHydration(nodeID int64)
+	EndWriteHydration(nodeID int64)
+}
+
+// MountOptions configures a live FUSE3 mount for OmaGDrive.
 type MountOptions struct {
 	Mountpoint          string
 	Store               *store.Store
 	Reader              ContentReader
+	Blobs               *store.BlobStore
+	Hydrator            WriteHydrator
 	HandleTracker       OpenHandleTracker
+	UploadNotifier      UploadNotifier
+	UploadDebounce      time.Duration
 	AccessFlushInterval time.Duration
 	Logger              *slog.Logger
 	DebugFUSE           bool
@@ -61,6 +73,7 @@ type MountOptions struct {
 type MountedFS struct {
 	mountpoint string
 	store      *store.Store
+	state      *mountState
 	server     *fuse.Server
 	logger     *slog.Logger
 
@@ -70,6 +83,8 @@ type MountedFS struct {
 
 	unmountMu sync.Mutex
 	unmounted bool
+
+	unmountFn func(context.Context, string, *fuse.Server) error
 }
 
 func newFlushContext() (context.Context, context.CancelFunc) {
@@ -202,7 +217,8 @@ func Mount(ctx context.Context, opts MountOptions) (*MountedFS, error) {
 	if _, err := opts.Store.GetNode(ctx, store.RootNodeID); err != nil {
 		return nil, fmt.Errorf("load root node: %w", err)
 	}
-	rootNode := newDriveNode(store.RootNodeID, opts.Store, opts.Reader, opts.HandleTracker, logger)
+	mState := newMountState(opts, logger)
+	rootNode := newDriveNode(store.RootNodeID, mState)
 	uid, gid := currentUIDGID()
 	entryTimeout := time.Second
 	attrTimeout := time.Second
@@ -265,6 +281,9 @@ func Mount(ctx context.Context, opts MountOptions) (*MountedFS, error) {
 	closeDirFD()
 	if postErr != nil || !stillEmpty {
 		rollbackErr := unmountServerWithFallback(ctx, cleanMount, server)
+		if rollbackErr == nil {
+			mState.stop()
+		}
 		var validationErr error
 		if postErr != nil {
 			validationErr = fmt.Errorf("verify mountpoint %q after attach: %w", cleanMount, postErr)
@@ -280,6 +299,7 @@ func Mount(ctx context.Context, opts MountOptions) (*MountedFS, error) {
 	m := &MountedFS{
 		mountpoint: cleanMount,
 		store:      opts.Store,
+		state:      mState,
 		server:     server,
 		logger:     logger,
 		flushStop:  make(chan struct{}),
@@ -369,10 +389,17 @@ func (m *MountedFS) Unmount(ctx context.Context) error {
 
 	m.stopFlusher(ctx)
 
-	if err := unmountServerWithFallback(ctx, m.mountpoint, m.server); err != nil {
+	unmountFn := m.unmountFn
+	if unmountFn == nil {
+		unmountFn = unmountServerWithFallback
+	}
+	if err := unmountFn(ctx, m.mountpoint, m.server); err != nil {
 		return err
 	}
 	m.unmounted = true
+	if m.state != nil {
+		m.state.stop()
+	}
 	return nil
 }
 
