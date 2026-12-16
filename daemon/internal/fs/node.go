@@ -12,7 +12,6 @@ import (
 
 	gofusefs "github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
-	"golang.org/x/sys/unix"
 
 	"github.com/devmarkpro/omagrive/daemon/internal/store"
 )
@@ -147,6 +146,13 @@ func writeErrno(n store.Node) syscall.Errno {
 	return syscall.EROFS
 }
 
+func (d *DriveNode) lookupTrashedEntry() (trashFileEntry, bool) {
+	if d == nil || d.state == nil || d.state.trash == nil {
+		return trashFileEntry{}, false
+	}
+	return d.state.trash.lookupByNodeID(d.nodeID)
+}
+
 func (d *DriveNode) loadActiveNode(ctx context.Context) (store.Node, syscall.Errno) {
 	if ctx == nil {
 		return store.Node{}, syscall.EINVAL
@@ -169,6 +175,12 @@ func (d *DriveNode) loadActiveNode(ctx context.Context) (store.Node, syscall.Err
 func (d *DriveNode) Getattr(ctx context.Context, _ gofusefs.FileHandle, out *fuse.AttrOut) syscall.Errno {
 	n, errno := d.loadActiveNode(ctx)
 	if errno != 0 {
+		if errno == syscall.ENOENT {
+			if entry, ok := d.lookupTrashedEntry(); ok {
+				d.state.trash.fillVirtualEntryAttr(entry, &out.Attr)
+				return 0
+			}
+		}
 		return errno
 	}
 	return d.fillNodeAttr(n, &out.Attr)
@@ -178,6 +190,15 @@ func (d *DriveNode) Getattr(ctx context.Context, _ gofusefs.FileHandle, out *fus
 func (d *DriveNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*gofusefs.Inode, syscall.Errno) {
 	if ctx == nil {
 		return nil, syscall.EINVAL
+	}
+	if d.nodeID == store.RootNodeID && d.state.trash != nil && name == d.state.trash.dirName() {
+		d.state.trash.fillDirAttr(trashRootIno, &out.Attr)
+		out.SetEntryTimeout(time.Second)
+		out.SetAttrTimeout(time.Second)
+		return d.NewInode(ctx, &trashRootDirNode{trash: d.state.trash}, gofusefs.StableAttr{
+			Mode: fuse.S_IFDIR,
+			Ino:  trashRootIno,
+		}), 0
 	}
 	child, err := d.state.store.LookupChild(ctx, d.nodeID, name)
 	if err != nil {
@@ -204,6 +225,14 @@ func (d *DriveNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut)
 func (d *DriveNode) Opendir(ctx context.Context) syscall.Errno {
 	n, errno := d.loadActiveNode(ctx)
 	if errno != 0 {
+		if errno == syscall.ENOENT {
+			if entry, ok := d.lookupTrashedEntry(); ok {
+				if !entry.IsDir {
+					return syscall.ENOTDIR
+				}
+				return 0
+			}
+		}
 		return errno
 	}
 	if !n.IsDir {
@@ -216,6 +245,14 @@ func (d *DriveNode) Opendir(ctx context.Context) syscall.Errno {
 func (d *DriveNode) Readdir(ctx context.Context) (gofusefs.DirStream, syscall.Errno) {
 	n, errno := d.loadActiveNode(ctx)
 	if errno != 0 {
+		if errno == syscall.ENOENT {
+			if entry, ok := d.lookupTrashedEntry(); ok {
+				if !entry.IsDir {
+					return nil, syscall.ENOTDIR
+				}
+				return gofusefs.NewListDirStream(nil), 0
+			}
+		}
 		return nil, errno
 	}
 	if !n.IsDir {
@@ -225,9 +262,19 @@ func (d *DriveNode) Readdir(ctx context.Context) (gofusefs.DirStream, syscall.Er
 	if err != nil {
 		return nil, mapStoreErrno(ctx, err)
 	}
-	entries := make([]fuse.DirEntry, 0, len(children))
+	entries := make([]fuse.DirEntry, 0, len(children)+1)
+	if d.nodeID == store.RootNodeID && d.state.trash != nil {
+		entries = append(entries, fuse.DirEntry{
+			Name: d.state.trash.dirName(),
+			Ino:  trashRootIno,
+			Mode: fuse.S_IFDIR,
+		})
+	}
 	for _, c := range children {
 		if c.NodeID <= store.RootNodeID {
+			continue
+		}
+		if d.nodeID == store.RootNodeID && d.state.trash != nil && c.LocalName == d.state.trash.dirName() {
 			continue
 		}
 		entries = append(entries, fuse.DirEntry{
@@ -277,7 +324,7 @@ func (h *driveFileHandle) Flush(ctx context.Context) syscall.Errno {
 	if ctx == nil {
 		return syscall.EINVAL
 	}
-	if h.writeMode && h.node != nil && h.node.state != nil && h.node.state.blobs != nil {
+	if h.writeMode && h.wrote.Load() && h.node != nil && h.node.state != nil && h.node.state.blobs != nil {
 		if err := h.node.state.blobs.SyncLocalBlob(ctx, h.node.nodeID); err != nil {
 			return mapWriteErrno(ctx, err)
 		}
@@ -314,6 +361,17 @@ func (h *driveFileHandle) Release(ctx context.Context) syscall.Errno {
 func (d *DriveNode) Open(ctx context.Context, flags uint32) (gofusefs.FileHandle, uint32, syscall.Errno) {
 	n, errno := d.loadActiveNode(ctx)
 	if errno != 0 {
+		if errno == syscall.ENOENT {
+			if entry, ok := d.lookupTrashedEntry(); ok {
+				if entry.IsDir {
+					return nil, 0, syscall.EISDIR
+				}
+				if flags&(syscall.O_WRONLY|syscall.O_RDWR|syscall.O_APPEND|syscall.O_TRUNC) != 0 {
+					return nil, 0, syscall.EACCES
+				}
+				return trashVirtualFileHandle{}, 0, 0
+			}
+		}
 		return nil, 0, errno
 	}
 	if n.IsDir {
@@ -349,6 +407,14 @@ func (d *DriveNode) Open(ctx context.Context, flags uint32) (gofusefs.FileHandle
 func (d *DriveNode) Read(ctx context.Context, _ gofusefs.FileHandle, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
 	n, errno := d.loadActiveNode(ctx)
 	if errno != 0 {
+		if errno == syscall.ENOENT {
+			if entry, ok := d.lookupTrashedEntry(); ok {
+				if entry.IsDir {
+					return nil, syscall.EISDIR
+				}
+				return fuse.ReadResultData(nil), 0
+			}
+		}
 		return nil, errno
 	}
 	if n.IsDir {
@@ -404,14 +470,37 @@ func (d *DriveNode) Removexattr(_ context.Context, _ string) syscall.Errno {
 	return syscall.ENOTSUP
 }
 
-// Unlink rejects unlinking until PR 3.2/3.3.
+// Unlink deletes a local-only file or queues Drive trashed=true (INV-DATA-01).
 func (d *DriveNode) Unlink(ctx context.Context, name string) syscall.Errno {
-	return d.removeChildErrno(ctx, name)
+	return d.removeLocalChild(ctx, name, false)
 }
 
-// Rmdir rejects directory removal until PR 3.2/3.3.
+// Rmdir removes an empty directory locally or queues Drive trashed=true (INV-DATA-01).
 func (d *DriveNode) Rmdir(ctx context.Context, name string) syscall.Errno {
-	return d.removeChildErrno(ctx, name)
+	return d.removeLocalChild(ctx, name, true)
+}
+
+func (d *DriveNode) removeLocalChild(ctx context.Context, name string, expectDir bool) syscall.Errno {
+	if ctx == nil {
+		return syscall.EINVAL
+	}
+	if d.state == nil || d.state.blobs == nil {
+		return d.removeChildErrno(ctx, name)
+	}
+	if d.nodeID == store.RootNodeID && d.state.trash != nil && name == d.state.trash.dirName() {
+		return syscall.EACCES
+	}
+	if errno := validateFSPOSIXName(name); errno != 0 {
+		return errno
+	}
+	res, err := d.state.blobs.TrashOrDeleteLocalChild(ctx, d.nodeID, name, expectDir)
+	if err != nil {
+		return mapWriteErrno(ctx, err)
+	}
+	if res.QueuedTrash {
+		d.state.notifyUpload()
+	}
+	return 0
 }
 
 func (d *DriveNode) removeChildErrno(ctx context.Context, name string) syscall.Errno {
@@ -431,48 +520,6 @@ func (d *DriveNode) removeChildErrno(ctx context.Context, name string) syscall.E
 	}
 	if !parent.CanEdit || !child.CanEdit || !child.CanTrash {
 		return syscall.EACCES
-	}
-	return syscall.EROFS
-}
-
-// Rename rejects renames until PR 3.2/3.3.
-func (d *DriveNode) Rename(ctx context.Context, name string, newParent gofusefs.InodeEmbedder, newName string, flags uint32) syscall.Errno {
-	if ctx == nil {
-		return syscall.EINVAL
-	}
-	if flags&unix.RENAME_EXCHANGE != 0 {
-		return syscall.EINVAL
-	}
-	parent, errno := d.loadActiveNode(ctx)
-	if errno != 0 {
-		return errno
-	}
-	src, err := d.state.store.LookupChild(ctx, d.nodeID, name)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return syscall.ENOENT
-		}
-		return mapStoreErrno(ctx, err)
-	}
-	if !parent.CanEdit || !src.CanEdit {
-		return syscall.EACCES
-	}
-	if np, ok := newParent.(*DriveNode); ok && np != nil {
-		dstParent, dstErrno := np.loadActiveNode(ctx)
-		if dstErrno != 0 {
-			return dstErrno
-		}
-		if !dstParent.CanEdit {
-			return syscall.EACCES
-		}
-		if dst, dstErr := np.state.store.LookupChild(ctx, np.nodeID, newName); dstErr == nil {
-			if flags&unix.RENAME_NOREPLACE != 0 {
-				return syscall.EEXIST
-			}
-			if !dst.CanEdit || dst.IsWorkspaceStub {
-				return syscall.EACCES
-			}
-		}
 	}
 	return syscall.EROFS
 }

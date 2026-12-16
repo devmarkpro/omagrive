@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -510,12 +511,13 @@ func TestFUSE_RemoteRevisionMismatchDoesNotCache(t *testing.T) {
 }
 
 type mockDriveTreeItem struct {
-	ID          string
-	Name        string
-	MimeType    string
-	Parents     []string
-	WebViewLink string
-	Body        []byte
+	ID            string
+	Name          string
+	MimeType      string
+	Parents       []string
+	WebViewLink   string
+	Body          []byte
+	CanTrashFalse bool
 }
 
 type mockWireFileMeta struct {
@@ -540,14 +542,89 @@ type mockUploadSession struct {
 }
 
 type statefulMockDriveServer struct {
-	srv          *httptest.Server
-	mu           sync.Mutex
-	byID         map[string]mockWireFileMeta
-	dataByID     map[string][]byte
-	sessions     map[string]*mockUploadSession
-	nextID       int
-	nextRev      int
-	onMediaRange func(driveID string, start, end int)
+	srv            *httptest.Server
+	mu             sync.Mutex
+	byID           map[string]mockWireFileMeta
+	dataByID       map[string][]byte
+	sessions       map[string]*mockUploadSession
+	nextID         int
+	nextRev        int
+	onMediaRange   func(driveID string, start, end int)
+	deleteCalls    atomic.Int64
+	mediaDownloads atomic.Int64
+}
+
+func buildMockWireMeta(it mockDriveTreeItem) (mockWireFileMeta, []byte) {
+	mime := it.MimeType
+	if mime == "" {
+		mime = "application/octet-stream"
+	}
+	meta := mockWireFileMeta{
+		ID:           it.ID,
+		Name:         it.Name,
+		MimeType:     mime,
+		Parents:      slices.Clone(it.Parents),
+		WebViewLink:  it.WebViewLink,
+		ModifiedTime: "2026-01-01T00:00:00Z",
+		Capabilities: map[string]bool{
+			"canDownload": true,
+			"canEdit":     true,
+			"canTrash":    !it.CanTrashFalse,
+		},
+	}
+	var body []byte
+	if mime != drive.MimeTypeFolder && !strings.HasPrefix(mime, "application/vnd.google-apps.") {
+		sum := md5.Sum(it.Body) // #nosec G401 -- matches Google Drive v3 md5Checksum
+		meta.Size = strconv.Itoa(len(it.Body))
+		meta.MD5Checksum = hex.EncodeToString(sum[:])
+		meta.HeadRevID = "rev-1"
+		body = slices.Clone(it.Body)
+	}
+	return meta, body
+}
+
+func (m *statefulMockDriveServer) addRemoteFile(it mockDriveTreeItem) {
+	meta, body := buildMockWireMeta(it)
+	m.mu.Lock()
+	m.byID[it.ID] = meta
+	if body != nil || (it.MimeType != drive.MimeTypeFolder && !strings.HasPrefix(it.MimeType, "application/vnd.google-apps.")) {
+		m.dataByID[it.ID] = body
+	}
+	m.mu.Unlock()
+}
+
+func (m *statefulMockDriveServer) trashStatus(driveID string) (exists bool, trashed bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	meta, ok := m.byID[driveID]
+	if !ok {
+		return false, false
+	}
+	return true, meta.Trashed
+}
+
+func (m *statefulMockDriveServer) metaByID(driveID string) (mockWireFileMeta, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	meta, ok := m.byID[driveID]
+	if !ok {
+		return mockWireFileMeta{}, false
+	}
+	meta.Parents = slices.Clone(meta.Parents)
+	return meta, true
+}
+
+func (m *statefulMockDriveServer) activeNames() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, 0, len(m.byID))
+	for _, meta := range m.byID {
+		if !meta.Trashed {
+			out = append(out, meta.Name)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 func (m *statefulMockDriveServer) findByName(parentID, name string) (mockWireFileMeta, []byte, bool) {
@@ -568,6 +645,40 @@ func (m *statefulMockDriveServer) dataByIDCopy(id string) ([]byte, bool) {
 	return slices.Clone(b), ok
 }
 
+func parseMockParentQuery(q string) string {
+	idx := strings.Index(q, "' in parents")
+	if idx <= 0 {
+		return ""
+	}
+	prefix := q[:idx]
+	start := strings.LastIndexByte(prefix, '\'')
+	if start < 0 {
+		return ""
+	}
+	return prefix[start+1:]
+}
+
+func applyMockParentEdits(parents []string, addCSV, removeCSV string) []string {
+	if removeCSV != "" {
+		for _, rem := range strings.Split(removeCSV, ",") {
+			rem = strings.TrimSpace(rem)
+			if rem == "" {
+				continue
+			}
+			parents = slices.DeleteFunc(parents, func(p string) bool { return p == rem })
+		}
+	}
+	if addCSV != "" {
+		for _, add := range strings.Split(addCSV, ",") {
+			add = strings.TrimSpace(add)
+			if add != "" && !slices.Contains(parents, add) {
+				parents = append(parents, add)
+			}
+		}
+	}
+	return parents
+}
+
 func newMockDriveTreeServer(t *testing.T, rootID string, items []mockDriveTreeItem) *httptest.Server {
 	t.Helper()
 	return newStatefulMockDriveTreeServer(t, rootID, items).srv
@@ -581,33 +692,20 @@ func newStatefulMockDriveTreeServer(t *testing.T, rootID string, items []mockDri
 		sessions: make(map[string]*mockUploadSession),
 	}
 	for _, it := range items {
-		mime := it.MimeType
-		if mime == "" {
-			mime = "application/octet-stream"
-		}
-		meta := mockWireFileMeta{
-			ID:           it.ID,
-			Name:         it.Name,
-			MimeType:     mime,
-			Parents:      it.Parents,
-			WebViewLink:  it.WebViewLink,
-			ModifiedTime: "2026-01-01T00:00:00Z",
-			Capabilities: map[string]bool{"canDownload": true, "canEdit": true, "canTrash": true},
-		}
-		if mime != drive.MimeTypeFolder && !strings.HasPrefix(mime, "application/vnd.google-apps.") {
-			sum := md5.Sum(it.Body) // #nosec G401 -- matches Google Drive v3 md5Checksum
-			meta.Size = strconv.Itoa(len(it.Body))
-			meta.MD5Checksum = hex.EncodeToString(sum[:])
-			meta.HeadRevID = "rev-1"
-			st.dataByID[it.ID] = it.Body
-		}
+		meta, body := buildMockWireMeta(it)
 		st.byID[it.ID] = meta
+		if body != nil {
+			st.dataByID[it.ID] = body
+		}
 	}
 
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.Method == http.MethodDelete:
+			st.deleteCalls.Add(1)
+			http.Error(w, "files.delete forbidden by INV-DATA-01", http.StatusMethodNotAllowed)
 		case r.URL.Path == "/drive/v3/changes/startPageToken":
 			_ = json.NewEncoder(w).Encode(map[string]any{"startPageToken": "tok-1"})
 		case r.URL.Path == "/drive/v3/files/generateIds":
@@ -725,12 +823,17 @@ func newStatefulMockDriveTreeServer(t *testing.T, rootID string, items []mockDri
 			st.mu.Unlock()
 			_ = json.NewEncoder(w).Encode(reqMeta)
 		case r.URL.Path == "/drive/v3/files":
+			parentFilter := parseMockParentQuery(r.URL.Query().Get("q"))
 			st.mu.Lock()
 			list := make([]mockWireFileMeta, 0, len(st.byID))
 			for _, meta := range st.byID {
-				if !meta.Trashed {
-					list = append(list, meta)
+				if meta.Trashed {
+					continue
 				}
+				if parentFilter != "" && !slices.Contains(meta.Parents, parentFilter) {
+					continue
+				}
+				list = append(list, meta)
 			}
 			st.mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{"files": list})
@@ -742,6 +845,8 @@ func newStatefulMockDriveTreeServer(t *testing.T, rootID string, items []mockDri
 				Trashed      *bool   `json:"trashed"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&patch)
+			addParents := r.URL.Query().Get("addParents")
+			removeParents := r.URL.Query().Get("removeParents")
 			st.mu.Lock()
 			meta, ok := st.byID[id]
 			if !ok {
@@ -757,6 +862,9 @@ func newStatefulMockDriveTreeServer(t *testing.T, rootID string, items []mockDri
 			}
 			if patch.Trashed != nil {
 				meta.Trashed = *patch.Trashed
+			}
+			if addParents != "" || removeParents != "" {
+				meta.Parents = applyMockParentEdits(meta.Parents, addParents, removeParents)
 			}
 			st.byID[id] = meta
 			st.mu.Unlock()
@@ -774,6 +882,12 @@ func newStatefulMockDriveTreeServer(t *testing.T, rootID string, items []mockDri
 			}
 			if r.URL.Query().Get("alt") != "media" {
 				_ = json.NewEncoder(w).Encode(meta)
+				return
+			}
+			st.mediaDownloads.Add(1)
+			if len(body) == 0 {
+				w.Header().Set("Content-Type", "application/octet-stream")
+				w.WriteHeader(http.StatusOK)
 				return
 			}
 			start, end := 0, len(body)-1
@@ -1471,4 +1585,407 @@ func TestFUSE_PartialWriteAndTruncateExceedingCacheCap(t *testing.T) {
 			t.Fatalf("%s post-shutdown node = (%+v, %v), want clean", id, n, gErr)
 		}
 	}
+}
+
+func isolatedToolEnv(t *testing.T) ([]string, string) {
+	t.Helper()
+	base := t.TempDir()
+	homeDir := filepath.Join(base, "home")
+	xdgData := filepath.Join(base, "xdg-data")
+	xdgCfg := filepath.Join(base, "xdg-config")
+	xdgState := filepath.Join(base, "xdg-state")
+	xdgRuntime := filepath.Join(base, "xdg-runtime")
+	for _, dir := range []string{homeDir, xdgData, xdgCfg, xdgState, xdgRuntime} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("MkdirAll %s: %v", dir, err)
+		}
+	}
+	overrides := map[string]string{
+		"HOME":            homeDir,
+		"XDG_DATA_HOME":   xdgData,
+		"XDG_CONFIG_HOME": xdgCfg,
+		"XDG_STATE_HOME":  xdgState,
+		"XDG_RUNTIME_DIR": xdgRuntime,
+		"GIO_USE_VFS":     "local",
+	}
+	stripped := map[string]bool{
+		"DBUS_SESSION_BUS_ADDRESS": true,
+		"GVFS_DISABLE_FUSE":        true,
+	}
+	var env []string
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if _, replaced := overrides[key]; replaced || stripped[key] {
+			continue
+		}
+		env = append(env, entry)
+	}
+	for k, v := range overrides {
+		env = append(env, k+"="+v)
+	}
+	return env, xdgData
+}
+
+func requireExternalTool(t *testing.T, name string) {
+	t.Helper()
+	if _, err := exec.LookPath(name); err != nil {
+		if os.Getenv("OMAGDRIVE_REQUIRE_FUSE") == "1" {
+			t.Fatalf("OMAGDRIVE_REQUIRE_FUSE=1: required test binary %q missing: %v", name, err)
+		}
+		t.Skipf("test binary %q missing: %v", name, err)
+	}
+}
+
+type m3FuseHarness struct {
+	paths   config.Paths
+	mockSrv *statefulMockDriveServer
+	st      *store.Store
+	up      *syncer.Uploader
+	ctx     context.Context
+	cancel  context.CancelFunc
+	handle  *testDaemonHandle
+}
+
+func startM3FuseHarness(t *testing.T, items []mockDriveTreeItem) *m3FuseHarness {
+	t.Helper()
+	requireDaemonFUSE(t)
+
+	paths := isolateDaemonEnv(t)
+	seedAuthenticatedAccount(t, paths, "acct-m3", "m3@example.com")
+	mockSrv := newStatefulMockDriveTreeServer(t, "root-m3", items)
+
+	stCh := make(chan *store.Store, 1)
+	upCh := make(chan *syncer.Uploader, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	h, mountedCh, crawlCh := startTestDaemon(t, ctx, cancel, paths.MountDir, &daemonHooks{
+		driveEndpoint:     mockSrv.srv.URL,
+		httpClient:        mockSrv.srv.Client(),
+		cacheLimitBytes:   16 * 1024 * 1024,
+		diskGuard:         newPermissiveMockDiskGuard(),
+		accessFlushPeriod: 25 * time.Millisecond,
+		uploadDebounce:    15 * time.Millisecond,
+		onStoreReady: func(s *store.Store) {
+			stCh <- s
+		},
+		onUploaderReady: func(u *syncer.Uploader) {
+			upCh <- u
+		},
+	})
+	waitDaemonMounted(t, h, mountedCh)
+	st := <-stCh
+	up := <-upCh
+	waitDaemonCrawl(t, crawlCh, len(items))
+	return &m3FuseHarness{
+		paths:   paths,
+		mockSrv: mockSrv,
+		st:      st,
+		up:      up,
+		ctx:     ctx,
+		cancel:  cancel,
+		handle:  h,
+	}
+}
+
+func TestFUSE_VimEsSavePreservesDriveIDAndToleratesENOTSUPXattr(t *testing.T) {
+	requireExternalTool(t, "vim")
+	m := startM3FuseHarness(t, []mockDriveTreeItem{
+		{ID: "drv-vim-def", Name: "default.txt", MimeType: "text/plain", Parents: []string{"root-m3"}, Body: []byte("v1-default\n")},
+		{ID: "drv-vim-bak", Name: "backup.txt", MimeType: "text/plain", Parents: []string{"root-m3"}, Body: []byte("v1-backup\n")},
+	})
+
+	defPath := filepath.Join(m.paths.MountDir, "default.txt")
+	bakPath := filepath.Join(m.paths.MountDir, "backup.txt")
+	beforeBak, err := m.st.LookupChild(m.ctx, store.RootNodeID, "backup.txt")
+	if err != nil {
+		t.Fatalf("LookupChild before vim backup save: %v", err)
+	}
+	if err := unix.Setxattr(defPath, "user.omagdrive.test", []byte("1"), 0); !errors.Is(err, syscall.ENOTSUP) {
+		t.Fatalf("Setxattr on FUSE mount = %v, want ENOTSUP", err)
+	}
+
+	env, _ := isolatedToolEnv(t)
+	runVim := func(args ...string) {
+		cmdCtx, cmdCancel := context.WithTimeout(m.ctx, 20*time.Second)
+		defer cmdCancel()
+		// #nosec G204 -- live FUSE test invoking vim against isolated t.TempDir() mount.
+		cmd := exec.CommandContext(cmdCtx, "vim", args...)
+		cmd.Env = env
+		cmd.Dir = t.TempDir()
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("vim %v failed (%v): %s", args, err, string(out))
+		}
+	}
+
+	runVim("-u", "NONE", "-N", "-i", "NONE", "-es", "-c", "1s/v1/v2/", "-c", "wq", defPath)
+	runVim("-u", "NONE", "-N", "-i", "NONE", "-es", "-c", "set backupskip= backupdir=. directory=. backup backupcopy=no", "-c", "1s/v1/v2/", "-c", "wq", bakPath)
+
+	// Clearing backupskip= ensures Vim creates backup.txt~ under /tmp/* before we remove it.
+	if _, statErr := os.Stat(bakPath + "~"); statErr != nil {
+		t.Fatalf("expected vim rename-away backup %s~ to exist: %v", bakPath, statErr)
+	}
+	if rmErr := os.Remove(bakPath + "~"); rmErr != nil {
+		t.Fatalf("remove vim backup %s~: %v", bakPath, rmErr)
+	}
+
+	pollDaemonCond(t, 15*time.Second, "vim saves upload under original Drive IDs", func() bool {
+		bDef, ok1 := m.mockSrv.dataByIDCopy("drv-vim-def")
+		bBak, ok2 := m.mockSrv.dataByIDCopy("drv-vim-bak")
+		if !ok1 || !ok2 || string(bDef) != "v2-default\n" || string(bBak) != "v2-backup\n" {
+			return false
+		}
+		cnt, err := m.st.CountPendingUploads(m.ctx)
+		return err == nil && cnt == 0 && m.up.Status(m.ctx).PendingCount == 0
+	})
+
+	afterBak, err := m.st.LookupChild(m.ctx, store.RootNodeID, "backup.txt")
+	if err != nil || afterBak.NodeID == beforeBak.NodeID || afterBak.DriveID == nil || *afterBak.DriveID != "drv-vim-bak" {
+		t.Fatalf("after vim backup save = (%+v, %v), want fresh node_id != %d preserving drv-vim-bak", afterBak, err, beforeBak.NodeID)
+	}
+	if _, trDef := m.mockSrv.trashStatus("drv-vim-def"); trDef {
+		t.Fatal("drv-vim-def must not be trashed")
+	}
+	if _, trBak := m.mockSrv.trashStatus("drv-vim-bak"); trBak {
+		t.Fatal("drv-vim-bak must not be trashed")
+	}
+	if got := m.mockSrv.activeNames(); !slices.Equal(got, []string{"backup.txt", "default.txt"}) {
+		t.Fatalf("active Drive names = %v, want [backup.txt default.txt] (no stray temp/backup)", got)
+	}
+	if m.mockSrv.deleteCalls.Load() != 0 {
+		t.Fatalf("deleteCalls = %d, want 0 (INV-DATA-01)", m.mockSrv.deleteCalls.Load())
+	}
+
+	m.handle.waitCleanExit(t, m.cancel, m.paths.MountDir)
+}
+
+func TestFUSE_GioSaveAndQSaveFilePatternPreserveDriveID(t *testing.T) {
+	requireExternalTool(t, "gio")
+	m := startM3FuseHarness(t, []mockDriveTreeItem{
+		{ID: "drv-gio", Name: "gio.txt", MimeType: "text/plain", Parents: []string{"root-m3"}, Body: []byte("gio-v1\n")},
+		{ID: "drv-qt", Name: "qt.txt", MimeType: "text/plain", Parents: []string{"root-m3"}, Body: []byte("qt-v1\n")},
+	})
+
+	gioPath := filepath.Join(m.paths.MountDir, "gio.txt")
+	qtPath := filepath.Join(m.paths.MountDir, "qt.txt")
+	env, _ := isolatedToolEnv(t)
+
+	cmdCtx, cmdCancel := context.WithTimeout(m.ctx, 20*time.Second)
+	defer cmdCancel()
+	// #nosec G204 -- live FUSE test invoking gio save against isolated t.TempDir() mount.
+	cmd := exec.CommandContext(cmdCtx, "gio", "save", gioPath)
+	cmd.Env = env
+	cmd.Stdin = strings.NewReader("gio-v2\n")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("gio save failed (%v): %s", err, string(out))
+	}
+
+	// Simulate QSaveFile (<name>.<6chars> -> write -> close -> Rename).
+	qtTmp := filepath.Join(m.paths.MountDir, "qt.txt.aB3cD4")
+	// #nosec G304 -- test writes strictly inside isolated t.TempDir() FUSE mount.
+	f, err := os.OpenFile(qtTmp, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatalf("OpenFile QSaveFile temp: %v", err)
+	}
+	if _, err := f.Write([]byte("qt-v2\n")); err != nil {
+		_ = f.Close()
+		t.Fatalf("Write QSaveFile temp: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close QSaveFile temp: %v", err)
+	}
+	if err := os.Rename(qtTmp, qtPath); err != nil {
+		t.Fatalf("Rename QSaveFile temp: %v", err)
+	}
+
+	pollDaemonCond(t, 15*time.Second, "gio save and QSaveFile uploads finish preserving Drive IDs", func() bool {
+		bGio, ok1 := m.mockSrv.dataByIDCopy("drv-gio")
+		bQt, ok2 := m.mockSrv.dataByIDCopy("drv-qt")
+		if !ok1 || !ok2 || string(bGio) != "gio-v2\n" || string(bQt) != "qt-v2\n" {
+			return false
+		}
+		cnt, err := m.st.CountPendingUploads(m.ctx)
+		return err == nil && cnt == 0 && m.up.Status(m.ctx).PendingCount == 0
+	})
+
+	if dl := m.mockSrv.mediaDownloads.Load(); dl != 0 {
+		t.Fatalf("mediaDownloads = %d, want 0 (no download on O_WRONLY probe or temp rename save)", dl)
+	}
+	if got := m.mockSrv.activeNames(); !slices.Equal(got, []string{"gio.txt", "qt.txt"}) {
+		t.Fatalf("active Drive names = %v, want [gio.txt qt.txt]", got)
+	}
+	if m.mockSrv.deleteCalls.Load() != 0 {
+		t.Fatalf("deleteCalls = %d, want 0 (INV-DATA-01)", m.mockSrv.deleteCalls.Load())
+	}
+
+	m.handle.waitCleanExit(t, m.cancel, m.paths.MountDir)
+}
+
+func TestFUSE_GioTrashZeroDownloadCanTrashAndLocalEmpty(t *testing.T) {
+	requireExternalTool(t, "gio")
+	m := startM3FuseHarness(t, []mockDriveTreeItem{
+		{ID: "drv-big-trash", Name: "big-uncached.bin", MimeType: "application/octet-stream", Parents: []string{"root-m3"}, Body: deterministicPattern(2*1024*1024, 9)},
+		{ID: "drv-dir-trash", Name: "folder-to-trash", MimeType: drive.MimeTypeFolder, Parents: []string{"root-m3"}},
+		{ID: "drv-nested-trash", Name: "nested.bin", MimeType: "application/octet-stream", Parents: []string{"drv-dir-trash"}, Body: deterministicPattern(1024*1024, 11)},
+		{ID: "drv-locked", Name: "locked.txt", MimeType: "text/plain", Parents: []string{"root-m3"}, Body: []byte("locked"), CanTrashFalse: true},
+	})
+
+	trashName := fmt.Sprintf(".Trash-%d", os.Getuid())
+	if _, err := os.Stat(filepath.Join(m.paths.MountDir, ".Trash")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected .Trash absent, got stat err=%v", err)
+	}
+	trashInfo, err := os.Stat(filepath.Join(m.paths.MountDir, trashName))
+	if err != nil || !trashInfo.IsDir() || trashInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("stat %s = (%v, %v), want 0700 dir", trashName, trashInfo, err)
+	}
+
+	env, xdgData := isolatedToolEnv(t)
+	runGio := func(wantErr bool, args ...string) {
+		cmdCtx, cmdCancel := context.WithTimeout(m.ctx, 20*time.Second)
+		defer cmdCancel()
+		// #nosec G204 -- live FUSE test invoking gio against isolated t.TempDir() mount and HOME.
+		cmd := exec.CommandContext(cmdCtx, "gio", args...)
+		cmd.Env = env
+		out, cmdErr := cmd.CombinedOutput()
+		if wantErr && cmdErr == nil {
+			t.Fatalf("expected gio %v to fail, succeeded: %s", args, string(out))
+		}
+		if !wantErr && cmdErr != nil {
+			t.Fatalf("gio %v failed (%v): %s", args, cmdErr, string(out))
+		}
+	}
+
+	runGio(false, "trash", filepath.Join(m.paths.MountDir, "big-uncached.bin"))
+	runGio(false, "trash", filepath.Join(m.paths.MountDir, "folder-to-trash"))
+	runGio(true, "trash", filepath.Join(m.paths.MountDir, "locked.txt"))
+
+	if dl := m.mockSrv.mediaDownloads.Load(); dl != 0 {
+		t.Fatalf("mediaDownloads during gio trash = %d, want 0", dl)
+	}
+	if _, err := os.Stat(filepath.Join(m.paths.MountDir, "locked.txt")); err != nil {
+		t.Fatalf("locked.txt should stay intact after EACCES refuse: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(m.paths.MountDir, trashName, "info", "locked.txt.trashinfo")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected leaked locked.txt.trashinfo after EACCES refuse: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(xdgData, "Trash", "files", "big-uncached.bin")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("gio trash copied cross-device to XDG_DATA_HOME/Trash: %v", err)
+	}
+	for _, infoName := range []string{"big-uncached.bin.trashinfo", "folder-to-trash.trashinfo"} {
+		if _, err := os.Stat(filepath.Join(m.paths.MountDir, trashName, "info", infoName)); err != nil {
+			t.Fatalf("missing virtual trash info %s: %v", infoName, err)
+		}
+	}
+
+	// Reading virtual trashed file in .Trash-$UID/files/ returns 0 bytes with zero downloads.
+	virtualBody, err := os.ReadFile(filepath.Join(m.paths.MountDir, trashName, "files", "big-uncached.bin"))
+	if err != nil || len(virtualBody) != 0 || m.mockSrv.mediaDownloads.Load() != 0 {
+		t.Fatalf("read virtual trash file = (len=%d, err=%v, downloads=%d), want (0, nil, 0)", len(virtualBody), err, m.mockSrv.mediaDownloads.Load())
+	}
+
+	pollDaemonCond(t, 15*time.Second, "gio trash marks Drive items trashed without deleting", func() bool {
+		_, trFile := m.mockSrv.trashStatus("drv-big-trash")
+		_, trDir := m.mockSrv.trashStatus("drv-dir-trash")
+		_, trLocked := m.mockSrv.trashStatus("drv-locked")
+		cnt, pErr := m.st.CountPendingUploads(m.ctx)
+		return trFile && trDir && !trLocked && pErr == nil && cnt == 0 && m.up.Status(m.ctx).PendingCount == 0
+	})
+
+	// Empty Trash locally inside this isolated mount only (never run global `gio trash --empty` against all mounts).
+	dirTrashKids, err := os.ReadDir(filepath.Join(m.paths.MountDir, trashName, "files", "folder-to-trash"))
+	if err != nil || len(dirTrashKids) != 0 {
+		t.Fatalf("expected virtual trashed dir empty locally, got %v (err=%v)", dirTrashKids, err)
+	}
+	for _, sub := range []string{"files", "info"} {
+		dirPath := filepath.Join(m.paths.MountDir, trashName, sub)
+		entries, rErr := os.ReadDir(dirPath)
+		if rErr != nil {
+			t.Fatalf("ReadDir %s: %v", dirPath, rErr)
+		}
+		for _, de := range entries {
+			if rmErr := os.Remove(filepath.Join(dirPath, de.Name())); rmErr != nil {
+				t.Fatalf("Remove virtual trash %s/%s: %v", sub, de.Name(), rmErr)
+			}
+		}
+		after, rErr := os.ReadDir(dirPath)
+		if rErr != nil || len(after) != 0 {
+			t.Fatalf("expected %s empty after Empty Trash, got %v (err=%v)", sub, after, rErr)
+		}
+	}
+	if _, trFile := m.mockSrv.trashStatus("drv-big-trash"); !trFile {
+		t.Fatal("drv-big-trash should remain trashed=true after local Empty Trash")
+	}
+	if _, trDir := m.mockSrv.trashStatus("drv-dir-trash"); !trDir {
+		t.Fatal("drv-dir-trash should remain trashed=true after local Empty Trash")
+	}
+	if m.mockSrv.deleteCalls.Load() != 0 || m.mockSrv.mediaDownloads.Load() != 0 {
+		t.Fatalf("deleteCalls=%d mediaDownloads=%d after Empty Trash, want 0/0 (INV-DATA-01)",
+			m.mockSrv.deleteCalls.Load(), m.mockSrv.mediaDownloads.Load())
+	}
+
+	m.handle.waitCleanExit(t, m.cancel, m.paths.MountDir)
+}
+
+func TestFUSE_DirectoryOverwriteEmptyAndRemotelyPopulatedConflict(t *testing.T) {
+	m := startM3FuseHarness(t, []mockDriveTreeItem{
+		{ID: "drv-src1", Name: "Src1", MimeType: drive.MimeTypeFolder, Parents: []string{"root-m3"}},
+		{ID: "drv-keep1", Name: "keep1.txt", MimeType: "text/plain", Parents: []string{"drv-src1"}, Body: []byte("keep1")},
+		{ID: "drv-empty-dst", Name: "EmptyDst", MimeType: drive.MimeTypeFolder, Parents: []string{"root-m3"}},
+		{ID: "drv-src2", Name: "Src2", MimeType: drive.MimeTypeFolder, Parents: []string{"root-m3"}},
+		{ID: "drv-keep2", Name: "keep2.txt", MimeType: "text/plain", Parents: []string{"drv-src2"}, Body: []byte("keep2")},
+		{ID: "drv-busy-dst", Name: "BusyDst", MimeType: drive.MimeTypeFolder, Parents: []string{"root-m3"}},
+	})
+
+	// Part A: overwrite truly empty directory remotely and locally (use POSIX rename(2), as Go os.Rename rejects dir destinations in userspace).
+	if err := unix.Renameat(unix.AT_FDCWD, filepath.Join(m.paths.MountDir, "Src1"), unix.AT_FDCWD, filepath.Join(m.paths.MountDir, "EmptyDst")); err != nil {
+		t.Fatalf("Rename Src1 -> EmptyDst: %v", err)
+	}
+
+	// Part B: inject a new remote child under BusyDst right before overwriting BusyDst locally.
+	m.mockSrv.addRemoteFile(mockDriveTreeItem{
+		ID:       "drv-web-child",
+		Name:     "from-web.txt",
+		MimeType: "text/plain",
+		Parents:  []string{"drv-busy-dst"},
+		Body:     []byte("web-data"),
+	})
+	if err := unix.Renameat(unix.AT_FDCWD, filepath.Join(m.paths.MountDir, "Src2"), unix.AT_FDCWD, filepath.Join(m.paths.MountDir, "BusyDst")); err != nil {
+		t.Fatalf("Rename Src2 -> BusyDst: %v", err)
+	}
+
+	pollDaemonCond(t, 15*time.Second, "directory overwrites and conflict resolution finish", func() bool {
+		_, emptyTrashed := m.mockSrv.trashStatus("drv-empty-dst")
+		src1Meta, _ := m.mockSrv.metaByID("drv-src1")
+		busyMeta, _ := m.mockSrv.metaByID("drv-busy-dst")
+		src2Meta, _ := m.mockSrv.metaByID("drv-src2")
+		cnt, err := m.st.CountPendingUploads(m.ctx)
+		return emptyTrashed &&
+			!src1Meta.Trashed && src1Meta.Name == "EmptyDst" &&
+			!busyMeta.Trashed && busyMeta.Name == "BusyDst" &&
+			!src2Meta.Trashed && strings.HasPrefix(src2Meta.Name, "BusyDst (conflict ") &&
+			err == nil && cnt == 0 && m.up.Status(m.ctx).PendingCount == 0
+	})
+
+	if st := m.up.Status(m.ctx); st.ConflictCount != 1 || st.LastConflict == nil {
+		t.Fatalf("Uploader conflict status = %+v, want ConflictCount=1", st)
+	}
+	if got, err := os.ReadFile(filepath.Join(m.paths.MountDir, "EmptyDst", "keep1.txt")); err != nil || string(got) != "keep1" {
+		t.Fatalf("EmptyDst/keep1.txt = (%q, %v)", string(got), err)
+	}
+	src2Meta, ok := m.mockSrv.metaByID("drv-src2")
+	if !ok {
+		t.Fatal("missing drv-src2 metadata")
+	}
+	// Wait across FUSE EntryTimeout (1s) so cached dentries refresh to the restored BusyDst and conflict folder.
+	pollDaemonCond(t, 5*time.Second, "FUSE dentries refresh for restored BusyDst and conflict folder", func() bool {
+		b1, e1 := os.ReadFile(filepath.Join(m.paths.MountDir, "BusyDst", "from-web.txt"))
+		b2, e2 := os.ReadFile(filepath.Join(m.paths.MountDir, src2Meta.Name, "keep2.txt"))
+		return e1 == nil && string(b1) == "web-data" && e2 == nil && string(b2) == "keep2"
+	})
+	if m.mockSrv.deleteCalls.Load() != 0 {
+		t.Fatalf("deleteCalls = %d, want 0 (INV-DATA-01)", m.mockSrv.deleteCalls.Load())
+	}
+
+	m.handle.waitCleanExit(t, m.cancel, m.paths.MountDir)
 }

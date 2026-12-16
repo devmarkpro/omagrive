@@ -20,27 +20,33 @@ const maxRedactDepth = 8
 
 var (
 	secretKeyExact = map[string]struct{}{
-		"token":              {},
-		"access_token":       {},
-		"accesstoken":        {},
-		"refresh_token":      {},
-		"refreshtoken":       {},
-		"id_token":           {},
-		"idtoken":            {},
-		"oauth_token":        {},
-		"oauthtoken":         {},
-		"client_secret":      {},
-		"clientsecret":       {},
-		"secret":             {},
-		"authorization":      {},
-		"code":               {},
-		"auth_code":          {},
-		"authcode":           {},
-		"authorization_code": {},
-		"code_verifier":      {},
-		"codeverifier":       {},
-		"password":           {},
-		"passwd":             {},
+		"token":                  {},
+		"access_token":           {},
+		"accesstoken":            {},
+		"refresh_token":          {},
+		"refreshtoken":           {},
+		"id_token":               {},
+		"idtoken":                {},
+		"oauth_token":            {},
+		"oauthtoken":             {},
+		"client_secret":          {},
+		"clientsecret":           {},
+		"secret":                 {},
+		"authorization":          {},
+		"code":                   {},
+		"auth_code":              {},
+		"authcode":               {},
+		"authorization_code":     {},
+		"code_verifier":          {},
+		"codeverifier":           {},
+		"password":               {},
+		"passwd":                 {},
+		"upload_id":              {},
+		"uploadid":               {},
+		"resumable_uri":          {},
+		"resumableuri":           {},
+		"conflict_resumable_uri": {},
+		"conflictresumableuri":   {},
 	}
 
 	secretKeySuffixes = []string{
@@ -55,11 +61,11 @@ var (
 	}
 
 	jsonSecretPattern = regexp.MustCompile(
-		`(?i)"(access_token|refresh_token|id_token|client_secret|code_verifier|auth_code|authorization_code|oauth_token|code|token|secret|password)"\s*:\s*"(?:[^"\\]|\\.)*"`,
+		`(?i)"(access_token|refresh_token|id_token|client_secret|code_verifier|auth_code|authorization_code|oauth_token|code|token|secret|password|upload_id|resumable_uri|conflict_resumable_uri)"\s*:\s*"(?:[^"\\]|\\.)*"`,
 	)
 
 	kvSecretPattern = regexp.MustCompile(
-		`(?i)(^|[\s?&"'(,])(access_token|refresh_token|id_token|client_secret|code_verifier|auth_code|authorization_code|oauth_token|secret|password|token|code)=([^\s&"',)]+)`,
+		`(?i)(^|[\s?&"'(,])(access_token|refresh_token|id_token|client_secret|code_verifier|auth_code|authorization_code|oauth_token|secret|password|token|code|upload_id|resumable_uri|conflict_resumable_uri)=([^\s&"',)]+)`,
 	)
 
 	tokenPrefixPattern = regexp.MustCompile(

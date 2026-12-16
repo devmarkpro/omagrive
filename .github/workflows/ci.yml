@@ -126,7 +126,7 @@ jobs:
       - name: Install FUSE3 utilities
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends fuse3
+          sudo apt-get install -y --no-install-recommends fuse3 vim libglib2.0-bin
 
       - name: Download, verify, and vet Go modules
         working-directory: daemon

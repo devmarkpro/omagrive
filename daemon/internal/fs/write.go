@@ -6,6 +6,8 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -40,6 +42,10 @@ type mountState struct {
 	hydrator       WriteHydrator
 	handles        OpenHandleTracker
 	notifier       UploadNotifier
+	moveObserver   MoveObserver
+	trash          *trashManager
+	reattach       *reattachTable
+	now            func() time.Time
 	uploadDebounce time.Duration
 	logger         *slog.Logger
 
@@ -56,7 +62,7 @@ type mountState struct {
 	retryWG              sync.WaitGroup
 }
 
-func newMountState(opts MountOptions, logger *slog.Logger) *mountState {
+func newMountState(opts MountOptions, logger *slog.Logger) (*mountState, error) {
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, config.NewLoggerOptions(slog.LevelInfo)))
 	}
@@ -72,13 +78,19 @@ func newMountState(opts MountOptions, logger *slog.Logger) *mountState {
 	} else if debounce < 0 {
 		debounce = 0
 	}
-	return &mountState{
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	st := &mountState{
 		store:                opts.Store,
 		reader:               opts.Reader,
 		blobs:                opts.Blobs,
 		hydrator:             hydrator,
 		handles:              opts.HandleTracker,
 		notifier:             opts.UploadNotifier,
+		moveObserver:         opts.MoveObserver,
+		now:                  nowFn,
 		uploadDebounce:       debounce,
 		logger:               logger,
 		openWriteCounts:      make(map[int64]int),
@@ -87,12 +99,49 @@ func newMountState(opts MountOptions, logger *slog.Logger) *mountState {
 		retryStopCh:          make(chan struct{}),
 		retryWakeCh:          make(chan struct{}, 1),
 	}
+	if opts.Blobs != nil {
+		trashDir := strings.TrimSpace(opts.TrashDir)
+		if trashDir == "" {
+			if blobsDir := opts.Blobs.Dir(); blobsDir != "" {
+				trashDir = filepath.Join(filepath.Dir(blobsDir), "trash")
+			}
+		}
+		tm, err := newTrashManager(trashDir, nowFn, logger)
+		if err != nil {
+			return nil, err
+		}
+		st.trash = tm
+		st.reattach = newReattachTable(opts.ReattachWindow, nowFn, st.onReattachExpired)
+	}
+	return st, nil
+}
+
+func (s *mountState) onReattachExpired(driveID string) {
+	if s == nil || s.store == nil || driveID == "" {
+		return
+	}
+	ctx, cancel := newDetachedTimeout(5 * time.Second)
+	defer cancel()
+	nowNano := s.now().UnixNano()
+	did := driveID
+	if _, err := s.store.EnqueueUploadOp(ctx, store.UploadOp{
+		OpType:        store.UploadOpTrash,
+		TargetDriveID: &did,
+		PayloadJSON:   "{}",
+		CreatedAt:     nowNano,
+		RetryAfter:    nowNano,
+	}); err != nil {
+		s.logger.Debug("enqueue expired reattach trash failed", "drive_id", driveID, "error", err)
+		return
+	}
+	s.notifyUpload()
 }
 
 func (s *mountState) stop() {
 	if s == nil {
 		return
 	}
+	s.reattach.stop()
 	s.retryMu.Lock()
 	if s.retryStopped {
 		s.retryMu.Unlock()
@@ -109,6 +158,20 @@ func (s *mountState) stop() {
 func (s *mountState) incOpenWrite(nodeID int64) {
 	s.openWriteMu.Lock()
 	s.openWriteCounts[nodeID]++
+	s.openWriteMu.Unlock()
+}
+
+func (s *mountState) hasOpenWriteHandles(nodeID int64) bool {
+	s.openWriteMu.Lock()
+	defer s.openWriteMu.Unlock()
+	return s.openWriteCounts[nodeID] > 0
+}
+
+func (s *mountState) markPendingDirtyUpload(nodeID int64) {
+	s.openWriteMu.Lock()
+	if s.openWriteCounts[nodeID] > 0 {
+		s.pendingDirtyUpload[nodeID] = true
+	}
 	s.openWriteMu.Unlock()
 }
 
@@ -146,6 +209,18 @@ func (s *mountState) notifyUpload() {
 	if s.notifier != nil {
 		s.notifier.Notify()
 	}
+}
+
+func (s *mountState) putReattach(parentID int64, name string, meta store.ReattachMetadata) {
+	s.reattach.put(parentID, name, meta)
+}
+
+func (s *mountState) consumeReattach(parentID int64, name string) (store.ReattachMetadata, time.Time, bool) {
+	return s.reattach.consume(parentID, name)
+}
+
+func (s *mountState) restoreReattach(parentID int64, name string, meta store.ReattachMetadata, expiresAt time.Time) {
+	s.reattach.restore(parentID, name, meta, expiresAt)
 }
 
 func (s *mountState) ensureEnqueueRetryLoop() {
@@ -234,12 +309,14 @@ func (s *mountState) runEnqueueRetryLoop() {
 	}
 }
 
-func (s *mountState) enqueueDirtyUpload(ctx context.Context, nodeID int64, wakeRetry bool) bool {
+func (s *mountState) enqueueContentUploadWithDelay(ctx context.Context, nodeID int64, delay time.Duration, wakeRetry bool) bool {
 	if s.store == nil {
 		return true
 	}
-	if _, err := s.store.EnqueueOrCoalesceContentUpload(ctx, nodeID, s.uploadDebounce); err != nil {
-		if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrIsDir) || errors.Is(err, store.ErrPermission) || errors.Is(err, store.ErrNotDirty) {
+	if _, err := s.store.EnqueueOrCoalesceContentUpload(ctx, nodeID, delay); err != nil {
+		if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrIsDir) ||
+			errors.Is(err, store.ErrPermission) || errors.Is(err, store.ErrNotDirty) ||
+			errors.Is(err, store.ErrIgnoredTemp) {
 			return true
 		}
 		s.logger.Warn("enqueue debounced upload failed", "node_id", nodeID, "error", err)
@@ -253,6 +330,16 @@ func (s *mountState) enqueueDirtyUpload(ctx context.Context, nodeID int64, wakeR
 	}
 	s.notifyUpload()
 	return true
+}
+
+func (s *mountState) enqueueDirtyUpload(ctx context.Context, nodeID int64, wakeRetry bool) bool {
+	return s.enqueueContentUploadWithDelay(ctx, nodeID, s.uploadDebounce, wakeRetry)
+}
+
+func (s *mountState) enqueueImmediateContentUpload(ctx context.Context, nodeID int64) {
+	uCtx, cancel := releaseContext(ctx)
+	_ = s.enqueueContentUploadWithDelay(uCtx, nodeID, 0, true)
+	cancel()
 }
 
 func (s *mountState) scheduleNodeUpload(ctx context.Context, nodeID int64) bool {
@@ -324,6 +411,9 @@ func (d *DriveNode) prepareParentMutate(ctx context.Context, name string) (store
 	if nameErrno := validateFSPOSIXName(name); nameErrno != 0 {
 		return store.Node{}, nameErrno
 	}
+	if d.nodeID == store.RootNodeID && d.state.trash != nil && name == d.state.trash.dirName() {
+		return store.Node{}, syscall.EEXIST
+	}
 	return parent, 0
 }
 
@@ -332,14 +422,35 @@ func (d *DriveNode) Create(ctx context.Context, name string, _ uint32, _ uint32,
 	if _, errno := d.prepareParentMutate(ctx, name); errno != 0 {
 		return nil, nil, 0, errno
 	}
-	nowNano := time.Now().UnixNano()
-	node, err := d.state.store.CreateLocalNode(ctx, d.nodeID, name, false, nowNano, false)
-	if err != nil {
-		return nil, nil, 0, mapWriteErrno(ctx, err)
+	nowNano := d.state.now().UnixNano()
+	reattachMeta, reattachExp, hasReattach := d.state.consumeReattach(d.nodeID, name)
+
+	var (
+		node store.Node
+		err  error
+	)
+	if hasReattach {
+		node, err = d.state.store.CreateLocalNodeWithReattach(ctx, d.nodeID, name, nowNano, reattachMeta)
+		if err != nil {
+			d.state.restoreReattach(d.nodeID, name, reattachMeta, reattachExp)
+			return nil, nil, 0, mapWriteErrno(ctx, err)
+		}
+	} else {
+		node, err = d.state.store.CreateLocalNode(ctx, d.nodeID, name, false, nowNano, false)
+		if err != nil {
+			return nil, nil, 0, mapWriteErrno(ctx, err)
+		}
 	}
 	rollbackCreate := func() {
 		rCtx, cancel := releaseContext(ctx)
-		if d.state.blobs != nil {
+		if hasReattach {
+			if d.state.blobs != nil {
+				_ = d.state.blobs.RollbackReattachedNode(rCtx, node.NodeID)
+			} else {
+				_ = d.state.store.RollbackReattachedNode(rCtx, node.NodeID)
+			}
+			d.state.restoreReattach(d.nodeID, name, reattachMeta, reattachExp)
+		} else if d.state.blobs != nil {
 			_ = d.state.blobs.DeleteUnuploadedLocalNode(rCtx, node.NodeID)
 		} else {
 			_ = d.state.store.DeleteLocalNodeIfUnuploaded(rCtx, node.NodeID)
@@ -371,6 +482,9 @@ func (d *DriveNode) Create(ctx context.Context, name string, _ uint32, _ uint32,
 	d.state.incOpenWrite(node.NodeID)
 	if d.state.handles != nil {
 		d.state.handles.OnOpen(node.NodeID)
+	}
+	if hasReattach && reattachMeta.PendingMetaOpType != "" {
+		d.state.notifyUpload()
 	}
 	return inode, fh, 0, 0
 }
@@ -514,6 +628,11 @@ func (d *DriveNode) Write(ctx context.Context, fh gofusefs.FileHandle, data []by
 // barriers to disk (INV-STORE-01) without waiting on background Drive uploads.
 func (d *DriveNode) Fsync(ctx context.Context, _ gofusefs.FileHandle, _ uint32) syscall.Errno {
 	if _, errno := d.loadActiveNode(ctx); errno != 0 {
+		if errno == syscall.ENOENT {
+			if _, ok := d.lookupTrashedEntry(); ok {
+				return 0
+			}
+		}
 		return errno
 	}
 	if d.state.blobs == nil {
@@ -533,6 +652,13 @@ func (d *DriveNode) Setattr(ctx context.Context, fh gofusefs.FileHandle, in *fus
 	}
 	node, errno := d.loadActiveNode(ctx)
 	if errno != 0 {
+		if errno == syscall.ENOENT {
+			if entry, ok := d.lookupTrashedEntry(); ok {
+				d.state.trash.fillVirtualEntryAttr(entry, &out.Attr)
+				out.SetTimeout(time.Second)
+				return 0
+			}
+		}
 		return errno
 	}
 	if d.state.blobs == nil {

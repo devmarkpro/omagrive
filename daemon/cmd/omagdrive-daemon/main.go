@@ -199,6 +199,10 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 	if err != nil {
 		return err
 	}
+	trashDir, err := paths.TrashDir(accountID)
+	if err != nil {
+		return err
+	}
 
 	st, err := store.Open(dbPath)
 	if err != nil {
@@ -419,6 +423,8 @@ func runDaemon(ctx context.Context, cfgMgr *config.Manager, logger *slog.Logger,
 		Hydrator:            fetcher,
 		HandleTracker:       evictor,
 		UploadNotifier:      uploader,
+		MoveObserver:        pinMoveObserver{pm: pinMgr},
+		TrashDir:            trashDir,
 		UploadDebounce:      uploadDebounce,
 		AccessFlushInterval: accessFlushPeriod,
 		Logger:              logger,
@@ -816,4 +822,16 @@ func scrubErr(err error, secrets ...string) string {
 		}
 	}
 	return config.RedactString(out)
+}
+
+type pinMoveObserver struct {
+	pm *cache.PinManager
+}
+
+func (p pinMoveObserver) OnNodeMoved(ctx context.Context, nodeID int64, wasEffectivelyPinned bool) error {
+	if p.pm == nil {
+		return nil
+	}
+	_, err := p.pm.HandleNodeMoved(ctx, nodeID, wasEffectivelyPinned)
+	return err
 }

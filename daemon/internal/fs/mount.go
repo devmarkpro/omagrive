@@ -53,6 +53,12 @@ type WriteHydrationProtector interface {
 	EndWriteHydration(nodeID int64)
 }
 
+// MoveObserver observes node moves/renames after commit so pin hydration or
+// eviction decisions can react cleanly without coupling fs to cache/drive (INV-FUSE-03).
+type MoveObserver interface {
+	OnNodeMoved(ctx context.Context, nodeID int64, wasEffectivelyPinned bool) error
+}
+
 // MountOptions configures a live FUSE3 mount for OmaGDrive.
 type MountOptions struct {
 	Mountpoint          string
@@ -62,6 +68,10 @@ type MountOptions struct {
 	Hydrator            WriteHydrator
 	HandleTracker       OpenHandleTracker
 	UploadNotifier      UploadNotifier
+	MoveObserver        MoveObserver
+	TrashDir            string
+	ReattachWindow      time.Duration
+	Now                 func() time.Time
 	UploadDebounce      time.Duration
 	AccessFlushInterval time.Duration
 	Logger              *slog.Logger
@@ -217,7 +227,16 @@ func Mount(ctx context.Context, opts MountOptions) (*MountedFS, error) {
 	if _, err := opts.Store.GetNode(ctx, store.RootNodeID); err != nil {
 		return nil, fmt.Errorf("load root node: %w", err)
 	}
-	mState := newMountState(opts, logger)
+	mState, err := newMountState(opts, logger)
+	if err != nil {
+		return nil, fmt.Errorf("initialize mount state: %w", err)
+	}
+	cleanupState := true
+	defer func() {
+		if cleanupState {
+			mState.stop()
+		}
+	}()
 	rootNode := newDriveNode(store.RootNodeID, mState)
 	uid, gid := currentUIDGID()
 	entryTimeout := time.Second
@@ -281,9 +300,6 @@ func Mount(ctx context.Context, opts MountOptions) (*MountedFS, error) {
 	closeDirFD()
 	if postErr != nil || !stillEmpty {
 		rollbackErr := unmountServerWithFallback(ctx, cleanMount, server)
-		if rollbackErr == nil {
-			mState.stop()
-		}
 		var validationErr error
 		if postErr != nil {
 			validationErr = fmt.Errorf("verify mountpoint %q after attach: %w", cleanMount, postErr)
@@ -291,11 +307,13 @@ func Mount(ctx context.Context, opts MountOptions) (*MountedFS, error) {
 			validationErr = fmt.Errorf("%w: %s", ErrMountpointNotEmpty, cleanMount)
 		}
 		if rollbackErr != nil {
+			cleanupState = false
 			return nil, errors.Join(validationErr, fmt.Errorf("rollback unmount %q: %w", cleanMount, rollbackErr))
 		}
 		return nil, validationErr
 	}
 
+	cleanupState = false
 	m := &MountedFS{
 		mountpoint: cleanMount,
 		store:      opts.Store,

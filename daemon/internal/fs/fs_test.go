@@ -511,13 +511,16 @@ func TestWriteErrnoNameValidationAndSpikeS04Open(t *testing.T) {
 		return blobs.WriteChunk(ctx, node.NodeID, 0, []byte("0123456789ab"))
 	}}
 	notif := &stubUploadNotifier{}
-	state := newMountState(MountOptions{
+	state, err := newMountState(MountOptions{
 		Store:          st,
 		Blobs:          blobs,
 		Hydrator:       hyd,
 		UploadNotifier: notif,
 		UploadDebounce: -1,
 	}, nil)
+	if err != nil {
+		t.Fatalf("newMountState: %v", err)
+	}
 	d := newDriveNode(cleanNode.NodeID, state)
 
 	// Open(O_WRONLY) without O_TRUNC must NOT hydrate, dirty, or enqueue on Release.
@@ -557,7 +560,11 @@ func TestWriteErrnoNameValidationAndSpikeS04Open(t *testing.T) {
 	}
 
 	// Blobs == nil keeps mount strictly EROFS.
-	roNode := newDriveNode(cleanNode.NodeID, newMountState(MountOptions{Store: st}, nil))
+	roState, roErr := newMountState(MountOptions{Store: st}, nil)
+	if roErr != nil {
+		t.Fatalf("ro newMountState: %v", roErr)
+	}
+	roNode := newDriveNode(cleanNode.NodeID, roState)
 	if _, _, roErrno := roNode.Open(ctx, syscall.O_WRONLY); roErrno != syscall.EROFS {
 		t.Fatalf("RO Open(O_WRONLY) = %v, want EROFS", roErrno)
 	}
@@ -617,7 +624,7 @@ func setupWritableUnitHarness(
 	if stErr != nil || blobErr != nil {
 		t.Fatalf("setupWritableUnitHarness storage err: store=%v blobs=%v", stErr, blobErr)
 	}
-	return st, blobs, newMountState(MountOptions{
+	ms, err := newMountState(MountOptions{
 		Store:          st,
 		Blobs:          blobs,
 		Hydrator:       hyd,
@@ -625,6 +632,10 @@ func setupWritableUnitHarness(
 		UploadNotifier: notif,
 		UploadDebounce: -1,
 	}, nil)
+	if err != nil {
+		t.Fatalf("newMountState: %v", err)
+	}
+	return st, blobs, ms
 }
 
 func insertCleanWritableDriveFile(t *testing.T, st *store.Store, name, driveID string, size, mtime int64) store.Node {
@@ -1126,7 +1137,10 @@ func TestSetattrChmodChownNoOpOnReadOnlyAndStubAndDirFsync(t *testing.T) {
 	}
 
 	// Read-only mount (blobs == nil) still returns EROFS for mode-only Setattr on editable files.
-	roMountState := newMountState(MountOptions{Store: st, Reader: state.reader}, state.logger)
+	roMountState, roMountErr := newMountState(MountOptions{Store: st, Reader: state.reader}, state.logger)
+	if roMountErr != nil {
+		t.Fatalf("roMountState newMountState: %v", roMountErr)
+	}
 	defer roMountState.stop()
 	editableNode := insertCleanWritableDriveFile(t, st, "ed-ro-mnt.txt", "drv-erm", 4, 1_000_000_000)
 	var roOut fuse.AttrOut

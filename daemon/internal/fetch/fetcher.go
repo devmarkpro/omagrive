@@ -194,7 +194,9 @@ func (f *Fetcher) ReadAt(ctx context.Context, node store.Node, dst []byte, offse
 			if fresh.IsDir {
 				return n, fmt.Errorf("fetch read: node %d is a directory: %w", fresh.NodeID, syscall.EISDIR)
 			}
-			cleanToDirtyTransition := fresh.Dirty != node.Dirty || (fresh.DriveID == nil) != (node.DriveID == nil)
+			cleanToDirtyTransition := fresh.Dirty != node.Dirty ||
+				(fresh.DriveID == nil) != (node.DriveID == nil) ||
+				fresh.Generation != node.Generation
 			if cleanToDirtyTransition {
 				node = fresh
 				continue

@@ -403,16 +403,40 @@ func (c *Client) VerifyFileVersion(ctx context.Context, driveID, expectedRevisio
 	return nil
 }
 
+const listFilesFields = "nextPageToken, files(id, name, mimeType, size, modifiedTime, parents, trashed, webViewLink, md5Checksum, headRevisionId, capabilities(canEdit, canDownload, canTrash), shortcutDetails(targetId, targetMimeType, targetResourceKey))"
+
 // ListMyDrivePage fetches one page of non-trashed My Drive metadata items.
 func (c *Client) ListMyDrivePage(ctx context.Context, pageToken string) (*FileListPage, error) {
+	return c.listFilesPage(ctx, "trashed = false", pageToken, false, "drive files.list")
+}
+
+// ListFolderChildrenPage fetches one page of active non-trashed direct children
+// under folderDriveID (used to resync children on directory-overwrite conflict).
+func (c *Client) ListFolderChildrenPage(ctx context.Context, folderDriveID, pageToken string) (*FileListPage, error) {
+	if ctx == nil {
+		return nil, errors.New("list folder children: context must not be nil")
+	}
+	cleanID, err := validateDriveIDArg("list folder children", folderDriveID)
+	if err != nil {
+		return nil, err
+	}
+	escaped := strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(cleanID)
+	query := fmt.Sprintf("'%s' in parents and trashed = false", escaped)
+	return c.listFilesPage(ctx, query, pageToken, true, fmt.Sprintf("drive files.list children(%q)", cleanID))
+}
+
+func (c *Client) listFilesPage(ctx context.Context, query, pageToken string, singleDrive bool, label string) (*FileListPage, error) {
 	var list *drive.FileList
 	if err := c.doAPI(ctx, func(callCtx context.Context) error {
 		call := c.svc.Files.List().
 			Context(callCtx).
-			Q("trashed = false").
+			Q(query).
 			Spaces("drive").
 			PageSize(listPageSize).
-			Fields("nextPageToken, files(id, name, mimeType, size, modifiedTime, parents, trashed, webViewLink, md5Checksum, headRevisionId, capabilities(canEdit, canDownload, canTrash), shortcutDetails(targetId, targetMimeType, targetResourceKey))")
+			Fields(listFilesFields)
+		if singleDrive {
+			call = call.SupportsAllDrives(false).IncludeItemsFromAllDrives(false)
+		}
 		if pageToken != "" {
 			call = call.PageToken(pageToken)
 		}
@@ -423,7 +447,7 @@ func (c *Client) ListMyDrivePage(ctx context.Context, pageToken string) (*FileLi
 		list = resp
 		return nil
 	}); err != nil {
-		return nil, fmt.Errorf("drive files.list: %w", err)
+		return nil, fmt.Errorf("%s: %w", label, err)
 	}
 	if list == nil {
 		return &FileListPage{}, nil

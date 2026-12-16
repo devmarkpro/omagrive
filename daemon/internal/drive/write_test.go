@@ -931,3 +931,62 @@ func TestProbeResumableUploadStatusesAndOriginLock(t *testing.T) {
 		t.Fatalf("ProbeResumableUpload(foreign host) err = %v, want ErrUploadHostMismatch", err)
 	}
 }
+
+func TestHasNonTrashedChildrenCycleAndCrawlSubtreeEntries(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/drive/v3/files" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		q := r.URL.Query().Get("q")
+		tok := r.URL.Query().Get("pageToken")
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(q, "'loop-dir' in parents"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"nextPageToken": "loop-tok",
+				"files":         []any{},
+			})
+		case strings.Contains(q, "'parent-dir' in parents") && tok == "":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"nextPageToken": "page-2",
+				"files": []any{
+					driveFileEntry("sub-dir", "SubFolder", MimeTypeFolder, "", "parent-dir"),
+				},
+			})
+		case strings.Contains(q, "'parent-dir' in parents") && tok == "page-2":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"files": []any{
+					driveFileEntry("top-file", "note.txt", "text/plain", "5", "parent-dir"),
+				},
+			})
+		case strings.Contains(q, "'sub-dir' in parents"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"files": []any{
+					driveFileEntry("nested-doc", "Spec", MimeTypeDocument, "", "sub-dir"),
+				},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"files": []any{}})
+		}
+	}))
+	defer srv.Close()
+
+	cl := newTestDriveClient(t, ClientOptions{HTTPClient: srv.Client(), Endpoint: srv.URL})
+
+	if _, err := cl.HasNonTrashedChildren(ctx, "loop-dir"); err == nil || !strings.Contains(err.Error(), "duplicate nextPageToken") {
+		t.Fatalf("HasNonTrashedChildren(loop-dir) err = %v, want duplicate nextPageToken", err)
+	}
+
+	entries, err := CrawlSubtreeEntries(ctx, cl, "parent-dir")
+	if err != nil {
+		t.Fatalf("CrawlSubtreeEntries: %v", err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("CrawlSubtreeEntries count = %d, want 3", len(entries))
+	}
+	if entries[0].Node.DriveName != "SubFolder" || !entries[0].Node.IsDir || entries[1].Node.DriveName != "note.txt" || entries[2].ParentDriveID != "sub-dir" || !entries[2].Node.IsWorkspaceStub {
+		t.Fatalf("unexpected CrawlSubtreeEntries order/content: %+v", entries)
+	}
+}
